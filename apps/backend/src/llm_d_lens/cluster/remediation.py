@@ -2427,8 +2427,8 @@ def render_admin_operations_script(
             )
             var = _bash_component_var(detection_key)
             state_expr = "${" + var + "}"
-            detail_expr = "${" + var + "_DETAIL}"
-            ns_expr = "${" + var + "_NS}"
+            detail_expr = "${" + var + "_DETAIL:-}"
+            ns_expr = "${" + var + "_NS:-}"
             is_last = operation.id == component_operation_ids[detection_key][-1]
             wrapper = [
                 'if lens_state_is_skip "' + state_expr + '"; then',

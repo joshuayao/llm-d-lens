@@ -347,6 +347,9 @@ def _matches_matcher(item: Mapping[str, Any], matcher: Mapping[str, str]) -> boo
             label_key, _, label_value = value.partition("=")
             if template_labels.get(label_key) != label_value:
                 return False
+        elif key == "label_exists":
+            if value not in labels and value not in template_labels:
+                return False
         else:
             return False
     return bool(matcher)
@@ -363,6 +366,11 @@ def _matches_workload(item: Mapping[str, Any], spec: DetectionSpec) -> bool:
         return False
     labels = _labels(item)
     return all(labels.get(key) == value for key, value in spec.selector)
+
+
+def _service_name_matches(name: str, token: str) -> bool:
+    """Match a controller Service by exact name, prefix or suffix."""
+    return name == token or name.startswith(f"{token}-") or name.endswith(f"-{token}")
 
 
 def _container_images(item: Mapping[str, Any]) -> list[str]:
@@ -513,10 +521,10 @@ def _release_version(release: Mapping[str, Any]) -> str | None:
     return match.group(1) if match else None
 
 
-def _helm_release_version(
+def _helm_release_match(
     releases: Sequence[Mapping[str, Any]], spec: DetectionSpec, namespace: str | None = None
-) -> str | None:
-    """Resolve the version from a release tied to the matched workload.
+) -> tuple[str | None, str | None]:
+    """Resolve ``(version, namespace)`` for the release tied to the matched workload.
 
     Prefer a release in the workload's namespace (and among those, the
     configured release-name priority). Only fall back to a name-only match when
@@ -524,22 +532,29 @@ def _helm_release_version(
     another namespace's similarly named release cannot supply the version.
     """
     if not spec.release_names:
-        return None
+        return None, None
     candidates = [release for release in releases if _release_name_matches(release, spec)]
     if not candidates:
-        return None
+        return None, None
     priority = {str(name).lower(): index for index, name in enumerate(spec.release_names)}
     same_namespace = [release for release in candidates if str(release.get("namespace") or "") == (namespace or "")]
     pool = same_namespace if spec.managed_namespace else same_namespace or (candidates if len(candidates) == 1 else [])
     if not pool:
-        return None
+        return None, None
     pool.sort(
         key=lambda release: (
             priority.get(str(release.get("name") or "").lower(), len(priority)),
             str(release.get("name") or ""),
         )
     )
-    return _release_version(pool[0])
+    release = pool[0]
+    return _release_version(release), str(release.get("namespace") or "") or None
+
+
+def _helm_release_version(
+    releases: Sequence[Mapping[str, Any]], spec: DetectionSpec, namespace: str | None = None
+) -> str | None:
+    return _helm_release_match(releases, spec, namespace)[0]
 
 
 @dataclass
@@ -910,6 +925,32 @@ def _gateway_specs(plan: Any) -> list[DetectionSpec]:
         "envoy-ai-gateway": ("ai-gateway", "envoy-ai-gateway", "envoy-gateway"),
         "agentgateway": ("agentgateway",),
     }.get(provider, ())
+    matchers: tuple[Mapping[str, str], ...] = ()
+    if provider == "istio":
+        # A stale GatewayClass can outlive the istiod control plane. Match the
+        # workload by its name, the app=istiod label (metadata or pod template),
+        # or any revision label.
+        matchers = (
+            {"name_contains": "istiod"},
+            {"label": "app=istiod"},
+            {"template_label": "app=istiod"},
+            {"label_exists": "istio.io/rev"},
+        )
+    elif provider == "envoy-ai-gateway":
+        matchers = (
+            {"name_contains": "ai-gateway"},
+            {"name_contains": "envoy-ai-gateway"},
+            {"name_contains": "envoy-gateway"},
+            {"name": "eg"},
+            {"name": "eg-controller"},
+        )
+    elif provider == "agentgateway":
+        matchers = ({"name_contains": "agentgateway"},)
+    service_name_contains = {
+        "istio": ("istiod",),
+        "envoy-ai-gateway": ("eg", "envoy-gateway", "ai-gateway"),
+        "agentgateway": ("agentgateway",),
+    }.get(provider, ())
     return [
         DetectionSpec(
             key=f"gateway:{provider}",
@@ -921,6 +962,8 @@ def _gateway_specs(plan: Any) -> list[DetectionSpec]:
             controller_name=spec.controller_name,
             preferred_name=spec.gateway_class,
             name_contains=name_contains,
+            matchers=matchers,
+            service_name_contains=service_name_contains,
             api_group="gateway.networking.k8s.io",
             object_name=str(getattr(getattr(plan, "gateway", None), "name", "") or "") or None,
         )
@@ -1749,6 +1792,35 @@ async def _detect_servicemonitor(inventory: _Inventory, spec: DetectionSpec) -> 
     )
 
 
+def _component_env_var(key: str) -> str:
+    """The shell variable ``lens_component_decide`` reads for a component override."""
+    return "LENS_COMPONENT_" + re.sub(r"[^A-Za-z0-9]+", "_", key).upper()
+
+
+def _gateway_class_without_control_plane(spec: DetectionSpec, class_name: str, namespace: str) -> ComponentDetection:
+    """Single policy switch for ``class present, lists readable, no control plane``.
+
+    A stale GatewayClass must not silently trigger an install: report the
+    version-unknown error state so the admin script stops before the provider
+    install and the operator can either confirm removal (override the component
+    to ``absent``) or point Lens at the managed/remote control plane.
+    """
+    control_plane = (spec.name_contains or (spec.title.lower(),))[0]
+    env_var = _component_env_var(spec.key)
+    return ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=COMPONENT_STATE_VERSION_UNKNOWN,
+        namespace=namespace,
+        required_version=spec.required_version,
+        detail=(
+            f"GatewayClass {class_name} exists but no {control_plane} control plane was found in this cluster. "
+            f"If {spec.title} was removed, rerun with {env_var}=absent to install it; "
+            "if a managed or remote control plane serves it, ask the platform owner."
+        ),
+    )
+
+
 async def _detect_gatewayclass(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
     gatewayclasses = await inventory.load_gatewayclasses()
     if gatewayclasses is None:
@@ -1802,53 +1874,95 @@ async def _detect_gatewayclass(inventory: _Inventory, spec: DetectionSpec) -> Co
         )
     )
     item = matched[0]
+    class_name = str((item.get("metadata") or {}).get("name") or "")
     deployments = await inventory.load_deployments()
+    statefulsets = await inventory.load_statefulsets()
+    daemonsets = await inventory.load_daemonsets()
     namespace = spec.namespace
-    deployment = None
-    if deployments is not None:
-        matching_deployments = [candidate for candidate in deployments if _matches_workload(candidate, spec)]
-        # Prefer the most specific signature (for example "ai-gateway" over
-        # "envoy-gateway" when both providers are installed).
-        tokens = [token.lower() for token in spec.name_contains]
-        matching_deployments.sort(
-            key=lambda candidate: min(
-                (
-                    index
-                    for index, token in enumerate(tokens)
-                    if token in str((candidate.get("metadata") or {}).get("name") or "").lower()
-                ),
-                default=len(tokens),
-            )
+    workload = None
+    if deployments is None or statefulsets is None or daemonsets is None:
+        # A class alone is not proof: every control-plane list must have
+        # succeeded before absence can be trusted.
+        return ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=COMPONENT_STATE_UNKNOWN,
+            namespace=namespace,
+            required_version=spec.required_version,
+            detail=_unknown_detail(spec, "control-plane workloads"),
         )
-        if matching_deployments:
-            deployment = matching_deployments[0]
-            namespace = str((deployment.get("metadata") or {}).get("namespace") or namespace)
+    workloads = [*deployments, *statefulsets, *daemonsets]
+    matching_workloads = [candidate for candidate in workloads if _matches_workload(candidate, spec)]
+    # Prefer the most specific signature (for example "ai-gateway" over
+    # "envoy-gateway" when both providers are installed).
+    tokens = [token.lower() for token in spec.name_contains]
+    matching_workloads.sort(
+        key=lambda candidate: min(
+            (
+                index
+                for index, token in enumerate(tokens)
+                if token in str((candidate.get("metadata") or {}).get("name") or "").lower()
+            ),
+            default=len(tokens),
+        )
+    )
+    if matching_workloads:
+        workload = matching_workloads[0]
+        namespace = str((workload.get("metadata") or {}).get("namespace") or namespace)
+    releases = await inventory.load_releases()
+    release_version, release_namespace = _helm_release_match(releases, spec)
+    version: str | None = None
+    if workload is not None:
+        version = _workload_version(workload)
+        if version is None:
+            same_report_version, same_report_namespace = _helm_release_match(releases, spec, namespace)
+            if same_report_version:
+                version = same_report_version
+                namespace = same_report_namespace or namespace
+            else:
+                version = release_version
+    elif release_namespace or release_version:
+        # A Helm release named for the provider counts as a control plane even
+        # when its Deployment is not visible.
+        namespace = release_namespace or namespace
+        version = release_version
+    else:
+        # A controller Service can outlive its workload. Treat it as presence
+        # but leave the version unknown so the result stays fail-closed.
+        services = await inventory.load_services()
+        service_namespace = None
+        service_tokens = [token.lower() for token in spec.service_name_contains]
+        if services is not None and service_tokens:
+            for service in services:
+                metadata = service.get("metadata") or {}
+                name = str(metadata.get("name") or "").lower()
+                if any(_service_name_matches(name, token) for token in service_tokens):
+                    service_namespace = str(metadata.get("namespace") or "") or spec.namespace
+                    break
+        if service_namespace:
+            namespace = service_namespace
+            version = None
+        else:
+            return _gateway_class_without_control_plane(spec, class_name, spec.namespace)
     controller_namespace = None
     if spec.key == "gateway:envoy-ai-gateway":
-        if deployments is not None:
-            for candidate in deployments:
-                metadata = candidate.get("metadata") or {}
-                name = str(metadata.get("name") or "").lower()
-                candidate_namespace = str(metadata.get("namespace") or "")
-                # Envoy Gateway ships the controller Deployment as
-                # ``envoy-gateway`` in newer charts and ``eg``/``eg-controller``
-                # in others; both live in the eg controller namespace.
-                if "envoy-gateway" in name or name in {"eg", "eg-controller"}:
-                    controller_namespace = candidate_namespace or None
-                    if controller_namespace:
-                        break
-        releases = await inventory.load_releases()
+        for candidate in deployments:
+            metadata = candidate.get("metadata") or {}
+            name = str(metadata.get("name") or "").lower()
+            candidate_namespace = str(metadata.get("namespace") or "")
+            # Envoy Gateway ships the controller Deployment as
+            # ``envoy-gateway`` in newer charts and ``eg``/``eg-controller``
+            # in others; both live in the eg controller namespace.
+            if "envoy-gateway" in name or name in {"eg", "eg-controller"}:
+                controller_namespace = candidate_namespace or None
+                if controller_namespace:
+                    break
         if controller_namespace is None and releases is not None:
             for release in releases:
                 if str(release.get("name") or "").lower() == "eg":
                     controller_namespace = str(release.get("namespace") or "") or None
                     if controller_namespace:
                         break
-    else:
-        releases = await inventory.load_releases()
-    version = _helm_release_version(releases, spec, namespace)
-    if version is None and deployment is not None:
-        version = _workload_version(deployment)
     result = _version_or_error(
         spec,
         namespace,
@@ -3113,6 +3227,9 @@ def read_record_operation_states(
     """
     if not isinstance(data, Mapping):
         return {}
+    record_status = str(data.get("status") or "").strip().lower()
+    if record_status and record_status != "complete":
+        return {}
     record_cluster = str(data.get("clusterId") or "").strip()
     states: dict[str, str] = {}
     for key, value in data.items():
@@ -3377,6 +3494,11 @@ def merge_admin_record_results(
     """
     merged = dict(results)
     if not isinstance(data, Mapping):
+        return merged
+    # A failed/partial record preserves diagnostic component states but is not
+    # success evidence. Legacy markers predate the status field and stay valid.
+    record_status = str(data.get("status") or "").strip().lower()
+    if record_status and record_status != "complete":
         return merged
     components = read_marker_components(data)
     if not components:
@@ -4168,15 +4290,129 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
             ]
         )
         if candidates:
+            contains_tokens = list(
+                dict.fromkeys(
+                    [
+                        *(token.lower() for token in candidates),
+                        *(
+                            str(matcher["name_contains"]).lower()
+                            for matcher in spec.matchers
+                            if "name_contains" in matcher
+                        ),
+                    ]
+                )
+            )
+            exact_names = list(
+                dict.fromkeys(str(matcher["name"]).lower() for matcher in spec.matchers if "name" in matcher)
+            )
+            tokens = " ".join(_bash_quote(token) for token in contains_tokens) or "''"
+            exact = " ".join(_bash_quote(token) for token in exact_names) or "''"
+            release_args = (
+                _bash_quote(" ".join(name.lower() for name in spec.release_names)) if spec.release_names else "''"
+            )
+            service_tokens = (
+                _bash_quote(" ".join(token.lower() for token in spec.service_name_contains))
+                if spec.service_name_contains
+                else "''"
+            )
+            control_plane = (spec.name_contains or (spec.title.lower(),))[0]
+            if spec.key == "gateway:istio":
+                lines.extend(
+                    [
+                        "  local workloads='' workloads_rc=0 found_kind='' found_ref='' found_lower='' kind='' ref='' app_label='' rev_label='' tmpl_app='' tmpl_rev='' candidate='' candidate_lower='' matched=0 release_info='' service_ns=''",
+                        '  workloads="$(kubectl get deployments,statefulsets,daemonsets --all-namespaces -o jsonpath=\'{range .items[*]}{.kind}{"|"}{.metadata.namespace}/{.metadata.name}{"|"}{.metadata.labels.app}{"|"}{.metadata.labels.istio\\.io/rev}{"|"}{.spec.template.metadata.labels.app}{"|"}{.spec.template.metadata.labels.istio\\.io/rev}{"\\n"}{end}\' 2>/dev/null)" || workloads_rc=$?',
+                        '  if [[ "$workloads_rc" == "0" ]]; then',
+                        '    while IFS="|" read -r kind ref app_label rev_label tmpl_app tmpl_rev; do',
+                        '      [[ -n "$kind" && -n "$ref" ]] || continue',
+                        '      candidate="${ref##*/}"',
+                        "      candidate_lower=\"$(printf '%s' \"$candidate\" | tr '[:upper:]' '[:lower:]')\"",
+                        "      matched=0",
+                        "      for token in " + tokens + "; do",
+                        '        case "$candidate_lower" in *"$token"*) matched=1; break ;; esac',
+                        "      done",
+                        '      [[ "$app_label" == "istiod" || "$tmpl_app" == "istiod" ]] && matched=1',
+                        '      [[ -n "$rev_label" || -n "$tmpl_rev" ]] && matched=1',
+                        '      if (( matched )); then found_kind="$kind"; found_ref="$ref"; break; fi',
+                        '    done <<< "$workloads"',
+                        "  fi",
+                        '  if [[ -z "$found_ref" && -n "$workloads" ]]; then',
+                        '    while IFS="|" read -r kind ref app_label rev_label tmpl_app tmpl_rev; do',
+                        '      [[ -n "$kind" && -n "$ref" ]] || continue',
+                        '      candidate="${ref##*/}"',
+                        "      candidate_lower=\"$(printf '%s' \"$candidate\" | tr '[:upper:]' '[:lower:]')\"",
+                        "      for token in " + exact + "; do",
+                        '        if [[ "$candidate_lower" == "$token" ]]; then found_kind="$kind"; found_ref="$ref"; break 2; fi',
+                        "      done",
+                        '    done <<< "$workloads"',
+                        "  fi",
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        "  local workloads='' workloads_rc=0 found_kind='' found_ref='' found_lower='' kind='' ref='' candidate='' candidate_lower='' matched=0 release_info='' service_ns=''",
+                        '  workloads="$(kubectl get deployments,statefulsets,daemonsets --all-namespaces -o jsonpath=\'{range .items[*]}{.kind}{"|"}{.metadata.namespace}/{.metadata.name}{"\\n"}{end}\' 2>/dev/null)" || workloads_rc=$?',
+                        '  if [[ "$workloads_rc" == "0" ]]; then',
+                        '    while IFS="|" read -r kind ref; do',
+                        '      [[ -n "$kind" && -n "$ref" ]] || continue',
+                        '      candidate="${ref##*/}"',
+                        "      candidate_lower=\"$(printf '%s' \"$candidate\" | tr '[:upper:]' '[:lower:]')\"",
+                        "      matched=0",
+                        "      for token in " + tokens + "; do",
+                        '        case "$candidate_lower" in *"$token"*) matched=1; break ;; esac',
+                        "      done",
+                        '      if (( matched )); then found_kind="$kind"; found_ref="$ref"; break; fi',
+                        '    done <<< "$workloads"',
+                        "  fi",
+                        '  if [[ -z "$found_ref" && -n "$workloads" ]]; then',
+                        '    while IFS="|" read -r kind ref; do',
+                        '      [[ -n "$kind" && -n "$ref" ]] || continue',
+                        '      candidate="${ref##*/}"',
+                        "      candidate_lower=\"$(printf '%s' \"$candidate\" | tr '[:upper:]' '[:lower:]')\"",
+                        "      for token in " + exact + "; do",
+                        '        if [[ "$candidate_lower" == "$token" ]]; then found_kind="$kind"; found_ref="$ref"; break 2; fi',
+                        "      done",
+                        '    done <<< "$workloads"',
+                        "  fi",
+                    ]
+                )
             lines.extend(
                 [
-                    "  found=''",
-                    "  for token in " + " ".join(_bash_quote(token.lower()) for token in candidates) + "; do",
-                    '    found="$(kubectl get deployments --all-namespaces -o jsonpath=\'{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\\n"}{end}\' 2>/dev/null '
-                    '| grep -Fim1 "$token" || true)"',
-                    '    [[ -n "$found" ]] && break',
-                    "  done",
-                    '  if [[ -n "$found" ]]; then ns="${found%%/*}"; name="${found##*/}"; version="$(lens_workload_version deployment "$ns" "$name")"; fi',
+                    '  if [[ -n "$found_ref" ]]; then',
+                    "    found_lower=\"$(printf '%s' \"$found_kind\" | tr '[:upper:]' '[:lower:]')\"",
+                    '    ns="${found_ref%%/*}"; name="${found_ref##*/}"; version="$(lens_workload_version "$found_lower" "$ns" "$name")"',
+                    '    if [[ -z "$version" ]]; then',
+                    '      release_info="$(lens_helm_release_info ' + release_args + ' "$ns")"',
+                    '      if [[ -n "$release_info" ]]; then version="${release_info#*|}"; fi',
+                    "    fi",
+                    '  elif [[ "$workloads_rc" != "0" ]]; then',
+                    '    LENS_DETECT_STATE="version-unknown"',
+                    '    LENS_DETECT_DETAIL="cannot read cluster-wide control-plane workloads to find the '
+                    + control_plane
+                    + ' control plane; ask an administrator to confirm it"',
+                    "  else",
+                    '    release_info="$(lens_helm_release_info ' + release_args + " '')\"",
+                    '    if [[ -n "$release_info" ]]; then',
+                    '      ns="${release_info%%|*}"; version="${release_info#*|}"',
+                    "    else",
+                    '      service_ns="$(lens_control_plane_service_namespace ' + service_tokens + ')"',
+                    '      if [[ -n "$service_ns" ]]; then',
+                    '        ns="$service_ns"; version=""',
+                    "      else",
+                    "        # ---- POLICY SWITCH: class present, lists readable, no control plane ----",
+                    "        # Fail closed: stop before the provider install. The operator can",
+                    "        # set the component override to absent after confirming removal.",
+                    '        LENS_DETECT_STATE="version-unknown"',
+                    '        LENS_DETECT_DETAIL="GatewayClass $name exists but no '
+                    + control_plane
+                    + " control plane was found in this cluster. If "
+                    + spec.title
+                    + " was removed, rerun with "
+                    + _component_env_var(spec.key)
+                    + '=absent to install it; if a managed or remote control plane serves it, ask the platform owner."',
+                    "      fi",
+                    "    fi",
+                    "  fi",
                 ]
             )
         else:
@@ -4184,10 +4420,15 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
         if spec.key == "gateway:envoy-ai-gateway":
             lines.extend(
                 [
-                    "  controller_found=''",
-                    '  controller_found="$(kubectl get deployments --all-namespaces -o jsonpath=\'{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\\n"}{end}\' 2>/dev/null '
-                    '| grep -Fim1 envoy-gateway || true)"',
-                    '  [[ -n "$controller_found" ]] && LENS_DETECT_CONTROLLER_NS="${controller_found%%/*}"',
+                    '  if [[ -n "$workloads" ]]; then',
+                    '    while IFS="|" read -r kind ref; do',
+                    '      [[ -n "$ref" ]] || continue',
+                    '      candidate="${ref##*/}"',
+                    '      case "$candidate" in',
+                    '        *envoy-gateway*|eg|eg-controller) LENS_DETECT_CONTROLLER_NS="${ref%%/*}"; break ;;',
+                    "      esac",
+                    '    done <<< "$workloads"',
+                    "  fi",
                 ]
             )
     elif spec.kind == "satellite-storage":
@@ -4861,6 +5102,50 @@ def render_admin_detection_lines(
         '    if [[ "$last" == *:* ]]; then version="${last##*:}"; fi',
         "  fi",
         "  printf '%s' \"$version\"",
+        "}",
+        "",
+        "# Release name|namespace|appVersion for the first matching Helm release.",
+        "lens_helm_release_info() {",
+        '  local wanted="$1" wanted_ns="$2" releases="" object="" name="" ns="" chart="" version="" name_lower="" chart_lower="" token fallback=""',
+        "  command -v helm >/dev/null 2>&1 || return 0",
+        '  releases="$(helm list --all-namespaces -o json 2>/dev/null || true)"',
+        '  [[ -n "$releases" ]] || return 0',
+        "  while IFS= read -r object; do",
+        '    [[ -n "$object" ]] || continue',
+        '    name="$(printf \'%s\' "$object" | sed -n \'s/.*"name":[[:space:]]*"\\([^"]*\\)".*/\\1/p\')"',
+        '    ns="$(printf \'%s\' "$object" | sed -n \'s/.*"namespace":[[:space:]]*"\\([^"]*\\)".*/\\1/p\')"',
+        '    chart="$(printf \'%s\' "$object" | sed -n \'s/.*"chart":[[:space:]]*"\\([^"]*\\)".*/\\1/p\')"',
+        '    version="$(printf \'%s\' "$object" | sed -n \'s/.*"app_version":[[:space:]]*"\\([^"]*\\)".*/\\1/p\')"',
+        '    [[ -n "$name" && -n "$ns" ]] || continue',
+        "    name_lower=\"$(printf '%s' \"$name\" | tr '[:upper:]' '[:lower:]')\"",
+        "    chart_lower=\"$(printf '%s' \"$chart\" | tr '[:upper:]' '[:lower:]')\"",
+        "    for token in $wanted; do",
+        "      token=\"$(printf '%s' \"$token\" | tr '[:upper:]' '[:lower:]')\"",
+        '      if [[ "$name_lower" == "$token" || "$name_lower" == "${token}-chart" || "$chart_lower" == "$token" || "$chart_lower" == "$token"-* ]]; then',
+        '        if [[ -z "$wanted_ns" || "$ns" == "$wanted_ns" ]]; then printf \'%s|%s\' "$ns" "$version"; return 0; fi',
+        '        if [[ -z "$fallback" ]]; then fallback="$ns|$version"; fi',
+        "      fi",
+        "    done",
+        "  done < <(printf '%s' \"$releases\" | tr -d '\\n' | awk '{gsub(/},[[:space:]]*{/, \"}\\n{\"); print}'; printf '\\n')",
+        "  printf '%s' \"$fallback\"",
+        "}",
+        "",
+        "# Namespace of a controller Service matching one of the provider tokens.",
+        "lens_control_plane_service_namespace() {",
+        '  local wanted="$1" services="" ref candidate candidate_lower token',
+        '  [[ -n "$wanted" ]] || { printf ""; return 0; }',
+        '  services="$(kubectl get services --all-namespaces -o jsonpath=\'{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\\n"}{end}\' 2>/dev/null || true)"',
+        "  while IFS= read -r ref; do",
+        '    [[ -n "$ref" ]] || continue',
+        '    candidate="${ref##*/}"',
+        "    candidate_lower=\"$(printf '%s' \"$candidate\" | tr '[:upper:]' '[:lower:]')\"",
+        "    for token in $wanted; do",
+        '      if [[ "$candidate_lower" == "$token" || "$candidate_lower" == "${token}-"* || "$candidate_lower" == *"-${token}" ]]; then',
+        "        printf '%s' \"${ref%%/*}\"; return 0",
+        "      fi",
+        "    done",
+        '  done <<< "$services"',
+        '  printf ""',
         "}",
         "",
         "lens_deploy_ready() {",

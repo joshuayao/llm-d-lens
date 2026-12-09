@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -70,6 +71,42 @@ def _daemonset(name, namespace, *, ready=1, desired=1, labels=None, image=None):
         "spec": {"template": {"spec": {"containers": [{"image": image}] if image else []}}},
         "status": {"numberReady": ready, "desiredNumberScheduled": desired},
     }
+
+
+_SED_NEWLINE_REPLACEMENT = re.compile(r"(?<![A-Za-z0-9_])sed\b[^\n]*?'[^']*\\n[^']*'")
+
+
+def test_rendered_detection_has_no_newline_in_a_sed_replacement():
+    script = "\n".join(detection.render_admin_detection_lines(detection.component_specs(_plan())))
+    for line in script.splitlines():
+        assert not _SED_NEWLINE_REPLACEMENT.search(line), line
+    # Negative case: the portable guard still catches the old sed form.
+    assert _SED_NEWLINE_REPLACEMENT.search("sed 's/},[[:space:]]*{/}\\n{/g'")
+
+
+def test_script_renderers_have_no_newline_in_a_sed_replacement():
+    import importlib
+    from pathlib import Path
+
+    modules = [
+        "llm_d_lens.cluster.component_detection",
+        "llm_d_lens.cluster.remediation",
+        "llm_d_lens.monitoring.deployment.service",
+        "llm_d_lens.monitoring.cluster_stack.service",
+        "llm_d_lens.monitoring.accelerator.nvidia_gpu",
+        "llm_d_lens.monitoring.accelerator.intel_gpu",
+        "llm_d_lens.deploy.namespace_pool",
+        "llm_d_lens.deploy.capabilities",
+        "llm_d_lens.deploy.orphans",
+        "llm_d_lens.storage.service",
+        "llm_d_lens.model_cache.jobs",
+        "llm_d_lens.model_service.gateway_ops",
+    ]
+    source_pattern = re.compile(r"(?<![A-Za-z0-9_])sed\b[^\n]*?\\n")
+    for module_name in modules:
+        source = Path(importlib.import_module(module_name).__file__).read_text()
+        for line in source.splitlines():
+            assert not source_pattern.search(line), f"{module_name}: {line}"
 
 
 def test_component_specs_use_the_lens_namespace_and_catalog_versions():
@@ -214,6 +251,220 @@ async def test_gatewayclass_version_comes_from_the_helm_release():
     assert result.state == detection.COMPONENT_STATE_SKIPPED
     assert result.namespace == "lens-system-abc12345"
     assert result.version == "1.29.10"
+
+
+def _istio_gatewayclass_objects(deployments=(), *, statefulsets=(), daemonsets=(), services=()):
+    return _empty_objects(
+        gatewayclasses={
+            "items": [
+                {
+                    "metadata": {"name": "istio"},
+                    "spec": {"controllerName": "istio.io/gateway-controller"},
+                    "status": {"conditions": [{"type": "Accepted", "status": "True"}]},
+                }
+            ]
+        },
+        deployments={"items": list(deployments)},
+        statefulsets={"items": list(statefulsets)},
+        daemonsets={"items": list(daemonsets)},
+        services={"items": list(services)},
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_gatewayclass_without_a_control_plane_fails_closed():
+    runner = FakeRunner(_istio_gatewayclass_objects())
+    result = (await detection.detect_components(runner, _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_VERSION_UNKNOWN
+    assert "no istiod control plane was found in this cluster" in (result.detail or "")
+    assert "LENS_COMPONENT_GATEWAY_ISTIO=absent" in (result.detail or "")
+    assert result.namespace == "lens-system-abc12345"
+
+
+@pytest.mark.parametrize(
+    ("provider", "env"),
+    [
+        ("envoy-ai-gateway", "LENS_COMPONENT_GATEWAY_ENVOY_AI_GATEWAY=absent"),
+        ("agentgateway", "LENS_COMPONENT_GATEWAY_AGENTGATEWAY=absent"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_gatewayclass_without_control_plane_fails_closed_for_each_provider(provider, env):
+    plan = _plan(gateway={"provider": provider, "name": "lens-inference-gateway"})
+    spec = detection._gateway_specs(plan)[0]
+    runner = FakeRunner(
+        _empty_objects(
+            gatewayclasses={
+                "items": [
+                    {
+                        "metadata": {"name": spec.preferred_name},
+                        "spec": {"controllerName": spec.controller_name},
+                        "status": {"conditions": [{"type": "Accepted", "status": "True"}]},
+                    }
+                ]
+            }
+        )
+    )
+    result = (await detection.detect_components(runner, plan))[spec.key]
+    assert result.state == detection.COMPONENT_STATE_VERSION_UNKNOWN
+    assert env in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_gatewayclass_control_plane_version_label_is_reused():
+    runner = FakeRunner(
+        _istio_gatewayclass_objects([_deploy("istiod", "istio-system", version="1.29.10", labels={"app": "istiod"})])
+    )
+    result = (await detection.detect_components(runner, _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.namespace == "istio-system"
+    assert result.version == "1.29.10"
+
+
+@pytest.mark.asyncio
+async def test_gatewayclass_control_plane_version_falls_back_to_helm():
+    unversioned = _deploy("istiod", "istio-system", version="", labels={"app": "istiod"})
+    unversioned["metadata"]["labels"].pop("app.kubernetes.io/version")
+    unversioned["spec"]["template"] = {"spec": {"containers": [{"image": "docker.io/istio/pilot"}]}}
+    runner = FakeRunner(
+        _istio_gatewayclass_objects([unversioned]),
+        helm=[{"name": "istiod", "namespace": "istio-system", "chart": "istiod-1.29.10", "app_version": "1.29.10"}],
+    )
+    result = (await detection.detect_components(runner, _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.version == "1.29.10"
+
+
+@pytest.mark.asyncio
+async def test_gatewayclass_with_forbidden_deployment_list_stays_unknown():
+    runner = FakeRunner(_istio_gatewayclass_objects(), forbidden={"deployments"})
+    result = (await detection.detect_components(runner, _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_UNKNOWN
+    assert result.unknown
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [{"app": "istiod"}, {"istio.io/rev": "1-29-10"}],
+)
+@pytest.mark.asyncio
+async def test_gatewayclass_control_plane_label_matching(labels):
+    runner = FakeRunner(
+        _istio_gatewayclass_objects([_deploy("custom-controller", "istio-system", version="1.29.10", labels=labels)])
+    )
+    result = (await detection.detect_components(runner, _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.version == "1.29.10"
+
+
+@pytest.mark.parametrize("kind", ["statefulsets", "daemonsets"])
+@pytest.mark.asyncio
+async def test_gatewayclass_control_plane_workload_can_be_a_statefulset_or_daemonset(kind):
+    workload = _deploy("istiod", "istio-system", version="1.29.10", labels={"app": "istiod"})
+    runner = FakeRunner(_istio_gatewayclass_objects(**{kind: [workload]}))
+    result = (await detection.detect_components(runner, _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.namespace == "istio-system"
+    assert result.version == "1.29.10"
+
+
+@pytest.mark.asyncio
+async def test_gatewayclass_control_plane_service_is_present_but_fail_closed():
+    runner = FakeRunner(
+        _istio_gatewayclass_objects(services=[{"metadata": {"name": "istiod", "namespace": "istio-system"}}])
+    )
+    result = (await detection.detect_components(runner, _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_VERSION_UNKNOWN
+    assert result.namespace == "istio-system"
+
+
+@pytest.mark.asyncio
+async def test_gatewayclass_control_plane_version_from_chart_name():
+    unversioned = _deploy("istiod", "istio-system", version="", labels={"app": "istiod"})
+    unversioned["metadata"]["labels"].pop("app.kubernetes.io/version")
+    unversioned["spec"]["template"] = {"spec": {"containers": [{"image": "docker.io/istio/pilot"}]}}
+    runner = FakeRunner(
+        _istio_gatewayclass_objects([unversioned]),
+        helm=[
+            {
+                "name": "custom-release",
+                "namespace": "istio-system",
+                "chart": "istiod-1.29.10",
+                "app_version": "1.29.10",
+            }
+        ],
+    )
+    result = (await detection.detect_components(runner, _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.version == "1.29.10"
+
+
+@pytest.mark.asyncio
+async def test_envoy_gateway_control_plane_matches_eg_workload_names():
+    plan = _plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-inference-gateway"})
+    spec = detection._gateway_specs(plan)[0]
+    workload = _deploy("eg-controller", "envoy-gateway-system", version=spec.required_version or "0.0.0")
+    runner = FakeRunner(
+        _empty_objects(
+            gatewayclasses={
+                "items": [
+                    {
+                        "metadata": {"name": "envoy-ai-gateway"},
+                        "spec": {"controllerName": spec.controller_name},
+                        "status": {"conditions": [{"type": "Accepted", "status": "True"}]},
+                    }
+                ]
+            },
+            deployments={"items": [workload]},
+        )
+    )
+    result = (await detection.detect_components(runner, plan))["gateway:envoy-ai-gateway"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.namespace == "envoy-gateway-system"
+
+
+def test_failed_admin_record_operation_states_are_ignored():
+    data = {
+        "status": "failed",
+        "clusterId": "abc12345",
+        "op.gateway.namespace.state": "done",
+    }
+    assert detection.read_record_operation_states(data, cluster_id="abc12345") == {}
+    assert detection.read_record_operation_states({**data, "status": "complete"}, cluster_id="abc12345") == {
+        "gateway.namespace": "done"
+    }
+
+
+def test_failed_admin_record_is_not_merged_as_success_evidence():
+    spec = detection._gateway_specs(_plan(gateway={"provider": "istio", "name": "lens-inference-gateway"}))[0]
+    verified = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace="istio-system",
+        version=spec.required_version,
+        required_version=spec.required_version,
+    )
+    unknown = detection.ComponentDetection(
+        key=spec.key,
+        title=spec.title,
+        state=detection.COMPONENT_STATE_UNKNOWN,
+        namespace="lens-system-abc12345",
+        required_version=spec.required_version,
+    )
+    failed = {
+        **detection.marker_component_data({spec.key: verified}),
+        "status": "failed",
+        "completedAt": "2026-01-01T00:00:00Z",
+    }
+
+    merged_failed = detection.merge_admin_record_results({spec.key: unknown}, failed, [spec], cluster_id="abc12345")
+    assert merged_failed[spec.key].state == detection.COMPONENT_STATE_UNKNOWN
+
+    merged_complete = detection.merge_admin_record_results(
+        {spec.key: unknown}, {**failed, "status": "complete"}, [spec], cluster_id="abc12345"
+    )
+    assert merged_complete[spec.key].state == detection.COMPONENT_STATE_SKIPPED
 
 
 @pytest.mark.asyncio
@@ -1022,6 +1273,23 @@ case "${SCENARIO:-}" in
       *"get deployment node-feature-discovery-master"*readyReplicas*) printf '1' ;;
       *"get deployment node-feature-discovery-master"*spec.replicas*) printf '1' ;;
     esac ;;
+  gateway_istio)
+    case "$cmd" in
+      *"get gatewayclasses -o jsonpath="*) printf 'istio.io/gateway-controller|istio\n' ;;
+      *"get gatewayclass istio -o jsonpath="*controllerName*) printf 'istio.io/gateway-controller' ;;
+      *"get gatewayclass istio -o jsonpath="*Accepted*) printf 'True' ;;
+      *"get deployments,statefulsets,daemonsets --all-namespaces -o jsonpath="*)
+        if [[ "${GW_WORKLOADS_RC:-0}" != "0" ]]; then
+          echo "Error from server (Forbidden): forbidden" >&2
+          exit 1
+        fi
+        printf '%s' "${GW_WORKLOADS:-}" ;;
+      *"get services --all-namespaces -o jsonpath="*) printf '%s' "${GW_SERVICES:-}" ;;
+      *"get deployment "*metadata.labels*|*"get statefulset "*metadata.labels*|*"get daemonset "*metadata.labels*) printf '%s' "${GW_VERSION:-}" ;;
+      *"get deployment "*"containers[0].image"*|*"get statefulset "*"containers[0].image"*|*"get daemonset "*"containers[0].image"*) printf '%s' "${GW_IMAGE:-}" ;;
+      *"get deployment "*readyReplicas*|*"get statefulset "*readyReplicas*|*"get daemonset "*numberReady*) printf '1' ;;
+      *"get deployment "*spec.replicas*|*"get statefulset "*spec.replicas*|*"get daemonset "*desiredNumberScheduled*) printf '1' ;;
+    esac ;;
   gateway)
     case "$cmd" in
       *"get gatewayclasses -o jsonpath="*)
@@ -1030,8 +1298,9 @@ case "${SCENARIO:-}" in
         printf 'gateway.envoyproxy.io/gatewayclass-controller' ;;
       *"get gatewayclass envoy-ai-gateway -o jsonpath="*Accepted*)
         printf 'True' ;;
-      *"get deployments --all-namespaces -o jsonpath="*)
-        printf 'envoy-gateway-system/eg-controller\nenvoy-ai-gateway-system/ai-gateway-controller\n' ;;
+      *"get deployments,statefulsets,daemonsets --all-namespaces -o jsonpath="*)
+        printf 'Deployment|envoy-gateway-system/eg-controller\nDeployment|envoy-ai-gateway-system/ai-gateway-controller\n' ;;
+      *"get services --all-namespaces -o jsonpath="*) printf '' ;;
       *"get deployment ai-gateway-controller"*metadata.labels*)
         printf 'v0.7.0' ;;
       *"get deployment ai-gateway-controller"*readyReplicas*) printf '1' ;;
@@ -1170,6 +1439,171 @@ def test_bash_gatewayclass_uses_preferred_name_and_workload_priority(tmp_path):
     assert _bash_detect(tmp_path, spec, "gateway") == detection.COMPONENT_STATE_SKIPPED
 
 
+def _istio_gateway_bash_spec():
+    return detection._gateway_specs(_plan(gateway={"provider": "istio", "name": "lens-inference-gateway"}))[0]
+
+
+def test_bash_stale_gatewayclass_fails_closed_and_names_the_override(tmp_path):
+    record = _bash_detect_record(tmp_path, _istio_gateway_bash_spec(), "gateway_istio")
+    assert record["state"] == detection.COMPONENT_STATE_VERSION_UNKNOWN
+    assert "no istiod control plane was found in this cluster" in (record["detail"] or "")
+    assert "LENS_COMPONENT_GATEWAY_ISTIO=absent" in (record["detail"] or "")
+    assert record["namespace"] == "lens-system-abc12345"
+
+
+def test_bash_gatewayclass_version_and_label_matching(tmp_path):
+    spec = _istio_gateway_bash_spec()
+    by_name = _bash_detect_record(
+        tmp_path,
+        spec,
+        "gateway_istio",
+        {"GW_WORKLOADS": "Deployment|istio-system/istiod|istiod|||\n", "GW_VERSION": "1.29.10"},
+    )
+    assert by_name["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert by_name["namespace"] == "istio-system"
+    assert by_name["version"] == "1.29.10"
+
+    by_app = _bash_detect_record(
+        tmp_path,
+        spec,
+        "gateway_istio",
+        {"GW_WORKLOADS": "Deployment|istio-system/custom-controller|istiod|||\n", "GW_VERSION": "1.29.10"},
+    )
+    assert by_app["state"] == detection.COMPONENT_STATE_SKIPPED
+
+    by_rev = _bash_detect_record(
+        tmp_path,
+        spec,
+        "gateway_istio",
+        {"GW_WORKLOADS": "Deployment|istio-system/custom-controller||1-29-10||\n", "GW_VERSION": "1.29.10"},
+    )
+    assert by_rev["state"] == detection.COMPONENT_STATE_SKIPPED
+
+    by_template_app = _bash_detect_record(
+        tmp_path,
+        spec,
+        "gateway_istio",
+        {"GW_WORKLOADS": "Deployment|istio-system/custom-controller|||istiod|\n", "GW_VERSION": "1.29.10"},
+    )
+    assert by_template_app["state"] == detection.COMPONENT_STATE_SKIPPED
+
+    by_statefulset = _bash_detect_record(
+        tmp_path,
+        spec,
+        "gateway_istio",
+        {"GW_WORKLOADS": "StatefulSet|istio-system/istiod|istiod|||\n", "GW_VERSION": "1.29.10"},
+    )
+    assert by_statefulset["state"] == detection.COMPONENT_STATE_SKIPPED
+
+    by_daemonset = _bash_detect_record(
+        tmp_path,
+        spec,
+        "gateway_istio",
+        {"GW_WORKLOADS": "DaemonSet|istio-system/istiod|istiod|||\n", "GW_VERSION": "1.29.10"},
+    )
+    assert by_daemonset["state"] == detection.COMPONENT_STATE_SKIPPED
+
+
+_HELM_JSON = '[{"name":"istiod","namespace":"istio-system","chart":"istiod-1.29.10","app_version":"1.29.10"}]'
+
+
+def _strict_helm(tmp_path, payload: str) -> None:
+    helm = tmp_path / "helm"
+    helm.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'if [[ "$1" != "list" || "$2" != "--all-namespaces" || "$3" != "-o" || "$4" != "json" || $# -ne 4 ]]; then\n'
+        '  echo "unexpected helm arguments: $*" >&2\n'
+        "  exit 64\n"
+        "fi\n"
+        f"printf '%s' {payload!r}\n",
+        encoding="utf-8",
+    )
+    helm.chmod(0o755)
+
+
+def test_bash_gatewayclass_version_falls_back_to_helm(tmp_path):
+    _strict_helm(tmp_path, _HELM_JSON)
+    record = _bash_detect_record(tmp_path, _istio_gateway_bash_spec(), "gateway_istio")
+    assert record["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert record["namespace"] == "istio-system"
+    assert record["version"] == "1.29.10"
+
+
+def test_bash_gatewayclass_service_presence_is_fail_closed(tmp_path):
+    record = _bash_detect_record(
+        tmp_path,
+        _istio_gateway_bash_spec(),
+        "gateway_istio",
+        {"GW_SERVICES": "istio-system/istiod\n"},
+    )
+    assert record["state"] == detection.COMPONENT_STATE_VERSION_UNKNOWN
+    assert record["namespace"] == "istio-system"
+
+
+def test_bash_helm_helper_splits_three_release_names_and_matches_chart(tmp_path):
+    import os
+    import subprocess
+
+    _strict_helm(
+        tmp_path,
+        (
+            '[{"name":"aieg","namespace":"other-system","chart":"aieg-0.1.0","app_version":"0.1.0"},'
+            '{"name":"aieg-crd","namespace":"envoy-gateway-system","chart":"aieg-crd-0.2.0","app_version":"0.2.0"},'
+            '{"name":"eg","namespace":"envoy-gateway-system","chart":"eg-1.0.0","app_version":"1.0.0"},'
+            '{"name":"custom","namespace":"envoy-gateway-system","chart":"aieg-9.9.9","app_version":"9.9.9"}]'
+        ),
+    )
+    lines = detection.render_admin_detection_lines([_istio_gateway_bash_spec()])
+    start = next(index for index, line in enumerate(lines) if line.startswith("lens_helm_release_info() {"))
+    end = next(index for index, line in enumerate(lines) if line.startswith("lens_control_plane_service_namespace() {"))
+    script = "set -euo pipefail\n" + "\n".join(lines[start:end])
+    script += "\nlens_helm_release_info 'aieg aieg-crd eg' 'envoy-gateway-system'\n"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "envoy-gateway-system|0.2.0"
+
+
+def test_bash_helm_helper_matches_by_chart_name(tmp_path):
+    import os
+    import subprocess
+
+    _strict_helm(
+        tmp_path,
+        '[{"name":"custom","namespace":"envoy-gateway-system","chart":"aieg-9.9.9","app_version":"9.9.9"}]',
+    )
+    lines = detection.render_admin_detection_lines([_istio_gateway_bash_spec()])
+    start = next(index for index, line in enumerate(lines) if line.startswith("lens_helm_release_info() {"))
+    end = next(index for index, line in enumerate(lines) if line.startswith("lens_control_plane_service_namespace() {"))
+    script = "set -euo pipefail\n" + "\n".join(lines[start:end])
+    script += "\nlens_helm_release_info 'aieg' 'envoy-gateway-system'\n"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "envoy-gateway-system|9.9.9"
+
+
+def test_bash_gatewayclass_forbidden_deployments_stay_unknown(tmp_path):
+    record = _bash_detect_record(
+        tmp_path,
+        _istio_gateway_bash_spec(),
+        "gateway_istio",
+        {"GW_WORKLOADS_RC": "1"},
+    )
+    assert record["state"] == detection.COMPONENT_STATE_VERSION_UNKNOWN
+
+
 def test_crd_detection_requires_the_served_api_version():
     spec = detection.DetectionSpec(
         key="gateway.crds",
@@ -1220,6 +1654,7 @@ def _bash_detect_record(tmp_path, spec, scenario, env=None):
         "state": fields[1],
         "namespace": fields[2] or None,
         "version": fields[3] or None,
+        "detail": (fields[5] or None) if len(fields) > 5 else None,
         "controller_namespace": (fields[6] or None) if len(fields) > 6 else None,
     }
 

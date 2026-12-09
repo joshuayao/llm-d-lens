@@ -4060,6 +4060,15 @@ def test_pool_only_admin_script_is_rendered_without_operations():
     assert syntax.returncode == 0, syntax.stderr
 
 
+def test_rendered_admin_script_has_no_newline_in_a_sed_replacement():
+    import re
+
+    script = _render(_plan(), ["gateway.namespace"]).script
+    pattern = re.compile(r"(?<![A-Za-z0-9_])sed\b[^\n]*?'[^']*\\n[^']*'")
+    for line in script.splitlines():
+        assert not pattern.search(line), line
+
+
 def test_component_decisions_are_detected_once_and_recorded_after_the_last_operation():
     lws_plan = _plan(stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
     lws_script = _render(lws_plan, ["lws.namespace", "lws.crds", "lws.controller"]).script
@@ -4586,3 +4595,154 @@ def test_write_marker_bash32_array_safety_and_sanitized_roundtrip(tmp_path):
     assert authz["legacyAuthzClusterIds"] == "old-a,old-b"
     assert authz["gatewayUid"] == "gw-uid-123"
     assert components["empty.meta"]["namespace"] == "ns-empty"
+
+
+def test_stale_istio_gatewayclass_fails_closed_and_override_installs(tmp_path):
+    from llm_d_lens.versions import gateway_provider_version
+
+    version = gateway_provider_version("istio")
+    plan = _plan(gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-inference-gateway"})
+    generated = _render(plan, ["gateway.provider.0"])
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    istioctl_log = tmp_path / "istioctl.log"
+
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+case "$1" in
+  get)
+    case "$2" in
+      gatewayclasses) printf 'istio.io/gateway-controller|istio\n' ;;
+      gatewayclass)
+        case "$*" in
+          *Accepted*) printf 'True' ;;
+          *controllerName*) printf 'istio.io/gateway-controller' ;;
+        esac ;;
+      deployments|deployments,statefulsets,daemonsets|services) exit 0 ;;
+    esac ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    istioctl = bindir / "istioctl"
+    istioctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == version ]]; then printf \'%s\\n\' "' + str(version) + '"; exit 0; fi\n'
+        f"printf '%s\\n' \"$*\" >> {str(istioctl_log)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    istioctl.chmod(0o755)
+
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    base_env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "LENS_CACHE_DIR": str(tmp_path / "cache"),
+    }
+
+    blocked = subprocess.run(["bash", str(script)], env=base_env, capture_output=True, text=True, timeout=20)
+
+    assert blocked.returncode != 0
+    assert "no istiod control plane was found in this cluster" in blocked.stderr
+    assert "LENS_COMPONENT_GATEWAY_ISTIO=absent" in blocked.stderr
+    assert not istioctl_log.exists() or "install" not in istioctl_log.read_text(encoding="utf-8")
+
+    istioctl_log.write_text("", encoding="utf-8")
+    overridden = subprocess.run(
+        ["bash", str(script)],
+        env={**base_env, "LENS_COMPONENT_GATEWAY_ISTIO": "absent"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert overridden.returncode == 0, overridden.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+
+
+def test_failed_run_does_not_overwrite_the_admin_verification_record(tmp_path):
+    generated = _render(_plan(), ["gateway.namespace"])
+    script = generated.script
+    start = script.index("lens_marker_escape() {")
+    end = script.index("\non_exit() {", start)
+    helpers = script[start:end]
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl_log = tmp_path / "kubectl.log"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\n\' "$*" >> "$KUBECTL_LOG"\n'
+        'if [[ "$*" == *"-f -"* ]]; then cat >/dev/null; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+
+    for name in ("record-data", "crd-created", "namespace-created", "op-state"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+
+    def _run(status: str) -> str:
+        kubectl_log.write_text("", encoding="utf-8")
+        probe = (
+            "set -euo pipefail\n"
+            f"TMP_DIR={str(tmp_path)!r}\n"
+            "MARKER_NAME=marker\n"
+            "MARKER_NAMESPACE=default\n"
+            f"PLAN_HASH={'a' * 64}\n"
+            f"PLAN_HASH16={'a' * 16}\n"
+            f"CLUSTER_ID={CLUSTER_ID}\n"
+            "STARTED_AT=2026-01-01T00:00:00Z\n"
+            "DONE_OPS=gateway.namespace\n"
+            f"RECORD_DATA_FILE={str(tmp_path / 'record-data')!r}\n"
+            f"CRD_CREATED_FILE={str(tmp_path / 'crd-created')!r}\n"
+            f"NAMESPACE_CREATED_FILE={str(tmp_path / 'namespace-created')!r}\n"
+            f"OP_STATE_FILE={str(tmp_path / 'op-state')!r}\n"
+            f"LENS_RECORD_NAMESPACE={LENS_NAMESPACE}\n"
+            "LENS_RECORD_NAME=lens-admin-verification\n"
+            "MARKER_WRITTEN=0\n"
+            "MARKER_WRITING=0\n"
+            "MARKER_COMPONENT_LINES=()\n"
+            "GATEWAY_PORT=''\n"
+            "GATEWAY_NODE_ADDRESS=''\n"
+            "GATEWAY_ADDRESS=''\n"
+            "GATEWAY_UID=''\n"
+            "MONITORING_PROMETHEUS_NODE_PORT=''\n"
+            "MONITORING_GRAFANA_NODE_PORT=''\n"
+            "GRAFANA_NODE_PORT=''\n"
+            "MONITORING_PROMETHEUS_SERVICE_NAMESPACE=''\n"
+            "MONITORING_PROMETHEUS_SERVICE_PORT=''\n"
+            "MONITORING_GRAFANA_SERVICE_NAMESPACE=''\n"
+            "MONITORING_GRAFANA_SERVICE_PORT=''\n"
+            "MONITORING_HOST=''\n"
+            "MONITORING_PROMETHEUS_SERVICE=''\n"
+            "MONITORING_GRAFANA_SERVICE=''\n"
+            f"{helpers}\n"
+            f"write_marker {status}\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", probe],
+            text=True,
+            capture_output=True,
+            check=False,
+            env={
+                **os.environ,
+                "PATH": f"{bindir}:{os.environ['PATH']}",
+                "KUBECTL_LOG": str(kubectl_log),
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        return kubectl_log.read_text(encoding="utf-8")
+
+    complete_log = _run("complete")
+    failed_log = _run("failed")
+
+    assert "lens-admin-verification" in complete_log
+    assert "lens-admin-verification" not in failed_log
