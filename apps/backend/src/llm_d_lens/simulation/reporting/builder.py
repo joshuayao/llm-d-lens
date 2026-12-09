@@ -31,7 +31,7 @@ from llm_d_lens.infrastructure.storage.downloads import ensure_within_root
 from llm_d_lens.infrastructure.storage.paths import storage_path
 
 from ..forensics import analyze_forensics
-from ..models import ArtifactRecord, SimulationTask
+from ..models import ArtifactRecord, SimulationTask, SimulationTaskStatus
 from ..telemetry_live import classify_error_category
 from ..telemetry_post import (
     CLIENT_SERIES_SCHEMA_VERSION,
@@ -331,8 +331,14 @@ def render_run_manifest(
     *,
     server_telemetry: dict[str, Any] | None = None,
     clock: dict[str, Any] | None = None,
+    terminal_status: SimulationTaskStatus | None = None,
 ) -> dict[str, Any]:
-    """Build a sanitized reproducible run manifest dictionary."""
+    """Build a sanitized reproducible run manifest dictionary.
+
+    ``terminal_status`` lets a task whose recorded status is still ``running``
+    (because post-run finalization has not finished yet) record its real final
+    outcome in the manifest.
+    """
     options = _plain_json_value(task.simulation.backend_options)
     if not isinstance(options, dict):
         options = {}
@@ -361,7 +367,7 @@ def render_run_manifest(
         "schema_version": 1,
         "task_id": task.id,
         "name": task.name,
-        "status": task.status,
+        "status": terminal_status or task.status,
         "backend": task.simulation.backend,
         "backend_version": (
             task.result.backend_version if task.result and task.result.backend_version else task.backend_version
@@ -1003,6 +1009,7 @@ def render_html_report(
     grafana_links: list[dict[str, Any]] | None = None,
     run_manifest: dict[str, Any] | None = None,
     records: list[ArtifactRecord] | None = None,
+    terminal_status: SimulationTaskStatus | None = None,
 ) -> str:
     """Render a self-contained zero-external-URL HTML report under 10 MB."""
     template_html, charts_js = _load_reporting_assets()
@@ -1014,7 +1021,11 @@ def render_html_report(
             server_telemetry = {**server_telemetry, "pools": pool_views}
     options = _plain_json_value(task.simulation.backend_options) or {}
     error_samples, error_counts = _collect_error_samples(records, limit=200)
-    manifest = run_manifest or render_run_manifest(task, server_telemetry=server_telemetry)
+    manifest = run_manifest or render_run_manifest(
+        task,
+        server_telemetry=server_telemetry,
+        terminal_status=terminal_status,
+    )
     effective_client_series: dict[str, Any]
     if isinstance(client_series, Mapping):
         effective_client_series = dict(client_series)
@@ -1036,7 +1047,7 @@ def render_html_report(
             "dataset": task.prompt.dataset.name or (Path(task.prompt.trace.path).name or None),
             "trace_format": task.prompt.trace.format,
             "scenario": task.scenario,
-            "status": task.status,
+            "status": terminal_status or task.status,
             "backend": task.simulation.backend,
             "backend_version": (
                 task.result.backend_version if task.result and task.result.backend_version else task.backend_version
@@ -1130,6 +1141,7 @@ def build_report_artifacts(
     clock: dict[str, Any] | None = None,
     records: list[ArtifactRecord] | None = None,
     report_dir: Path | None = None,
+    terminal_status: SimulationTaskStatus | None = None,
 ) -> dict[str, Path]:
     """Atomically write all post-run report artifacts under ``task_dir/artifacts/report/``."""
     task_dir = Path(task.task_dir)
@@ -1148,7 +1160,12 @@ def build_report_artifacts(
     safe_sessions = redact_manifest_payload(
         _plain_json_value(sessions_summary or {"available": False, "reason": "Session correlation unavailable"})
     )
-    manifest_dict = render_run_manifest(task, server_telemetry=safe_server, clock=clock)
+    manifest_dict = render_run_manifest(
+        task,
+        server_telemetry=safe_server,
+        clock=clock,
+        terminal_status=terminal_status,
+    )
     csv_text = render_summary_csv(
         task,
         client_series=safe_client,
@@ -1164,6 +1181,7 @@ def build_report_artifacts(
         grafana_links=grafana_links,
         run_manifest=manifest_dict,
         records=records,
+        terminal_status=terminal_status,
     )
 
     written: dict[str, Path] = {}

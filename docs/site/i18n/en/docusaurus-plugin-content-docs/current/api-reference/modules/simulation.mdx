@@ -900,7 +900,7 @@ Retrieve persisted post-run telemetry, forensics verdict, and section-filtered d
       - `warmup_seconds` (`float`, optional): override the warmup window in seconds for on-the-fly Steady-State vs Full Run recalculation
     - Permissions: `simulation:task:read` + `require_cluster_access`
 
-    Response: `200 OK` with persisted `forensics`, `summary`, `client_series` (including schema v5 `client_series.slot_lanes` for slot-packed **Sessions over Time** swimlanes), `server_telemetry` (including `accelerator_summary` and `hardware_profiles[].models` / `hardware_profiles[].allocated_accelerators` when hardware telemetry is collected), and `sessions_summary` (scoped to `section`). For Model Services that route to several InferencePools, `forensics.pools[]` holds one analysis per pool, `forensics.service_summary` holds the request split and bottleneck pool, and `server_telemetry.pools[]` holds pool-scoped telemetry.
+    Response: `200 OK` with persisted `forensics`, `summary`, `client_series` (including schema v5 `client_series.slot_lanes` for slot-packed **Sessions over Time** swimlanes), `server_telemetry` (including `accelerator_summary` and `hardware_profiles[].models` / `hardware_profiles[].allocated_accelerators` when hardware telemetry is collected), and `sessions_summary` (scoped to `section`). While a run's post-run telemetry and report are still being generated, the response sets `computing: true` (also mirrored as `capabilities.computing`) and `capabilities.partial: true`; clients should poll again instead of treating the current client-only data as final. For Model Services that route to several InferencePools, `forensics.pools[]` holds one analysis per pool, `forensics.service_summary` holds the request split and bottleneck pool, and `server_telemetry.pools[]` holds pool-scoped telemetry.
   </TabItem>
   <TabItem value="python-api" label="Python API">
 
@@ -1027,6 +1027,8 @@ Stop an active Simulation task.
       "status": "cancelling"
     }
     ```
+
+    `status` is `cancelling` when the run was still active. If the workload has already finished and post-run telemetry/report generation is in progress, it is `already_finalizing` and the task outcome and progress message are left unchanged.
   </TabItem>
   <TabItem value="python-api" label="Python API">
 

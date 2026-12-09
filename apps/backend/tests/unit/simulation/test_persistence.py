@@ -457,6 +457,32 @@ async def test_failed_run_attaches_partial_report_artifacts(simulation_root, mon
 
 
 @pytest.mark.asyncio
+async def test_stop_task_leaves_outcome_untouched_while_finalizing(simulation_root, monkeypatch):
+    from llm_d_lens.simulation import service as simulation_service
+
+    task = task_record(simulation_root, "1234abc9")
+    task.status = "running"
+    task.progress_percent = 98
+    task.progress_message = "Collecting telemetry and building report"
+    simulation_service.finalizing_tasks.add(task.id)
+
+    async def load(_task_id):
+        return task
+
+    async def fail_save(_task):
+        raise AssertionError("stop_task must not persist while finalizing")
+
+    monkeypatch.setattr(simulation_service, "load_task", load)
+    monkeypatch.setattr(simulation_service, "save_task", fail_save)
+
+    result = await simulation_service.stop_task(task.id)
+
+    assert result == "already_finalizing"
+    assert task.status == "running"
+    assert task.progress_message == "Collecting telemetry and building report"
+
+
+@pytest.mark.asyncio
 async def test_get_task_failed_minimal_result_skips_timeline_backfills(simulation_root, monkeypatch):
     from llm_d_lens.db.dao.simulation_task import SimulationTaskDao
     from llm_d_lens.simulation import service as simulation_service

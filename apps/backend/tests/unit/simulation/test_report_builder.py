@@ -7902,6 +7902,22 @@ async function runCase(payload) {
     )
 
 
+def test_build_report_artifacts_records_explicit_terminal_status_while_task_running(sim_env: Path) -> None:
+    from llm_d_lens.simulation.reporting.builder import build_report_artifacts, render_run_manifest
+
+    task = _make_task("0000003b", status="running", with_result=False)
+
+    # While post-run finalization still exposes the task as running, the report
+    # and manifest must record the real terminal outcome.
+    assert render_run_manifest(task)["status"] == "running"
+    assert render_run_manifest(task, terminal_status="completed")["status"] == "completed"
+
+    written = build_report_artifacts(task, client_series={}, terminal_status="completed")
+    manifest_text = written["run_manifest"].read_text(encoding="utf-8")
+    assert "status: completed" in manifest_text
+    assert '"status":"completed"' in written["report_html"].read_text(encoding="utf-8")
+
+
 def test_bundle_tar_gz_prefers_root_and_skips_checkpoints_and_manifest_preserves_zero_ratios(
     sim_env: Path,
 ) -> None:

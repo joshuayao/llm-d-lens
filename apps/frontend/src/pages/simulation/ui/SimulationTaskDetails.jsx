@@ -66,6 +66,7 @@ import { getDeploymentExecutions } from '../../optimization';
 import {
     RUNNING_STATUSES,
     STOPPABLE_STATUSES,
+    TERMINAL_STATUSES,
     VIRTUAL_NIC_RE,
     arrayFrom,
     backendOptionLabel,
@@ -134,6 +135,61 @@ const COMPUTING_TASK_STATUSES = new Set([
     'generating_report',
     'computing',
 ]);
+
+// A terminal run may finish before the backend has written its server telemetry.
+// Retry briefly (1s, 2s, 4s) while the payload says it is still computing or the
+// client-only scope is fresh.
+const TELEMETRY_RETRY_DELAYS_MS = [1000, 2000, 4000];
+const TELEMETRY_RETRY_FRESH_MS = 15000;
+
+function telemetryHasServerData(payload) {
+    const server = payload?.server_telemetry;
+    if (!server || typeof server !== 'object') return false;
+    return server.available !== false && String(server.status || '').toLowerCase() !== 'unavailable';
+}
+
+function telemetryScopeOf(payload) {
+    return String(
+        payload?.forensics?.telemetry_scope
+        ?? payload?.telemetry_scope
+        ?? payload?.telemetryScope
+        ?? '',
+    ).toLowerCase();
+}
+
+function taskCollectsServerTelemetry(task) {
+    const options = task?.simulation?.backend_options || task?.backend_options || {};
+    return options.collect_server_telemetry !== false;
+}
+
+function taskUsesExternalEndpoint(task, payload) {
+    const mode = String(
+        task?.endpoint_mode || payload?.run_manifest?.target?.endpoint_mode || '',
+    ).trim().toLowerCase();
+    return Boolean(mode) && mode !== 'deployment';
+}
+
+/** Whether a terminal task's telemetry should be fetched again after a short wait. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function shouldRetryTaskTelemetry({
+    payload,
+    task,
+    attempt = 0,
+    delays = TELEMETRY_RETRY_DELAYS_MS,
+    terminalTransitionAt = 0,
+} = {}) {
+    if (!payload || attempt >= (delays?.length || 0)) return false;
+    if (telemetryHasServerData(payload)) return false;
+    // Genuinely client-only runs never gain server telemetry.
+    if (!taskCollectsServerTelemetry(task) || taskUsesExternalEndpoint(task, payload)) return false;
+    if (payload.computing === true || payload.telemetry_status?.computing === true) return true;
+    const scope = telemetryScopeOf(payload);
+    if (scope !== 'client_only' && scope !== 'client_only_legacy') return false;
+    // Compare two client-side timestamps so a skewed browser/server clock does
+    // not suppress the retry. An already-terminal page has no transition.
+    if (!terminalTransitionAt) return false;
+    return Date.now() - terminalTransitionAt < TELEMETRY_RETRY_FRESH_MS;
+}
 
 const STANDARD_ARTIFACT_KINDS = [
     {
@@ -2402,7 +2458,7 @@ export function AskAiModal({
     );
 }
 
-export default function SimulationTaskDetails({ onNavigate }) {
+export default function SimulationTaskDetails({ onNavigate, telemetryRetryDelays = TELEMETRY_RETRY_DELAYS_MS }) {
     const params = new URLSearchParams(window.location.search);
     const routeTaskId = params.get('taskId') || '';
 
@@ -2415,6 +2471,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
     const [liveError, setLiveError] = useState('');
     const [telemetry, setTelemetry] = useState(null);
     const [telemetryLoading, setTelemetryLoading] = useState(false);
+    const [telemetryRetrying, setTelemetryRetrying] = useState(false);
     const [telemetryNotice, setTelemetryNotice] = useState('');
     const [postTab, setPostTab] = useState('overview');
     const [poolScope, setPoolScope] = useState('');
@@ -2442,6 +2499,10 @@ export default function SimulationTaskDetails({ onNavigate }) {
     useEffect(() => {
         taskRef.current = task;
     }, [task]);
+    const previousTaskStatusRef = useRef('');
+    const terminalTransitionAtRef = useRef(0);
+    const telemetryRetryDelaysRef = useRef(telemetryRetryDelays);
+    telemetryRetryDelaysRef.current = telemetryRetryDelays;
 
     const clearAnchorHighlight = useCallback(() => {
         if (anchorHighlightTimerRef.current !== null && typeof window !== 'undefined') {
@@ -2508,6 +2569,17 @@ export default function SimulationTaskDetails({ onNavigate }) {
     const hasTask = Boolean(task);
     const taskStartedAt = task?.started_at;
 
+    useEffect(() => {
+        const previous = previousTaskStatusRef.current;
+        previousTaskStatusRef.current = taskStatus;
+        // Only a real non-terminal -> terminal transition starts the fresh
+        // telemetry window. Opening on an already-terminal task records nothing.
+        if (!taskStatus || !previous || previous === taskStatus) return;
+        if (!TERMINAL_STATUSES.has(previous) && TERMINAL_STATUSES.has(taskStatus)) {
+            terminalTransitionAtRef.current = Date.now();
+        }
+    }, [taskStatus]);
+
     const loadBackends = useCallback(async () => {
         try {
             const payload = await requestJson('/api/v1/simulation/backends');
@@ -2560,6 +2632,9 @@ export default function SimulationTaskDetails({ onNavigate }) {
         setLiveError('');
         setTelemetry(null);
         setTelemetryNotice('');
+        setTelemetryRetrying(false);
+        previousTaskStatusRef.current = '';
+        terminalTransitionAtRef.current = 0;
         setPostTab('overview');
         setPoolScope('');
         setSystemInitialNode(undefined);
@@ -2596,25 +2671,54 @@ export default function SimulationTaskDetails({ onNavigate }) {
     useEffect(() => {
         if (!taskId || isRunning || !hasTask) return undefined;
         const controller = new AbortController();
-        setTelemetryLoading(true);
-        setTelemetryNotice('');
-        getTaskTelemetry(taskId, { section: 'all' }, { signal: controller.signal })
-            .then((payload) => {
-                if (!controller.signal.aborted) {
-                    setTelemetry(payload || deriveLegacyTelemetryFromTask(taskRef.current));
-                    setTelemetryNotice('');
+        let retryTimer = null;
+        let attempt = 0;
+        const retryDelays = Array.isArray(telemetryRetryDelaysRef.current)
+            ? telemetryRetryDelaysRef.current
+            : TELEMETRY_RETRY_DELAYS_MS;
+        setTelemetryRetrying(false);
+
+        const loadTelemetry = async () => {
+            setTelemetryLoading(true);
+            setTelemetryNotice('');
+            try {
+                const payload = await getTaskTelemetry(taskId, { section: 'all' }, { signal: controller.signal });
+                if (controller.signal.aborted) return;
+                setTelemetry(payload || deriveLegacyTelemetryFromTask(taskRef.current));
+                setTelemetryNotice('');
+                if (shouldRetryTaskTelemetry({
+                    payload,
+                    task: taskRef.current,
+                    attempt,
+                    delays: retryDelays,
+                    terminalTransitionAt: terminalTransitionAtRef.current,
+                })) {
+                    const delay = retryDelays[attempt] ?? 0;
+                    attempt += 1;
+                    setTelemetryRetrying(true);
+                    retryTimer = window.setTimeout(() => {
+                        retryTimer = null;
+                        void loadTelemetry();
+                    }, delay);
+                    return;
                 }
-            })
-            .catch((nextError) => {
+                setTelemetryRetrying(false);
+            } catch (nextError) {
                 if (!controller.signal.aborted) {
                     setTelemetry(deriveLegacyTelemetryFromTask(taskRef.current));
                     setTelemetryNotice(`Loaded fallback client summary (${nextError.message}).`);
+                    setTelemetryRetrying(false);
                 }
-            })
-            .finally(() => {
+            } finally {
                 if (!controller.signal.aborted) setTelemetryLoading(false);
-            });
-        return () => controller.abort();
+            }
+        };
+
+        void loadTelemetry();
+        return () => {
+            controller.abort();
+            if (retryTimer !== null) window.clearTimeout(retryTimer);
+        };
     }, [hasTask, isRunning, taskId, taskStatus]);
 
     useEffect(() => {
@@ -2658,11 +2762,16 @@ export default function SimulationTaskDetails({ onNavigate }) {
             const payload = await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(taskId)}/stop`, {
                 method: 'POST',
             });
-            setTask((current) => (current ? {
-                ...current,
-                status: payload?.status || 'cancelling',
-                progress_message: 'Cancellation requested',
-            } : current));
+            // "already_finalizing" means the run already finished and is only
+            // writing its report. Keep the running state so polling continues
+            // until the terminal status arrives.
+            if (payload?.status !== 'already_finalizing') {
+                setTask((current) => (current ? {
+                    ...current,
+                    status: payload?.status || 'cancelling',
+                    progress_message: 'Cancellation requested',
+                } : current));
+            }
         } catch (nextError) {
             setActionError(`Unable to stop simulation: ${nextError.message}`);
         } finally {
@@ -2821,6 +2930,7 @@ export default function SimulationTaskDetails({ onNavigate }) {
     const resultWarnings = Array.isArray(result?.warnings) ? result.warnings : [];
     const telemetryComputing = Boolean(
         telemetryLoading
+        || telemetryRetrying
         || COMPUTING_TASK_STATUSES.has(taskStatus)
         || telemetry?.computing
         || telemetry?.telemetry_status?.computing

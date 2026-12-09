@@ -842,6 +842,33 @@ async def test_service_get_task_telemetry_auto_rederives_stale_v1_and_respects_w
         service.reset_service_state()
 
 
+@pytest.mark.asyncio
+async def test_service_get_task_telemetry_reports_computing_while_finalizing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from llm_d_lens.simulation import service
+
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path / "data"))
+    service.reset_service_state()
+    try:
+        task_id = "bc8de4f1"
+        task = _make_task(task_id, duration_seconds=32)
+        task.task_dir = str(service.task_root() / task_id)
+        task.status = "running"
+        task.result = None
+        await service.save_task(task)
+        service.finalizing_tasks.add(task_id)
+
+        tel = await service.get_task_telemetry(task_id)
+
+        assert tel["computing"] is True
+        assert tel["capabilities"]["computing"] is True
+        assert tel["capabilities"]["partial"] is True
+    finally:
+        service.reset_service_state()
+
+
 def test_forensics_rejects_bogus_queue_bound_on_zero_waiting_samples(tmp_path: Path) -> None:
     """Prometheus le='0.3' histogram interpolation with 0% waiting samples must not trigger queue_bound."""
     task = _make_task("bc8de401").model_copy(update={"task_dir": str(tmp_path)})

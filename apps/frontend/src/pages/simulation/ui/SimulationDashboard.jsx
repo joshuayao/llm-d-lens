@@ -2259,8 +2259,10 @@ export default function SimulationDashboard({ onNavigate, onToggleMobileNav, emb
             const payload = await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(id)}/stop`, {
                 method: 'POST',
             });
+            // "already_finalizing" means the run already finished and is only
+            // writing its report; leave the row running so polling continues.
             setTasks((current) => current.map((item) => (
-                (item.id || item.task_id) === id
+                (item.id || item.task_id) === id && payload?.status !== 'already_finalizing'
                     ? { ...item, status: payload?.status || 'cancelling', progress_message: 'Cancellation requested' }
                     : item
             )));

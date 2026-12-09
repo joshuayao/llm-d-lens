@@ -464,8 +464,8 @@ async def stop_simulation_task(task_id: str, request: Request = None) -> dict[st
         raise HTTPException(status_code=404, detail="Simulation task not found")
     require_cluster_access(current_principal(request), getattr(task, "endpoint_cluster_id", None))
     try:
-        await stop_task(task_id)
-        return {"task_id": task_id, "status": "cancelling"}
+        status = await stop_task(task_id)
+        return {"task_id": task_id, "status": status}
     except SimulationConfigurationError as error:
         code = 404 if str(error) == "Simulation task not found" else 400
         raise HTTPException(status_code=code, detail=str(error)) from error

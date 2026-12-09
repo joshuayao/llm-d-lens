@@ -107,6 +107,7 @@ TASK_ID_PATTERN = re.compile(r"^[0-9a-f]{8}$")
 tasks: dict[str, SimulationTask] = {}
 controllers: dict[str, asyncio.Event] = {}
 runners: dict[str, asyncio.Task[None]] = {}
+finalizing_tasks: set[str] = set()
 save_locks: dict[str, asyncio.Lock] = {}
 save_jobs: dict[str, set[asyncio.Task[None]]] = {}
 pending_creates = 0
@@ -1120,6 +1121,7 @@ async def get_task_telemetry(
     task = await load_task(task_id)
     if task is None:
         raise SimulationConfigurationError("Simulation task not found")
+    computing = task.id in finalizing_tasks
     if warmup_seconds is not None and (
         not math.isfinite(warmup_seconds)
         or warmup_seconds < 0
@@ -1349,6 +1351,7 @@ async def get_task_telemetry(
             isinstance(server_telemetry.get("system"), dict) and server_telemetry["system"].get("available")
         ),
         "telemetry_scope": forensics.get("telemetry_scope"),
+        "computing": computing,
         "partial": bool(forensics.get("partial") or is_partial),
         "legacy": bool(forensics.get("legacy")),
     }
@@ -1356,6 +1359,10 @@ async def get_task_telemetry(
     payload: dict[str, Any] = {
         "task_id": task.id,
         "section": section,
+        # True while the run's post-run telemetry and report are still being
+        # generated. Clients should poll again instead of treating the current
+        # client-only data as the final result.
+        "computing": computing,
         "capabilities": capabilities,
         "target_deployments": target_deployments,
     }
@@ -4048,7 +4055,12 @@ async def _ensure_model_service_gateway(task: SimulationTask) -> None:
         raise SimulationConfigurationError(f"{prefix}{repair} {operation.message}".strip())
 
 
-async def _finalize_post_run_reporting(task: SimulationTask, *, partial: bool) -> None:
+async def _finalize_post_run_reporting(
+    task: SimulationTask,
+    *,
+    partial: bool,
+    terminal_status: SimulationTaskStatus | None = None,
+) -> None:
     backend_dir = Path(task.task_dir) / "artifacts" / task.simulation.backend
     if task.result is None and not backend_dir.is_dir():
         return
@@ -4087,6 +4099,7 @@ async def _finalize_post_run_reporting(task: SimulationTask, *, partial: bool) -
             grafana_links=telemetry.get("grafana_links"),
             clock=telemetry.get("clock"),
             records=records,
+            terminal_status=terminal_status,
         )
         media_map = {
             "forensics": "application/json",
@@ -4237,34 +4250,51 @@ async def _run_task(task: SimulationTask) -> None:
         task.artifacts_incomplete = context.artifacts_incomplete
         # Drain progress saves while still running so ingestion cannot replace the snapshot during verification.
         await _await_saves(task.id)
-        # Set the terminal status before generating reports: run-manifest.yaml
-        # records task.status, so leaving it "running" here produced a manifest
-        # that contradicted the task's final failed/cancelled state. No save
-        # happens during finalization, so this cannot ingest a partial snapshot.
-        task.status = terminal_status
+        # Keep the task non-terminal while post-run telemetry and reports are
+        # generated. Otherwise GET /tasks/{id} reports the run as finished
+        # before server-telemetry.json exists, and clients that cache telemetry
+        # stay on a client-only view. The real outcome is passed explicitly to
+        # the report builders and only recorded once finalization is complete.
         if terminal_status == "completed":
             task.progress_percent = 98
             task.progress_message = "Collecting telemetry and building report"
-        lock = artifact_locks.setdefault(task.id, asyncio.Lock())
-        async with lock:
-            await _finalize_post_run_reporting(
-                task,
-                partial=(terminal_status != "completed" or task.artifacts_incomplete),
+        finalizing_tasks.add(task.id)
+        try:
+            lock = artifact_locks.setdefault(task.id, asyncio.Lock())
+            async with lock:
+                await _finalize_post_run_reporting(
+                    task,
+                    partial=(terminal_status != "completed" or task.artifacts_incomplete),
+                    terminal_status=terminal_status,
+                )
+        except Exception:
+            logger.warning(
+                "Post-run finalization failed for task %s; persisting terminal status without full artifacts",
+                task.id,
+                exc_info=True,
             )
-        if terminal_status == "completed":
-            task.progress_percent = 100
-            task.progress_message = "Simulation completed"
+        finally:
+            finalizing_tasks.discard(task.id)
+            task.status = terminal_status
+            if terminal_status == "completed":
+                task.progress_percent = 100
+                task.progress_message = "Simulation completed"
         await verify_simulation_context(task)
         controllers.pop(task.id, None)
         await save_task(task)
 
 
-async def stop_task(task_id: str) -> None:
+async def stop_task(task_id: str) -> str:
     task = await load_task(task_id)
     if task is None:
         raise SimulationConfigurationError("Simulation task not found")
+    if task_id in finalizing_tasks:
+        # The workload has already finished and post-run telemetry/reporting is
+        # being generated. Cancelling now cannot change the outcome, so leave
+        # the task's status and progress message untouched.
+        return "already_finalizing"
     if task.status not in {"queued", "running"}:
-        return
+        return "cancelling"
     controller = controllers.get(task_id)
     if controller is not None:
         controller.set()
@@ -4283,6 +4313,7 @@ async def stop_task(task_id: str) -> None:
         task.completed_at = _now()
     task.progress_message = "Cancellation requested"
     await save_task(task)
+    return "cancelling"
 
 
 async def delete_task(task_id: str) -> None:
@@ -4343,6 +4374,7 @@ def reset_service_state() -> None:
     tasks.clear()
     controllers.clear()
     runners.clear()
+    finalizing_tasks.clear()
     save_locks.clear()
     save_jobs.clear()
     pending_creates = 0

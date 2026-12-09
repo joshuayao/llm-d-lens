@@ -86,6 +86,7 @@ import SimulationTaskDetails, {
     buildBottleneckAskAiPrompt,
     isSameBottleneckFinding,
     loadSavedAskAiAnalysis,
+    shouldRetryTaskTelemetry,
     summarizeAskAiHardwareContext,
 } from '../SimulationTaskDetails';
 import {
@@ -2489,6 +2490,129 @@ test('SimulationDashboard preserves paginated compare IDs while pruning 404s and
             assert.match(doc.body.textContent, /Selected to compare \(1\/3\)/);
             assert.doesNotMatch(doc.body.textContent, /Compare Simulation Runs/);
             assert.equal(globalThis.window.location.search, '?compare=sim-2');
+        },
+    );
+});
+
+test('SimulationDashboard keeps the running state when stop returns already_finalizing', async (t) => {
+    const task = makeRichTask({
+        id: 'sim-dash-stop-finalizing-1',
+        name: 'dash-finalizing-run',
+        status: 'running',
+    });
+    let stopCalls = 0;
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.startsWith('/api/v1/simulation/tasks?')) {
+                return Response.json({
+                    tasks: [task],
+                    total: 1,
+                    counts: { queued: 0, running: 1, completed: 0, failed: 0, cancelled: 0 },
+                    facets: { backends: [], models: [], datasets: [], trace_formats: [], endpoints: [] },
+                });
+            }
+            if (url.includes('/stop')) {
+                stopCalls += 1;
+                return Response.json({ status: 'already_finalizing' });
+            }
+            return Response.json({ items: [], backends: [], scenarios: [], datasets: [] });
+        },
+        async ({ root, doc, flush }) => {
+            globalThis.window.location = new URL('http://localhost/');
+            await act(async () => {
+                root.render(<SimulationDashboard initialAction="new" />);
+            });
+            await flush();
+            await flush();
+
+            const trigger = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Actions for dash-finalizing-run',
+            )[0];
+            assert.ok(trigger, 'Expected the task actions menu');
+            await act(async () => {
+                reactProps(trigger).onClick({ preventDefault() {}, stopPropagation() {} });
+            });
+            const stopItem = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Stop',
+            )[0];
+            assert.ok(stopItem, 'Expected the Stop action');
+
+            await act(async () => {
+                reactProps(stopItem).onClick({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            assert.equal(stopCalls, 1);
+            // The row must still be running: Stop is present and the
+            // non-running actions (Rerun / Delete Task) stay hidden.
+            assert.ok(findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Stop',
+            ).length > 0, 'The running row must keep its Stop action');
+            assert.equal(findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Delete Task',
+            ).length, 0, 'The delete guard must still see a running task');
+        },
+    );
+});
+
+test('SimulationDashboard applies the cancelling status from the stop response', async (t) => {
+    const task = makeRichTask({
+        id: 'sim-dash-stop-cancelling-1',
+        name: 'dash-cancelling-run',
+        status: 'running',
+    });
+    let stopCalls = 0;
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.startsWith('/api/v1/simulation/tasks?')) {
+                return Response.json({
+                    tasks: [task],
+                    total: 1,
+                    counts: { queued: 0, running: 1, completed: 0, failed: 0, cancelled: 0 },
+                    facets: { backends: [], models: [], datasets: [], trace_formats: [], endpoints: [] },
+                });
+            }
+            if (url.includes('/stop')) {
+                stopCalls += 1;
+                return Response.json({ status: 'cancelling' });
+            }
+            return Response.json({ items: [], backends: [], scenarios: [], datasets: [] });
+        },
+        async ({ root, doc, flush }) => {
+            globalThis.window.location = new URL('http://localhost/');
+            await act(async () => {
+                root.render(<SimulationDashboard initialAction="new" />);
+            });
+            await flush();
+            await flush();
+
+            const trigger = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Actions for dash-cancelling-run',
+            )[0];
+            assert.ok(trigger, 'Expected the task actions menu');
+            await act(async () => {
+                reactProps(trigger).onClick({ preventDefault() {}, stopPropagation() {} });
+            });
+            const stopItem = findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Stop',
+            )[0];
+            assert.ok(stopItem, 'Expected the Stop action');
+
+            await act(async () => {
+                reactProps(stopItem).onClick({ preventDefault() {}, stopPropagation() {} });
+            });
+            await flush();
+            assert.equal(stopCalls, 1);
+            assert.match(doc.body.textContent, /Cancelling/);
         },
     );
 });
@@ -18497,6 +18621,316 @@ test('t179: SimulationTaskDetails shows computing overlays while getTaskTelemetr
             const resolvedOverlays = findElements(doc.body, (el) => el.getAttribute?.('data-computing-overlay') === 'true');
             assert.equal(resolvedOverlays.length, 0, 'Expected computing overlays to disappear once getTaskTelemetry resolves');
             assert.match(doc.body.textContent, /e2e-computing-run/);
+        },
+    );
+});
+
+function makeMinimalTaskTelemetry(overrides = {}) {
+    return {
+        telemetry_scope: 'client_only',
+        client_series: {
+            buckets: [],
+            cold_start_comparison: null,
+            windows: {
+                profiling: { duration_seconds: 20 },
+                full: { duration_seconds: 20 },
+            },
+        },
+        forensics: { telemetry_scope: 'client_only', findings: [], timeline_buckets: [] },
+        server_telemetry: { available: false, status: 'unavailable' },
+        ...overrides,
+    };
+}
+
+test('shouldRetryTaskTelemetry uses the client transition time, not a skewed server clock', () => {
+    const task = makeRichTask({
+        status: 'completed',
+        // Server clock two hours behind the browser.
+        completed_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+    });
+    const payload = makeMinimalTaskTelemetry();
+
+    assert.equal(shouldRetryTaskTelemetry({
+        payload,
+        task,
+        attempt: 0,
+        delays: [5],
+        terminalTransitionAt: Date.now() - 1000,
+    }), true);
+    // Opening on an already-terminal task has no transition timestamp.
+    assert.equal(shouldRetryTaskTelemetry({
+        payload,
+        task,
+        attempt: 0,
+        delays: [5],
+        terminalTransitionAt: 0,
+    }), false);
+});
+
+test('SimulationTaskDetails does not retry an old terminal task without a computing flag', async (t) => {
+    const task = makeRichTask({
+        id: 'sim-telemetry-old-terminal-1',
+        name: 'old-terminal-run',
+        status: 'completed',
+        completed_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+    });
+    const clientOnlyTelemetry = makeMinimalTaskTelemetry();
+    let telemetryCalls = 0;
+    const retryDelays = [5, 5, 5];
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/telemetry')) {
+                telemetryCalls += 1;
+                return Response.json(clientOnlyTelemetry);
+            }
+            if (url.includes('/tasks/sim-telemetry-old-terminal-1')) {
+                return Response.json({ task });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, flush }) => {
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-telemetry-old-terminal-1');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} telemetryRetryDelays={retryDelays} />);
+            });
+            await flush();
+            await flush();
+            await act(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 30));
+            });
+            await flush();
+            assert.equal(telemetryCalls, 1, 'An already-terminal page must rely on computing only');
+        },
+    );
+});
+
+test('SimulationTaskDetails retries after observing a terminal transition despite clock skew', async (t) => {
+    const runningTask = makeRichTask({
+        id: 'sim-telemetry-transition-1',
+        name: 'transition-run',
+        status: 'running',
+    });
+    const completedTask = {
+        ...runningTask,
+        status: 'completed',
+        // Server clock two hours behind the browser.
+        completed_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+    };
+    const clientOnlyTelemetry = makeMinimalTaskTelemetry();
+    const fullTelemetry = makeMinimalTaskTelemetry({
+        telemetry_scope: 'full',
+        forensics: { telemetry_scope: 'full', findings: [], timeline_buckets: [] },
+        server_telemetry: { available: true, status: 'available' },
+    });
+    let telemetryCalls = 0;
+    let taskFetches = 0;
+    const retryDelays = [5, 5, 5];
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/live-telemetry')) {
+                return Response.json({ available: false });
+            }
+            if (url.includes('/telemetry')) {
+                telemetryCalls += 1;
+                return Response.json(telemetryCalls === 1 ? clientOnlyTelemetry : fullTelemetry);
+            }
+            if (url.includes('/tasks/sim-telemetry-transition-1')) {
+                taskFetches += 1;
+                return Response.json({ task: taskFetches === 1 ? runningTask : completedTask });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, win, doc, flush }) => {
+            // Make the 3s task poll fast enough to observe the transition.
+            doc.hidden = false;
+            win.setInterval = (fn) => setTimeout(fn, 10);
+            win.clearInterval = (handle) => clearTimeout(handle);
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-telemetry-transition-1');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} telemetryRetryDelays={retryDelays} />);
+            });
+            await flush();
+            await act(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 120));
+            });
+            await flush();
+            await flush();
+            assert.ok(taskFetches >= 2, 'Expected the running task to be refreshed into a terminal state');
+            assert.equal(telemetryCalls, 2, 'Expected a retry after the observed transition');
+        },
+    );
+});
+
+test('SimulationTaskDetails keeps the running state when stop returns already_finalizing', async (t) => {
+    const task = makeRichTask({
+        id: 'sim-stop-finalizing-1',
+        name: 'stop-finalizing-run',
+        status: 'running',
+    });
+    let stopCalls = 0;
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/live-telemetry')) return Response.json({ available: false });
+            if (url.includes('/stop')) {
+                stopCalls += 1;
+                return Response.json({ status: 'already_finalizing' });
+            }
+            if (url.includes('/tasks/sim-stop-finalizing-1')) {
+                return Response.json({ task });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, doc, flush, clickButton }) => {
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-stop-finalizing-1');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} telemetryRetryDelays={[5, 5, 5]} />);
+            });
+            await flush();
+            await flush();
+
+            await clickButton(/^Stop$/);
+            await flush();
+            assert.equal(stopCalls, 1);
+            assert.match(doc.body.textContent, /Running/);
+            assert.doesNotMatch(doc.body.textContent, /Cancelling/);
+            // isRunning (and therefore task polling) stays enabled.
+            assert.ok(findElements(
+                doc.body,
+                (el) => el.tagName === 'BUTTON' && el.textContent.trim() === 'Stop',
+            ).length > 0, 'The running task must keep its Stop action after already_finalizing');
+        },
+    );
+});
+
+test('SimulationTaskDetails applies the cancelling status from the stop response', async (t) => {
+    const task = makeRichTask({
+        id: 'sim-stop-cancelling-1',
+        name: 'stop-cancelling-run',
+        status: 'running',
+    });
+    let stopCalls = 0;
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/live-telemetry')) return Response.json({ available: false });
+            if (url.includes('/stop')) {
+                stopCalls += 1;
+                return Response.json({ status: 'cancelling' });
+            }
+            if (url.includes('/tasks/sim-stop-cancelling-1')) {
+                return Response.json({ task });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, doc, flush, clickButton }) => {
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-stop-cancelling-1');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} telemetryRetryDelays={[5, 5, 5]} />);
+            });
+            await flush();
+            await flush();
+
+            await clickButton(/^Stop$/);
+            await flush();
+            assert.equal(stopCalls, 1);
+            assert.match(doc.body.textContent, /Cancelling/);
+        },
+    );
+});
+
+test('SimulationTaskDetails stops retrying a genuinely client-only run', async (t) => {
+    const baseTask = makeRichTask({
+        id: 'sim-telemetry-client-only-1',
+        status: 'completed',
+        completed_at: new Date().toISOString(),
+    });
+    const task = {
+        ...baseTask,
+        simulation: {
+            ...baseTask.simulation,
+            backend_options: { ...baseTask.simulation.backend_options, collect_server_telemetry: false },
+        },
+    };
+    const clientOnlyTelemetry = makeMinimalTaskTelemetry();
+    let telemetryCalls = 0;
+    const retryDelays = [5, 5, 5];
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/telemetry')) {
+                telemetryCalls += 1;
+                return Response.json(clientOnlyTelemetry);
+            }
+            if (url.includes('/tasks/sim-telemetry-client-only-1')) {
+                return Response.json({ task });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, flush }) => {
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-telemetry-client-only-1');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} telemetryRetryDelays={retryDelays} />);
+            });
+            await flush();
+            await flush();
+            await act(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 30));
+            });
+            await flush();
+            assert.equal(telemetryCalls, 1, 'Client-only runs must not be retried');
+        },
+    );
+});
+
+test('SimulationTaskDetails retries when the telemetry payload reports computing', async (t) => {
+    const task = makeRichTask({
+        id: 'sim-telemetry-computing-1',
+        status: 'completed',
+        // Old completion: only the payload's computing flag can trigger retry.
+        completed_at: new Date(Date.now() - 120000).toISOString(),
+    });
+    const computingTelemetry = makeMinimalTaskTelemetry({ computing: true });
+    const fullTelemetry = makeMinimalTaskTelemetry({
+        telemetry_scope: 'full',
+        forensics: { telemetry_scope: 'full', findings: [], timeline_buckets: [] },
+        server_telemetry: { available: true, status: 'available' },
+    });
+    let telemetryCalls = 0;
+    const retryDelays = [5, 5, 5];
+
+    await withMountedDom(
+        t,
+        async (url) => {
+            if (url.includes('/telemetry')) {
+                telemetryCalls += 1;
+                return Response.json(telemetryCalls === 1 ? computingTelemetry : fullTelemetry);
+            }
+            if (url.includes('/tasks/sim-telemetry-computing-1')) {
+                return Response.json({ task });
+            }
+            return Response.json({ items: [], backends: [] });
+        },
+        async ({ root, flush }) => {
+            globalThis.window.location = new URL('http://localhost/?taskId=sim-telemetry-computing-1');
+            await act(async () => {
+                root.render(<SimulationTaskDetails onNavigate={() => {}} telemetryRetryDelays={retryDelays} />);
+            });
+            await flush();
+            await flush();
+            await act(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 30));
+            });
+            await flush();
+            await flush();
+            assert.equal(telemetryCalls, 2, 'Expected the computing flag to trigger one retry');
         },
     );
 });

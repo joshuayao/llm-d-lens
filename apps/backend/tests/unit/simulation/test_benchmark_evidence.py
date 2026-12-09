@@ -624,15 +624,15 @@ async def test_lifecycle_persists_snapshot_before_traffic_and_verifies_before_in
         (service.SimulationCancelledError("cancelled late"), "cancelled"),
     ],
 )
-async def test_terminal_status_is_set_before_report_generation(task, monkeypatch, tmp_path, run_error, expected_status):
+async def test_task_stays_running_until_report_generation(task, monkeypatch, tmp_path, run_error, expected_status):
     monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
     service.reset_service_state()
     task.status = "queued"
     task.result = None
-    observed: list[tuple[str, bool]] = []
+    observed: list[tuple[str, bool, str | None]] = []
 
-    async def fake_finalize(current, *, partial):
-        observed.append((current.status, partial))
+    async def fake_finalize(current, *, partial, terminal_status=None):
+        observed.append((current.status, partial, terminal_status))
 
     async def run(*_args, **_kwargs):
         raise run_error
@@ -664,8 +664,57 @@ async def test_terminal_status_is_set_before_report_generation(task, monkeypatch
 
     await service._run_task(task)
 
-    assert observed == [(expected_status, True)]
+    # Finalization runs while the task is still exposed as running and receives
+    # the real outcome separately; the terminal status is only persisted after.
+    assert observed == [("running", True, expected_status)]
     assert SimulationTaskDao().get(task.id).status == expected_status
+    service.reset_service_state()
+
+
+@pytest.mark.asyncio
+async def test_finalization_exception_still_persists_terminal_status(task, monkeypatch, tmp_path):
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    service.reset_service_state()
+    task.status = "queued"
+    task.result = None
+
+    async def fake_finalize(*_args, **_kwargs):
+        raise RuntimeError("report generation exploded")
+
+    async def run(*_args, **_kwargs):
+        return task.result
+
+    monkeypatch.setattr(service, "_ensure_model_service_gateway", AsyncMock())
+    monkeypatch.setattr(service, "_wait_for_serving_metrics_readiness", AsyncMock())
+    monkeypatch.setattr(service, "_finalize_post_run_reporting", fake_finalize)
+    monkeypatch.setattr(evidence, "capture_simulation_context", AsyncMock())
+    monkeypatch.setattr(evidence, "verify_simulation_context", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_resolve_task_endpoint_url",
+        AsyncMock(
+            return_value=service.ResolvedTaskEndpoint(
+                url=task.endpoint_url,
+                cluster_id=task.endpoint_cluster_id,
+                namespace=task.endpoint_namespace,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "get_backend",
+        lambda _: SimpleNamespace(
+            descriptor=lambda: SimpleNamespace(version="0.12.0"),
+            run=run,
+        ),
+    )
+
+    await service._run_task(task)
+
+    saved = SimulationTaskDao().get(task.id)
+    assert saved is not None
+    assert saved.status == "completed"
+    assert task.id not in service.finalizing_tasks
     service.reset_service_state()
 
 
