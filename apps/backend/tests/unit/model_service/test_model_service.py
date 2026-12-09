@@ -2004,6 +2004,271 @@ def test_ext_authz_gateway_uid_path_resolves_one_cluster_and_rejects_unknown_or_
     assert ambiguous.headers.get("x-lens-error") == "unknown gateway"
 
 
+def test_ext_authz_v1_models_closes_bypass_vectors_and_checks_gateway_identity(monkeypatch):
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster = ClusterDao().create("models-bypass-cluster", "", "apiVersion: v1\nkind: Config").id
+    _patch_target(monkeypatch, execution_id="exec-models-bypass", cluster_id=cluster)
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+
+    consumer = _create_user("models-bypass-consumer")
+    auth.add_user_binding(consumer.id, auth.require_role("end-user").id, scope_type="cluster", scope_cluster_id=cluster)
+    group = service.create_group(GroupCreateRequest(name="allowed-list-model", clusterId=cluster), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group.id, execution_id="exec-models-bypass"), published_by=None)
+    service.grant_access(
+        group.id,
+        ModelGrantRequest(subjectType="user", subjectId=consumer.id),
+        principal=Principal(
+            user_id=consumer.id,
+            username=consumer.username,
+            bindings=(RoleBinding(role="admin", scope_type=ScopeType.GLOBAL),),
+        ),
+    )
+    _, raw = service.tokens.create(consumer.id)
+
+    registry.record_gateway_uid(cluster, "gw-models-uid")
+    registry.invalidate_gateway_uid_index()
+
+    client = TestClient(app)
+    auth_header = {"authorization": f"Bearer {raw}"}
+
+    import asyncio
+
+    from starlette.requests import Request
+
+    # Legitimate GET (via TestClient) and HEAD (via _authorize directly; auth/routes.py
+    # registers GET/POST/PUT/PATCH/DELETE) on /v1/models succeed.
+    for path in (
+        "/api/v1/internal/model-gateway/authorize/v1/models",
+        f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/models",
+        "/api/v1/internal/model-gateway/authorize/gateway/gw-models-uid/v1/models",
+    ):
+        get_resp = client.get(path, headers=auth_header)
+        assert get_resp.status_code == 200, path
+        assert get_resp.headers.get("x-lens-user-id")
+        head_req = Request(
+            {
+                "type": "http",
+                "method": "HEAD",
+                "path": path,
+                "headers": [(b"authorization", f"Bearer {raw}".encode()), (b"content-length", b"0")],
+                "client": ("127.0.0.1", 12345),
+            }
+        )
+        head_resp = asyncio.run(router_module._authorize(head_req, None))
+        assert head_resp.status_code == 200, path
+        assert head_resp.headers.get("x-lens-user-id")
+
+    # POST /v1/models must not take the list-models shortcut.
+    assert (
+        client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/models", headers=auth_header
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/models",
+            headers={**auth_header, "x-lens-model": "forbidden-model", "content-length": "0"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/models",
+            headers={**auth_header, "x-lens-model": "allowed-list-model", "content-length": "0"},
+        ).status_code
+        == 200
+    )
+
+    # GET .../v1/models carrying a model via header or body falls through to normal model authz.
+    for extra_headers in (
+        {"x-gateway-base-model-name": "forbidden-model"},
+        {"x-lens-model": "forbidden-model"},
+    ):
+        resp = client.get(
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/models",
+            headers={**auth_header, **extra_headers},
+        )
+        assert resp.status_code == 404, extra_headers
+
+    assert (
+        client.request(
+            "GET",
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/models",
+            headers=auth_header,
+            json={"model": "forbidden-model"},
+        ).status_code
+        == 404
+    )
+
+    # Empty body "model": "" cannot bypass header model checks.
+    for extra_headers in (
+        {"x-gateway-base-model-name": "forbidden-model"},
+        {"x-lens-model": "forbidden-model"},
+    ):
+        resp = client.request(
+            "GET",
+            f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/models",
+            headers={**auth_header, **extra_headers},
+            json={"model": ""},
+        )
+        assert resp.status_code == 401, extra_headers
+
+    # Spoofed suffixes must not hit the /v1/models shortcut.
+    for spoofed in (
+        f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/anythingv1/models",
+        f"/api/v1/internal/model-gateway/authorize/cluster/{cluster}/v1/chat/completions/v1/models",
+        "/api/v1/internal/model-gateway/authorize/anythingv1/models",
+    ):
+        assert client.get(spoofed, headers=auth_header).status_code == 401, spoofed
+
+    # Unknown gateway UID on GET .../gateway/<uid>/v1/models checks token first, then returns 404.
+    assert client.get("/api/v1/internal/model-gateway/authorize/gateway/unknown-uid/v1/models").status_code == 401
+    unknown_gw = client.get(
+        "/api/v1/internal/model-gateway/authorize/gateway/unknown-uid/v1/models", headers=auth_header
+    )
+    assert unknown_gw.status_code == 404
+    assert unknown_gw.headers.get("x-lens-error") == "unknown gateway"
+
+    # Ambiguous gateway UID or ambiguous legacy cluster id returns 404 on GET .../v1/models.
+    other = ClusterDao().create("models-bypass-other", "", "apiVersion: v1\nkind: Config").id
+    ClusterDao().mutate_component_detections(other, lambda current: {**current, "gatewayUid": "gw-models-uid"})
+    registry.invalidate_gateway_uid_index()
+    ambig_gw = client.get(
+        "/api/v1/internal/model-gateway/authorize/gateway/gw-models-uid/v1/models", headers=auth_header
+    )
+    assert ambig_gw.status_code == 404
+    assert ambig_gw.headers.get("x-lens-error") == "unknown gateway"
+
+    ClusterDao().mutate_component_detections(
+        cluster, lambda stored: {**stored, "legacyAuthzClusterIds": ["shared-models-alias"]}
+    )
+    ClusterDao().mutate_component_detections(
+        other, lambda stored: {**stored, "legacyAuthzClusterIds": ["shared-models-alias"]}
+    )
+    registry.invalidate_legacy_authz_index()
+    ambig_legacy = client.get(
+        "/api/v1/internal/model-gateway/authorize/cluster/shared-models-alias/v1/models", headers=auth_header
+    )
+    assert ambig_legacy.status_code == 404
+    assert ambig_legacy.headers.get("x-lens-error") == "unknown gateway"
+
+
+def test_ext_authz_blocks_cross_cluster_gateway_uid_spoofing_and_preserves_cluster_recreation(monkeypatch):
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.cluster import registry
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as router_module
+    from llm_d_lens.model_service.targets import ExecutionTarget
+
+    auth = default_service()
+    auth.ensure_builtin_roles()
+    cluster_a = ClusterDao().create("spoof-cluster-a", "", "apiVersion: v1\nkind: Config").id
+    old_cluster_b = ClusterDao().create("spoof-cluster-b-old", "", "apiVersion: v1\nkind: Config").id
+    ClusterDao().delete(old_cluster_b)
+    cluster_b = ClusterDao().create("spoof-cluster-b-recreated", "", "apiVersion: v1\nkind: Config").id
+
+    from llm_d_lens.model_service import service as service_module
+
+    targets = {
+        "exec-a": ExecutionTarget(
+            execution_id="exec-a",
+            cluster_id=cluster_a,
+            namespace="ns-a",
+            service="vllm-a",
+            port=8000,
+            endpoint_kind="llm-d-epp",
+            model_ref="Qwen/A",
+            status="ready",
+            display_name="Qwen A",
+            name="qwen-a",
+            model="Qwen/A",
+        ),
+        "exec-b": ExecutionTarget(
+            execution_id="exec-b",
+            cluster_id=cluster_b,
+            namespace="ns-b",
+            service="vllm-b",
+            port=8000,
+            endpoint_kind="llm-d-epp",
+            model_ref="Qwen/B",
+            status="ready",
+            display_name="Qwen B",
+            name="qwen-b",
+            model="Qwen/B",
+        ),
+    }
+    monkeypatch.setattr(service_module, "resolve_execution_target", lambda eid: targets[eid])
+    service = ModelService(auth_service=auth)
+    monkeypatch.setattr(router_module, "_service", service)
+
+    user = _create_user("spoof-user")
+    end_user_role = auth.require_role("end-user").id
+    auth.add_user_binding(user.id, end_user_role, scope_type="cluster", scope_cluster_id=cluster_a)
+    auth.add_user_binding(user.id, end_user_role, scope_type="cluster", scope_cluster_id=cluster_b)
+
+    admin_principal = Principal(
+        user_id=user.id,
+        username=user.username,
+        bindings=(RoleBinding(role="admin", scope_type=ScopeType.GLOBAL),),
+    )
+    group_a = service.create_group(GroupCreateRequest(name="model-only-a", clusterId=cluster_a), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group_a.id, execution_id="exec-a"), published_by=None)
+    service.grant_access(
+        group_a.id, ModelGrantRequest(subjectType="user", subjectId=user.id), principal=admin_principal
+    )
+
+    group_b = service.create_group(GroupCreateRequest(name="model-only-b", clusterId=cluster_b), created_by=None)
+    service.create_member(MemberCreateRequest(group_id=group_b.id, execution_id="exec-b"), published_by=None)
+    service.grant_access(
+        group_b.id, ModelGrantRequest(subjectType="user", subjectId=user.id), principal=admin_principal
+    )
+
+    _, raw = service.tokens.create(user.id)
+    registry.record_gateway_uid(cluster_b, "gw-uid-b")
+    registry.record_legacy_authz_cluster_id(cluster_b, old_cluster_b)
+    registry.invalidate_gateway_uid_index()
+    registry.invalidate_legacy_authz_index()
+
+    client = TestClient(app)
+
+    # Spoofing cluster B's Gateway UID under cluster A's prefix must resolve to cluster A, not cluster B.
+    spoofed = client.post(
+        f"/api/v1/internal/model-gateway/authorize/cluster/{cluster_a}/gateway/gw-uid-b/v1/chat/completions",
+        headers={"authorization": f"Bearer {raw}", "x-lens-model": "model-only-b", "content-length": "0"},
+    )
+    assert spoofed.status_code == 404
+
+    spoofed_on_a = client.post(
+        f"/api/v1/internal/model-gateway/authorize/cluster/{cluster_a}/gateway/gw-uid-b/v1/chat/completions",
+        headers={"authorization": f"Bearer {raw}", "x-lens-model": "model-only-a", "content-length": "0"},
+    )
+    assert spoofed_on_a.status_code == 200
+    assert spoofed_on_a.headers["x-lens-cluster"] == cluster_a
+
+    # Legitimate Gateway UID and recreated-cluster legacy alias continue resolving to cluster B.
+    direct_uid = client.post(
+        "/api/v1/internal/model-gateway/authorize/gateway/gw-uid-b/v1/chat/completions",
+        headers={"authorization": f"Bearer {raw}", "x-lens-model": "model-only-b", "content-length": "0"},
+    )
+    assert direct_uid.status_code == 200
+    assert direct_uid.headers["x-lens-cluster"] == cluster_b
+
+    legacy_recreated = client.post(
+        f"/api/v1/internal/model-gateway/authorize/cluster/{old_cluster_b}/v1/chat/completions",
+        headers={"authorization": f"Bearer {raw}", "x-lens-model": "model-only-b", "content-length": "0"},
+    )
+    assert legacy_recreated.status_code == 200
+    assert legacy_recreated.headers["x-lens-cluster"] == cluster_b
+
+
 def test_read_only_scope_and_batched_member_queries_for_model_listing_and_analytics(monkeypatch):
     from datetime import timedelta
 

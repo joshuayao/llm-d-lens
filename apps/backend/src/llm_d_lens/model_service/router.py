@@ -1541,7 +1541,10 @@ def mark_gateway_probe_request(headers: Any) -> None:
     credential must stay visible, because its 401 is a real client failure.
     """
     authorization = _header(headers, "authorization").strip()
-    has_real_credential = bool(authorization) and authorization != _GATEWAY_PROBE_AUTHORIZATION
+    api_key = _header(headers, "x-api-key").strip()
+    has_real_credential = (bool(authorization) and authorization != _GATEWAY_PROBE_AUTHORIZATION) or (
+        bool(api_key) and api_key != _GATEWAY_PROBE_TOKEN
+    )
     _GATEWAY_PROBE_ACCESS_LOG.set(is_gateway_probe_headers(headers) and not has_real_credential)
 
 
@@ -1690,6 +1693,16 @@ def _serialize_authorize_result(result: AuthorizeResult) -> bytes:
     ).encode("utf-8")
 
 
+def _gateway_unknown_response(detail: str) -> Response:
+    return problem(
+        404,
+        "Gateway not found",
+        detail,
+        "gateway_unknown",
+        headers={"x-lens-error": "unknown gateway"},
+    )
+
+
 async def _authorize(request: Request, rest: str | None) -> Response:
     """Envoy ext_authz entry point.
 
@@ -1735,6 +1748,7 @@ async def _authorize(request: Request, rest: str | None) -> Response:
             try:
                 payload = _extract_authz_body_fields(raw_body)
             except ModelServiceUnauthorizedError as error:
+                reset_gateway_probe_request()
                 return problem(
                     401,
                     "Invalid token",
@@ -1745,12 +1759,15 @@ async def _authorize(request: Request, rest: str | None) -> Response:
     authorization = request.headers.get("authorization", "")
     header_token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
     token = (payload.get("token") or header_token or request.headers.get("x-api-key", "") or "").strip()
+    if token and token != _GATEWAY_PROBE_TOKEN:
+        reset_gateway_probe_request()
+    gateway_model = (request.headers.get("x-gateway-base-model-name") or "").strip()
+    lens_model = (request.headers.get("x-lens-model") or "").strip()
     if "model" in payload:
         model = payload["model"]
     else:
-        gateway_model = (request.headers.get("x-gateway-base-model-name") or "").strip()
-        lens_model = (request.headers.get("x-lens-model") or "").strip()
         if gateway_model and lens_model and gateway_model != lens_model:
+            reset_gateway_probe_request()
             return problem(
                 401,
                 "Invalid token",
@@ -1759,7 +1776,26 @@ async def _authorize(request: Request, rest: str | None) -> Response:
                 headers={"x-lens-error": "invalid token"},
             )
         model = gateway_model or lens_model
-    target = (rest if rest is not None else request.url.path or "").strip("/")
+    raw_target = (rest if rest is not None else request.url.path or "").strip("/")
+    authz_prefix = _AUTHORIZE_PATH_FRAGMENT.strip("/")
+    if raw_target == authz_prefix:
+        target = ""
+    elif raw_target.startswith(f"{authz_prefix}/"):
+        target = raw_target[len(authz_prefix) + 1 :]
+    else:
+        target = raw_target
+    # UID-keyed ext_authz path (".../authorize/gateway/<uid>/...") is the
+    # primary identity. Legacy paths carry the Lens cluster id. Anchoring to the
+    # start of ``target`` prevents a cluster-scoped path from spoofing another
+    # cluster's Gateway UID via ".../cluster/<a-id>/gateway/<b-uid>/...".
+    gateway_match = re.match(r"^gateway/([A-Za-z0-9-]+)(?:/(.*))?$", target)
+    cluster_match = re.match(r"^cluster/([A-Za-z0-9_-]+)(?:/(.*))?$", target)
+    if gateway_match:
+        downstream_path = (gateway_match.group(2) or "").strip("/")
+    elif cluster_match:
+        downstream_path = (cluster_match.group(2) or "").strip("/")
+    else:
+        downstream_path = target
     client_ip = (request.client.host.strip() or None) if request.client and request.client.host else None
     if token == _GATEWAY_PROBE_TOKEN:
         # A fixed, non-credential sentinel used only by Lens's own probes. It can
@@ -1773,7 +1809,13 @@ async def _authorize(request: Request, rest: str | None) -> Response:
         )
     # The model token is validated before the Gateway identity so a missing or
     # invalid token always gets 401, never a gateway-existence 404.
-    if target.endswith("v1/models"):
+    if (
+        downstream_path == "v1/models"
+        and request.method.upper() in {"GET", "HEAD"}
+        and not model
+        and not gateway_model
+        and not lens_model
+    ):
         record = await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip)
         if record is None:
             return problem(
@@ -1783,6 +1825,10 @@ async def _authorize(request: Request, rest: str | None) -> Response:
                 "token_invalid",
                 headers={"x-lens-error": "invalid token"},
             )
+        if gateway_match and len(cluster_ids_for_gateway_uid(gateway_match.group(1))) != 1:
+            return _gateway_unknown_response("the Gateway UID is unknown or registered to more than one cluster")
+        if cluster_match and len(cluster_ids_for_legacy_authz_id(cluster_match.group(1))) > 1:
+            return _gateway_unknown_response("the legacy cluster id is unknown or registered to more than one cluster")
         return JSONResponse(
             {"object": "list"},
             headers={"x-lens-user-id": hashlib.sha256(record.user_id.encode()).hexdigest()[:32]},
@@ -1795,10 +1841,6 @@ async def _authorize(request: Request, rest: str | None) -> Response:
             "token_invalid",
             headers={"x-lens-error": "missing token or model"},
         )
-    # UID-keyed ext_authz path (".../authorize/gateway/<uid>/...") is the
-    # primary identity. Legacy paths carry the Lens cluster id.
-    gateway_match = re.search(r"(?:^|/)gateway/([A-Za-z0-9-]+)", target)
-    cluster_match = re.search(r"(?:^|/)cluster/([A-Za-z0-9_-]+)", target)
     cluster_id: str | None = None
     if gateway_match:
         cluster_ids = cluster_ids_for_gateway_uid(gateway_match.group(1))
@@ -1813,13 +1855,7 @@ async def _authorize(request: Request, rest: str | None) -> Response:
                     "token_invalid",
                     headers={"x-lens-error": "invalid token"},
                 )
-            return problem(
-                404,
-                "Gateway not found",
-                "the Gateway UID is unknown or registered to more than one cluster",
-                "gateway_unknown",
-                headers={"x-lens-error": "unknown gateway"},
-            )
+            return _gateway_unknown_response("the Gateway UID is unknown or registered to more than one cluster")
         cluster_id = cluster_ids[0]
     elif cluster_match:
         requested = cluster_match.group(1)
@@ -1838,13 +1874,7 @@ async def _authorize(request: Request, rest: str | None) -> Response:
                     "token_invalid",
                     headers={"x-lens-error": "invalid token"},
                 )
-            return problem(
-                404,
-                "Gateway not found",
-                "the legacy cluster id is unknown or registered to more than one cluster",
-                "gateway_unknown",
-                headers={"x-lens-error": "unknown gateway"},
-            )
+            return _gateway_unknown_response("the legacy cluster id is unknown or registered to more than one cluster")
         cluster_id = legacy_ids[0] if legacy_ids else requested
     else:
         if await asyncio.to_thread(_service.tokens.validate, token, ip=client_ip) is None:
@@ -1855,13 +1885,7 @@ async def _authorize(request: Request, rest: str | None) -> Response:
                 "token_invalid",
                 headers={"x-lens-error": "invalid token"},
             )
-        return problem(
-            404,
-            "Gateway not found",
-            "the request does not identify a registered Gateway",
-            "gateway_unknown",
-            headers={"x-lens-error": "unknown gateway"},
-        )
+        return _gateway_unknown_response("the request does not identify a registered Gateway")
     use_fast_path = isinstance(_service, ModelService) and "authorize_request" not in _service.__dict__
     pending_touch = None
     user_id_hash = ""

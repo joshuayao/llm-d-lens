@@ -6589,6 +6589,91 @@ async def test_authorize_short_circuits_the_probe_sentinel_before_token_lookup(m
     model_service_router.reset_gateway_probe_request()
 
 
+@pytest.mark.asyncio
+async def test_probe_access_log_filter_keeps_x_api_key_body_token_and_malformed_body_401s():
+    from starlette.requests import Request
+
+    from llm_d_lens.model_service import router as model_service_router
+
+    access_filter = model_service_router.GatewayProbeAccessLogFilter()
+    probe_path = "/api/v1/internal/model-gateway/authorize/v1/chat/completions"
+
+    def record(status: int = 401) -> logging.LogRecord:
+        return logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "",
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1", "POST", probe_path, "1.1", status),
+            None,
+        )
+
+    def make_request(headers: list[tuple[bytes, bytes]], body: bytes) -> Request:
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": probe_path,
+                "headers": headers,
+                "query_string": b"",
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+                "scheme": "http",
+                "root_path": "",
+                "http_version": "1.1",
+            },
+            receive,
+        )
+
+    try:
+        # 1. Non-empty x-api-key (other than _GATEWAY_PROBE_TOKEN) prevents suppression.
+        model_service_router.mark_gateway_probe_request({"x-lens-probe": "1", "x-api-key": "lens-mk-real"})
+        assert access_filter.filter(record(401)) is True
+
+        # 2. _GATEWAY_PROBE_TOKEN in x-api-key still suppresses when probe headers match.
+        model_service_router.mark_gateway_probe_request(
+            {"x-lens-probe": "1", "x-api-key": model_service_router._GATEWAY_PROBE_TOKEN}
+        )
+        assert access_filter.filter(record(401)) is False
+
+        # 3. Malformed authz body raising ModelServiceUnauthorizedError resets the probe flag.
+        bad_body_req = make_request(
+            [(b"x-lens-probe", b"1"), (b"content-type", b"application/json")], b'{"token": 123}'
+        )
+        bad_body_resp = await model_service_router._authorize(bad_body_req, None)
+        assert bad_body_resp.status_code == 401
+        assert access_filter.filter(record(401)) is True
+
+        # 4. JSON body {"token": "..."} (other than _GATEWAY_PROBE_TOKEN) resets the probe flag.
+        body_token_req = make_request(
+            [(b"x-lens-probe", b"1"), (b"content-type", b"application/json")],
+            b'{"token": "guessed-token", "model": "qwen3"}',
+        )
+        body_token_resp = await model_service_router._authorize(body_token_req, None)
+        assert body_token_resp.status_code == 401
+        assert access_filter.filter(record(401)) is True
+
+        # 5. Conflicting model headers 401 resets the probe flag too.
+        conflict_req = make_request(
+            [
+                (b"x-lens-probe", b"1"),
+                (b"x-gateway-base-model-name", b"model-a"),
+                (b"x-lens-model", b"model-b"),
+                (b"content-length", b"0"),
+            ],
+            b"",
+        )
+        conflict_resp = await model_service_router._authorize(conflict_req, None)
+        assert conflict_resp.status_code == 401
+        assert access_filter.filter(record(401)) is True
+    finally:
+        model_service_router.reset_gateway_probe_request()
+
+
 def test_gateway_probe_cache_is_keyed_by_url_and_evicted_with_capabilities():
     service = GatewayOpsService()
     result = gateway_ops_module._GatewayProbeResult(401, False)
