@@ -1343,7 +1343,7 @@ def test_render_admin_script_includes_gateway_authz_without_requiring_gateway_ma
     assert "kind: Service" in decoded
     assert "kind: Endpoints" in decoded
     # The record patch must carry the same UID the policy was rendered with.
-    assert 'LENS_DETECT_META="gatewayUid=$GATEWAY_UID;"' in generated.script
+    assert 'LENS_DETECT_META="${LENS_DETECT_META}gatewayUid=$GATEWAY_UID;"' in generated.script
     assert "op.gateway.authz.gatewayUid" in generated.script
     subprocess.run(["bash", "-n", "-"], input=generated.script, text=True, check=True)
 
@@ -4482,3 +4482,107 @@ exit 0
     assert "op.op.one.state" in payload
     assert "planHash" in payload
     assert "component." not in payload
+
+
+def test_write_marker_bash32_array_safety_and_sanitized_roundtrip(tmp_path):
+    import re
+
+    import yaml
+
+    from llm_d_lens.cluster.component_detection import read_marker_components
+
+    plan = _plan(monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"})
+    generated = _render(plan, ["gateway.namespace"])
+    script = generated.script
+    array_expansion = re.compile(r"\$\{!?[A-Za-z_][A-Za-z0-9_]*\[[@*]\]\}")
+    guarded_expansion = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\+"\$\{\1\[@\]\}"\}')
+
+    def _uncovered(value: str) -> list[str]:
+        guards = [match.span() for match in guarded_expansion.finditer(value)]
+        return [
+            match.group(0)
+            for match in array_expansion.finditer(value)
+            if not any(start < match.start() and match.end() <= end for start, end in guards)
+        ]
+
+    assert _uncovered(script) == []
+    # Negative case: a bare expansion is still caught, the guarded form is accepted.
+    assert _uncovered('echo "${values[@]}"') == ["${values[@]}"]
+    assert _uncovered('${values[@]+"${values[@]}"}') == []
+
+    detect_start = script.index("# --- component detection (administrator layer) ---")
+    detect_end = script.index("# --- end component detection ---")
+    detect_helpers = script[detect_start:detect_end]
+    marker_start = script.index("MARKER_NAMESPACE=")
+    marker_end = script.index("die() {", marker_start)
+    marker_helpers = script[marker_start:marker_end]
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    kubectl.chmod(0o755)
+
+    probe_dir_empty = tmp_path / "empty"
+    probe_dir_empty.mkdir()
+    probe_empty = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f"TMP_DIR={str(probe_dir_empty)!r}\n"
+        "PLAN_HASH='test-plan-hash'\n"
+        + marker_helpers
+        + "\n"
+        + detect_helpers
+        + "\n"
+        + "MARKER_COMPONENT_LINES=()\n"
+        + "write_marker complete\n"
+    )
+    empty_res = subprocess.run(
+        ["/bin/bash", "-c", probe_empty],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{bindir}:{os.environ['PATH']}"},
+    )
+    assert empty_res.returncode == 0, empty_res.stderr
+
+    probe_dir = tmp_path / "roundtrip"
+    probe_dir.mkdir()
+    probe = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f"TMP_DIR={str(probe_dir)!r}\n"
+        "PLAN_HASH='test-plan-hash'\n"
+        + marker_helpers
+        + "\n"
+        + detect_helpers
+        + "\n"
+        + "lens_detect_reset\n"
+        + "LENS_DETECT_DETAIL=$'line1|pipe\\rCR\\nLF'\n"
+        + "LENS_DETECT_LABELS=$'app=v1|v2\\nenv=prod'\n"
+        + "LENS_DETECT_META='legacyAuthzClusterIds=old-a,old-b;gatewayUid=gw-uid-123;'\n"
+        + "lens_detect_record 'gateway.authz' 'skipped-existing' $'ns|1' $'1.0\\n2' '1.0.0' $'ctrl|ns'\n"
+        + "lens_detect_reset\n"
+        + "LENS_DETECT_META=';'\n"
+        + "lens_detect_record 'empty.meta' 'skipped-existing' 'ns-empty' '2.0.0' '2.0.0'\n"
+        + "write_marker complete\n"
+    )
+    res = subprocess.run(
+        ["/bin/bash", "-c", probe],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{bindir}:{os.environ['PATH']}"},
+    )
+    assert res.returncode == 0, res.stderr
+    marker_doc = yaml.safe_load((probe_dir / "marker.yaml").read_text(encoding="utf-8"))
+    components = read_marker_components(marker_doc["data"])
+    authz = components["gateway.authz"]
+    assert authz["state"] == "skipped-existing"
+    assert authz["namespace"] == "ns 1"
+    assert authz["version"] == "1.0 2"
+    assert authz["requiredVersion"] == "1.0.0"
+    assert authz["detail"] == "line1 pipe CR LF"
+    assert authz["controllerNamespace"] == "ctrl ns"
+    assert authz["metadata"]["monitorLabels"] == {"app": "v1 v2 env=prod"}
+    assert authz["legacyAuthzClusterIds"] == "old-a,old-b"
+    assert authz["gatewayUid"] == "gw-uid-123"
+    assert components["empty.meta"]["namespace"] == "ns-empty"

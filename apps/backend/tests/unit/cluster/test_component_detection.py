@@ -4347,3 +4347,192 @@ async def test_fresh_component_detections_records_the_filtered_cluster_id(monkey
 
     assert stored["recordClusterId"] == cluster.id
     assert stored["recordOperationStates"] == {}
+
+
+def test_admin_detection_bash_uses_bash32_safe_empty_array_expansions(tmp_path):
+    import re
+
+    specs = (
+        detection.DetectionSpec(
+            key="storage.satellites",
+            title="Satellite storage",
+            namespace="lens-ns",
+            kind="satellite-storage",
+            storage_pvc_name="model-cache",
+            storage_owner_ids=(),
+            storage_pool_namespaces=("pool-a",),
+        ),
+        detection.DetectionSpec(
+            key="monitoring.grafana",
+            title="Grafana",
+            namespace="monitoring",
+            kind="grafana",
+        ),
+    )
+    rendered = detection.render_admin_detection_lines(specs)
+    text = "\n".join(rendered)
+    array_expansion = re.compile(r"\$\{!?[A-Za-z_][A-Za-z0-9_]*\[[@*]\]\}")
+    guarded_expansion = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\+"\$\{\1\[@\]\}"\}')
+
+    def _uncovered(value: str) -> list[str]:
+        guards = [match.span() for match in guarded_expansion.finditer(value)]
+        return [
+            match.group(0)
+            for match in array_expansion.finditer(value)
+            if not any(start < match.start() and match.end() <= end for start, end in guards)
+        ]
+
+    assert _uncovered(text) == []
+    # Negative case: a bare expansion is still caught, the guarded form is accepted.
+    assert _uncovered('echo "${values[@]}"') == ["${values[@]}"]
+    assert _uncovered('${values[@]+"${values[@]}"}') == []
+
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+case "$1 $2" in
+  "get namespace") exit 0 ;;
+  "get pvc") printf 'unexpected|Pending\\n' ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        + "\n".join(rendered)
+        + "\n"
+        + "lens_component_installed cold-key 1.0.0 lens-ns\n"
+        + 'printf "after_installed=%s\\n" "${MARKER_COMPONENT_LINES[0]}"\n'
+        + "MARKER_COMPONENT_LINES=()\n"
+        + "lens_detect_component storage.satellites\n"
+        + 'printf "sat_state=%s\\n" "$LENS_DETECT_STATE"\n'
+        + 'printf "sat_line=%s\\n" "${MARKER_COMPONENT_LINES[0]}"\n'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-c", script],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "after_installed=cold-key|installed|lens-ns|1.0.0|1.0.0||||" in result.stdout
+    assert "sat_state=absent" in result.stdout
+    assert "sat_line=storage.satellites|absent|lens-ns|" in result.stdout
+
+
+def test_admin_detection_gateway_authz_preserves_legacy_ids_with_gateway_uid(tmp_path):
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+case "$1 $2" in
+  "get envoyfilters.networking.istio.io")
+    if [[ "$3" == "lens-gw-authz" ]]; then
+      printf '/ext-authz/cluster/old-cluster-1\\n'
+    else
+      printf 'lens-gw-authz\\n'
+    fi ;;
+  "get services")
+    printf 'lens-authz\\n' ;;
+  "get gateway")
+    printf 'gw-uid-999' ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    spec = detection.DetectionSpec(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        namespace="lens-ns",
+        kind="authz",
+        api_group="networking.istio.io",
+        names=("envoyfilters",),
+        preferred_name="lens-gw-authz",
+        object_name="lens-gw",
+        service_name_contains=("lens-authz",),
+        legacy_cluster_ids=("old-cluster-1", "old-cluster-2"),
+        managed_namespace=True,
+    )
+    rendered = detection.render_admin_detection_lines((spec,), cluster_id="new-cluster-1")
+    script = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        + 'CLUSTER_ID="new-cluster-1"\n'
+        + "\n".join(rendered)
+        + "\n"
+        + "lens_detect_component gateway.authz\n"
+        + 'printf "STATE=%s\\nMETA=%s\\nLINE=%s\\n" '
+        + '"$LENS_DETECT_STATE" "$LENS_DETECT_META" "${MARKER_COMPONENT_LINES[0]}"\n'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-c", script],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "STATE=skipped-existing" in result.stdout
+    assert "META=legacyAuthzClusterIds=old-cluster-1,old-cluster-2;gatewayUid=gw-uid-999;" in result.stdout
+    assert "|legacyAuthzClusterIds=old-cluster-1,old-cluster-2;gatewayUid=gw-uid-999;" in result.stdout
+
+
+def test_admin_detection_sanitizes_delimiters_in_record_and_metadata(tmp_path):
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+args="$*"
+if [[ "$1" == "get" && "$2" == "deployments" ]]; then printf 'grafana\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "deployment" ]]; then
+  if [[ "$args" == *"status.readyReplicas"* ]]; then echo 1; exit 0; fi
+  if [[ "$args" == *"spec.replicas"* ]]; then echo 1; exit 0; fi
+  if [[ "$args" == *"containers[*]}"* ]]; then printf 'grafana-sc-dashboard\\n'; exit 0; fi
+  if [[ "$args" == *"env[*]}{.name}={.value}"* ]]; then
+    printf 'LABEL=team|label\\nFOLDER=Team;A|B\\r\\n'
+    exit 0
+  fi
+fi
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    plan = _plan(monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"})
+    specs = tuple(spec for spec in detection.component_specs(plan) if spec.key == "monitoring.grafana")
+    rendered = detection.render_admin_detection_lines(specs)
+    script = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        + "\n".join(rendered)
+        + "\n"
+        + "lens_detect_component monitoring.grafana\n"
+        + "lens_detect_reset\n"
+        + "LENS_DETECT_DETAIL=$'bad|detail\\rwith\\nbreaks'\n"
+        + "LENS_DETECT_LABELS=$'k=a|b\\nc=d'\n"
+        + "LENS_DETECT_META=$'extra=1|2\\n;gatewayUid=gw-1;'\n"
+        + "lens_detect_record 'comp|k' 'skipped|existing' $'ns\\n1' $'1.0|2' $'1.0\\r3' $'ctrl|ns'\n"
+        + 'printf "COUNT=%s\\n" "${#MARKER_COMPONENT_LINES[@]}"\n'
+        + 'printf "G=%s\\n" "${MARKER_COMPONENT_LINES[0]}"\n'
+        + 'printf "C=%s\\n" "${MARKER_COMPONENT_LINES[1]}"\n'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-c", script],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "COUNT=2" in result.stdout
+    lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in result.stdout.splitlines() if "=" in line}
+    g_line = lines["G"]
+    c_line = lines["C"]
+    assert g_line.count("|") == 8
+    assert "dashboardLabel=team label;dashboardFolder=Team A B ;" in g_line
+    assert c_line.count("|") == 8
+    assert (
+        c_line
+        == "comp k|skipped existing|ns 1|1.0 2|1.0 3|bad detail with breaks|ctrl ns|k=a b c=d|extra=1 2 ;gatewayUid=gw-1;"
+    )

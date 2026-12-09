@@ -56,6 +56,7 @@ from llm_d_lens.cluster.evaluator import (
     promote_admin_dependencies,
     reclassify_admin_granted_user_secrets,
     user_secret_awaiting_admin,
+    validate_operation_split,
 )
 from llm_d_lens.cluster.evaluator import (
     clear_cache as clear_capability_cache,
@@ -93,7 +94,7 @@ from llm_d_lens.cluster.models import (
     SoftwareDownloadStatusResponse,
     TopologyResponse,
 )
-from llm_d_lens.cluster.operations import OperationDependencyError, build_operations
+from llm_d_lens.cluster.operations import OperationDependencyError, _topological_order, build_operations
 from llm_d_lens.cluster.plan import (
     _MONITORING_AUTO_DISCOVERED_FIELDS,
     DNS1123_LABEL,
@@ -1583,45 +1584,135 @@ def _filter_record_satisfied_operations(
     ]
 
 
+def _ordered_operations(operations: Sequence[Any]) -> list[Any]:
+    """Return ``operations`` in topological order when local edges are out of order."""
+    ops = list(operations)
+    by_id = {op.id: op for op in ops}
+    seen_order: set[str] = set()
+    for op in ops:
+        if any(dep in by_id and dep not in seen_order for dep in op.depends_on):
+            return list(_topological_order(ops))
+        seen_order.add(op.id)
+    return ops
+
+
 def _apply_component_states(
     operations: Sequence[Any],
     report: OperationReport,
     states: Mapping[str, Mapping[str, Any]],
 ) -> OperationReport:
-    """Filter skipped installs and turn undetermined/error results into admin/blocked."""
+    """Apply detection overrides, close admin dependencies, and validate the split."""
     from llm_d_lens.cluster import component_detection  # noqa: PLC0415
 
-    unknown_entries: list[dict[str, Any]] = []
-    blocked_entries: list[dict[str, Any]] = []
-    changed_ids: set[str] = set()
-    for operation in operations:
+    ordered_ops = _ordered_operations(operations)
+    by_id = {op.id: op for op in ordered_ops}
+    existing_user = {str(entry["id"]): entry for entry in report.user_operations if entry.get("id")}
+    existing_admin = {str(entry["id"]): entry for entry in report.admin_operations if entry.get("id")}
+    existing_lens = {str(entry["id"]): entry for entry in report.lens_operations if entry.get("id")}
+    existing_blocked = {str(entry["id"]): entry for entry in report.blocked_operations if entry.get("id")}
+
+    unknown_entries: dict[str, dict[str, Any]] = {}
+    blocked_entries: dict[str, dict[str, Any]] = {}
+    for operation in ordered_ops:
         key = _component_key_for(operation)
         if not key:
             continue
-        state = str((states.get(key) or {}).get("state") or "")
+        state_info = states.get(key) or {}
+        state = str(state_info.get("state") or "")
+        detail = state_info.get("detail")
         if state == component_detection.COMPONENT_STATE_UNKNOWN:
-            unknown_entries.append(_component_report_entry(operation, "admin", (states.get(key) or {}).get("detail")))
-            changed_ids.add(operation.id)
+            if operation.id in existing_blocked and not _is_promotable_to_admin(operation):
+                continue
+            if operation.id in existing_admin and not detail:
+                unknown_entries[operation.id] = existing_admin[operation.id]
+            else:
+                unknown_entries[operation.id] = _component_report_entry(operation, "admin", detail)
         elif state in {
             component_detection.COMPONENT_STATE_VERSION_MISMATCH,
             component_detection.COMPONENT_STATE_VERSION_UNKNOWN,
             component_detection.COMPONENT_STATE_UNHEALTHY,
         }:
-            blocked_entries.append(_component_report_entry(operation, "user", (states.get(key) or {}).get("detail")))
-            changed_ids.add(operation.id)
-    if not changed_ids:
+            is_lens_op = operation.executor == "lens" or getattr(operation.apply, "kind", None) == "lens"
+            blocked_entries[operation.id] = _component_report_entry(
+                operation,
+                "lens" if is_lens_op else "user",
+                detail,
+            )
+    if not unknown_entries and not blocked_entries:
         return report
 
-    def _keep(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [entry for entry in entries if entry.get("id") not in changed_ids]
+    blocked_set = (set(existing_blocked) - set(unknown_entries)) | set(blocked_entries)
+    admin_seed_set = (set(existing_admin) - blocked_set) | set(unknown_entries)
+    seed_admin_ids = [op.id for op in ordered_ops if op.id in admin_seed_set]
+    seed_admin_ids.extend(op_id for op_id in existing_admin if op_id in admin_seed_set and op_id not in by_id)
 
-    admin = _keep(report.admin_operations) + unknown_entries
-    blocked = _keep(report.blocked_operations) + blocked_entries
+    known_report_ids = set(existing_user) | set(existing_admin) | set(existing_lens) | set(existing_blocked)
+    completed_ids = {op.id for op in ordered_ops if op.id not in known_report_ids}
+    closed_admin_ids = promote_admin_dependencies(
+        ordered_ops,
+        seed_admin_ids,
+        completed_ids=completed_ids,
+        blocked_ids=blocked_set,
+    )
+    admin_set = set(closed_admin_ids)
+    lens_set = {op_id for op_id in existing_lens if op_id not in admin_set and op_id not in blocked_set}
+    user_set = {op_id for op_id in existing_user if op_id not in admin_set and op_id not in blocked_set}
+
+    validate_operation_split(
+        ordered_ops,
+        user_ids=user_set,
+        admin_ids=admin_set,
+        lens_ids=lens_set,
+        blocked_ids=blocked_set,
+        # A blocked upstream component is already actionable in
+        # ``blocked_operations``; an admin downstream step must not turn the
+        # permission check into a dependency error. User and live lens
+        # dependencies still fail closed.
+        completed_ids=completed_ids | blocked_set,
+    )
+
+    def _admin_entry(op: Any) -> dict[str, Any]:
+        if op.id in unknown_entries:
+            return unknown_entries[op.id]
+        if op.id in existing_admin:
+            return existing_admin[op.id]
+        if op.id in existing_user:
+            return {**existing_user[op.id], "executor": "admin"}
+        if op.id in existing_lens:
+            return {**existing_lens[op.id], "executor": "admin"}
+        return _component_report_entry(op, "admin")
+
+    admin: list[dict[str, Any]] = []
+    for op_id in closed_admin_ids:
+        if op_id in by_id:
+            admin.append(_admin_entry(by_id[op_id]))
+        elif op_id in existing_admin:
+            admin.append(existing_admin[op_id])
+
+    user = [existing_user[op.id] for op in ordered_ops if op.id in user_set and op.id in existing_user]
+    user.extend(
+        entry for entry in report.user_operations if entry.get("id") not in by_id and entry.get("id") in user_set
+    )
+
+    lens = [existing_lens[op.id] for op in ordered_ops if op.id in lens_set and op.id in existing_lens]
+    lens.extend(
+        entry for entry in report.lens_operations if entry.get("id") not in by_id and entry.get("id") in lens_set
+    )
+
+    blocked = [
+        blocked_entries[op.id] if op.id in blocked_entries else existing_blocked[op.id]
+        for op in ordered_ops
+        if op.id in blocked_set and (op.id in blocked_entries or op.id in existing_blocked)
+    ]
+    blocked.extend(
+        entry for entry in report.blocked_operations if entry.get("id") not in by_id and entry.get("id") in blocked_set
+    )
+
     return report.model_copy(
         update={
-            "user_operations": _keep(report.user_operations),
+            "user_operations": user,
             "admin_operations": admin,
-            "lens_operations": _keep(report.lens_operations),
+            "lens_operations": lens,
             "blocked_operations": blocked,
             "status": "blocked" if blocked else "admin_required" if admin else "ready",
             "sufficient": not admin and not blocked,
@@ -2724,11 +2815,36 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
         )
     )
 
+    # Verify the deployment namespace pool before acquiring/marking the run,
+    # writing the audit log, or persisting monitoring endpoints so a 409 never
+    # leaves dirty persisted state.
+    pool_verified: bool | None = None
+    try:
+        from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
+        from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+        pool_state = await namespace_pool.verify_pool(cluster.id, runner=scoped_runner(cluster.id))
+        pool_verified = bool(pool_state.get("verified"))
+    except Exception as error:  # noqa: BLE001 - pool refresh must not invalidate a verified handoff
+        logger.warning("Could not refresh the deployment pool during admin verification for %s: %s", cluster.id, error)
+    if pool_admin and pool_verified is not True:
+        raise ClusterOverviewError(
+            "The deployment namespace pool is not ready yet",
+            status_code=409,
+            code="admin_handoff_incomplete",
+            title="Orchestration administrator handoff is incomplete",
+            extra={
+                "planHash": report.plan_hash,
+                "adminOperations": [POOL_ADMIN_OPERATION_ID],
+            },
+        )
+
+    all_ids_to_mark = [*ids_to_mark, *([POOL_ADMIN_OPERATION_ID] if pool_admin else [])]
     execution = _execution()
     current = execution.state(cluster.id) or {}
     token = current.get("token")
     ledger = execution.operations(cluster.id) or {}
-    already_marked = all(ledger.get(operation_id) == "admin_done" for operation_id in ids_to_mark)
+    already_marked = all(ledger.get(operation_id) == "admin_done" for operation_id in all_ids_to_mark)
     acquired = False
     if token:
         if execution.refresh(cluster.id, token):
@@ -2755,12 +2871,12 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
                 code="execution_in_progress",
                 title="Execution in progress",
             ) from error
-    if ids_to_mark and (acquired or not already_marked):
+    if all_ids_to_mark and (acquired or not already_marked):
         try:
             marked = execution.mark_operations(
                 cluster.id,
                 token,
-                dict.fromkeys(ids_to_mark, "admin_done"),
+                dict.fromkeys(all_ids_to_mark, "admin_done"),
             )
         except Exception:
             if acquired:
@@ -2788,7 +2904,7 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
             target_type="cluster",
             target_id=cluster.id,
             detail={
-                "adminOperations": ids_to_mark,
+                "adminOperations": all_ids_to_mark,
                 "marker": marker,
                 "planHash": report.plan_hash,
             },
@@ -2896,44 +3012,10 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
                     "was reported; grant Lens access to that namespace or configure monitoring endpoints."
                 )
 
-    pool_verified: bool | None = None
-    try:
-        from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
-        from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
-
-        pool_state = await namespace_pool.verify_pool(cluster.id, runner=scoped_runner(cluster.id))
-        pool_verified = bool(pool_state.get("verified"))
-    except Exception as error:  # noqa: BLE001 - pool refresh must not invalidate a verified handoff
-        logger.warning("Could not refresh the deployment pool after admin verification for %s: %s", cluster.id, error)
-    if pool_admin and pool_verified is not True:
-        if acquired:
-            execution.release(cluster.id, token)
-        raise ClusterOverviewError(
-            "The deployment namespace pool is not ready yet",
-            status_code=409,
-            code="admin_handoff_incomplete",
-            title="Orchestration administrator handoff is incomplete",
-            extra={
-                "planHash": report.plan_hash,
-                "adminOperations": [POOL_ADMIN_OPERATION_ID],
-            },
-        )
-    if pool_admin:
-        marked_pool = execution.mark_operations(cluster.id, token, {POOL_ADMIN_OPERATION_ID: "admin_done"})
-        if not marked_pool:
-            if acquired:
-                execution.release(cluster.id, token)
-            raise ClusterOverviewError(
-                "The execution state changed while verifying the Orchestration administrator handoff",
-                status_code=409,
-                code="execution_in_progress",
-                title="Execution in progress",
-            )
-
     return AdminHandoffStatusResponse(
         plan_hash=report.plan_hash,
         status=str(marker.get("status") or "complete"),
-        admin_operations=[*ids_to_mark, *([POOL_ADMIN_OPERATION_ID] if pool_admin else [])],
+        admin_operations=all_ids_to_mark,
         remaining_operations=[],
         marker={**marker, "readerRole": marker_role},
         warnings=warnings,

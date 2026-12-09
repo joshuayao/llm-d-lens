@@ -3070,3 +3070,90 @@ def test_adopted_storage_emits_no_storage_writes_and_checks_the_named_pvc():
         for check in job.requirement.checks
     )
     assert job.apply.namespace == LENS_NAMESPACE
+
+
+def test_component_unknown_promotes_transitive_admin_dependencies(monkeypatch):
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster.evaluator import OperationReport
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    def _component_operation(operation_id: str, *, depends_on: tuple[str, ...] = ()) -> Operation:
+        return replace(_operation(operation_id, depends_on=depends_on), component_key=f"component.{operation_id}")
+
+    operations = [
+        _component_operation("base"),
+        _component_operation("middle", depends_on=("base",)),
+        _component_operation("leaf", depends_on=("middle",)),
+    ]
+    report = OperationReport(
+        plan_hash="h" * 64,
+        plan_version=1,
+        status="ready",
+        sufficient=True,
+        checked_at=datetime.now(UTC),
+        user_operations=[{"id": operation.id, "executor": "user"} for operation in operations],
+        admin_operations=[],
+        lens_operations=[],
+        blocked_operations=[],
+        missing=[],
+        marker={},
+    )
+    calls: list[dict] = []
+    real_validate = cluster_router.validate_operation_split
+
+    def _spy(ordered, **kwargs):
+        calls.append(kwargs)
+        real_validate(ordered, **kwargs)
+
+    monkeypatch.setattr(cluster_router, "validate_operation_split", _spy)
+
+    updated = cluster_router._apply_component_states(
+        operations,
+        report,
+        {"component.leaf": {"state": "unknown", "detail": "detection failed"}},
+    )
+
+    assert [entry["id"] for entry in updated.admin_operations] == ["base", "middle", "leaf"]
+    assert updated.user_operations == []
+    assert updated.status == "admin_required"
+    assert updated.sufficient is False
+    assert calls
+    assert set(calls[-1]["admin_ids"]) == {"base", "middle", "leaf"}
+
+
+def test_component_unknown_fails_closed_when_an_admin_depends_on_lens():
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster.evaluator import OperationReport
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    lens_operation = replace(_operation("lens.base"), executor="lens", component_key="component.lens")
+    user_operation = replace(
+        _operation("user.dependent", depends_on=("lens.base",)),
+        component_key="component.user",
+    )
+    report = OperationReport(
+        plan_hash="h" * 64,
+        plan_version=1,
+        status="ready",
+        sufficient=True,
+        checked_at=datetime.now(UTC),
+        user_operations=[{"id": "user.dependent", "executor": "user"}],
+        admin_operations=[],
+        lens_operations=[{"id": "lens.base", "executor": "lens"}],
+        blocked_operations=[],
+        missing=[],
+        marker={},
+    )
+
+    with pytest.raises(OperationDependencyError, match="depends on lens operation"):
+        cluster_router._apply_component_states(
+            [lens_operation, user_operation],
+            report,
+            {"component.user": {"state": "unknown", "detail": "detection failed"}},
+        )

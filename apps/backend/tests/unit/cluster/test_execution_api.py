@@ -7187,3 +7187,129 @@ def test_complete_accepts_a_denied_satellite_detected_bound(monkeypatch):
 
     assert response.status_code == 204, response.text
     assert "storage.satellites" not in executed
+
+
+def _mock_pool_verification(monkeypatch, *, verified: bool) -> None:
+    from llm_d_lens.deploy import namespace_pool
+
+    monkeypatch.setattr(namespace_pool, "pool_status", AsyncMock(return_value={"adminRequired": False}))
+    monkeypatch.setattr(namespace_pool, "verify_pool", AsyncMock(return_value={"verified": verified}))
+    monkeypatch.setattr(
+        "llm_d_lens.monitoring.prometheus.reconcile_monitoring_nodeport_host",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.monitoring.prometheus.check_prometheus_health",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(cluster_router, "_resolve_marker_prometheus_endpoint", AsyncMock(return_value=None))
+
+
+def _pool_admin_marker(state) -> dict:
+    from llm_d_lens.deploy.namespace_pool import POOL_ADMIN_OPERATION_ID
+
+    return {
+        "namespace": "default",
+        "name": f"lens-admin-handoff-{state.plan_hash[:16]}",
+        "status": "complete",
+        "verified": True,
+        "operations": ["monitoring.stack", POOL_ADMIN_OPERATION_ID],
+    }
+
+
+def test_verify_admin_handoff_pool_failure_persists_nothing(monkeypatch):
+    from llm_d_lens.deploy.namespace_pool import POOL_ADMIN_OPERATION_ID
+
+    cluster = _cluster("verify-pool-failure")
+    _mock_pool_verification(monkeypatch, verified=False)
+    audit_calls: list[tuple] = []
+
+    class _Auth:
+        def audit(self, *args, **kwargs):
+            audit_calls.append((args, kwargs))
+
+    monkeypatch.setattr("llm_d_lens.auth.service.default_service", lambda: _Auth())
+    persisted: list[tuple] = []
+    monkeypatch.setattr(
+        registry,
+        "persist_discovered_monitoring_endpoints",
+        lambda *args, **kwargs: persisted.append((args, kwargs)),
+    )
+
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        _mock_plan_evaluation(
+            monkeypatch,
+            _operation_report(
+                state,
+                status="admin_required",
+                admin_ids=("monitoring.stack", POOL_ADMIN_OPERATION_ID),
+                marker=_pool_admin_marker(state),
+            ),
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "admin_handoff_incomplete"
+    assert execution.operations(cluster.id) == {}
+    assert execution.state(cluster.id)["token"] is None
+    assert audit_calls == []
+    assert persisted == []
+
+
+def test_verify_admin_handoff_pool_success_marks_and_audits_both(monkeypatch):
+    from llm_d_lens.deploy.namespace_pool import POOL_ADMIN_OPERATION_ID
+
+    cluster = _cluster("verify-pool-success")
+    _mock_pool_verification(monkeypatch, verified=True)
+    audit_calls: list[tuple] = []
+
+    class _Auth:
+        def audit(self, *args, **kwargs):
+            audit_calls.append((args, kwargs))
+
+    monkeypatch.setattr("llm_d_lens.auth.service.default_service", lambda: _Auth())
+    persisted: list[tuple] = []
+    monkeypatch.setattr(
+        registry,
+        "persist_discovered_monitoring_endpoints",
+        lambda *args, **kwargs: persisted.append((args, kwargs)),
+    )
+
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        _mock_plan_evaluation(
+            monkeypatch,
+            _operation_report(
+                state,
+                status="admin_required",
+                admin_ids=("monitoring.stack", POOL_ADMIN_OPERATION_ID),
+                marker=_pool_admin_marker(state),
+            ),
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body["adminOperations"]) == {"monitoring.stack", POOL_ADMIN_OPERATION_ID}
+    assert execution.operations(cluster.id) == {
+        "monitoring.stack": "admin_done",
+        POOL_ADMIN_OPERATION_ID: "admin_done",
+    }
+    assert execution.state(cluster.id)["token"] == body["token"]
+    assert len(audit_calls) == 1
+    assert set(audit_calls[0][1]["detail"]["adminOperations"]) == {
+        "monitoring.stack",
+        POOL_ADMIN_OPERATION_ID,
+    }
+    assert persisted

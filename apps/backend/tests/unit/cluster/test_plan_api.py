@@ -5602,3 +5602,119 @@ def test_reused_namespace_monitor_is_the_only_admin_operation_when_unverifiable(
     user_ids = {entry["id"] for entry in body["userOperations"]}
     assert "monitoring.accelerator.intel_gpu" not in user_ids
     assert "monitoring.accelerator.intel_gpu" not in admin_ids
+
+
+def _mock_denied_permission_evaluation(monkeypatch, states_factory) -> None:
+    """Deny every SSAR and use a fixed component-state map for permission checks."""
+    from llm_d_lens.cluster import component_detection, evaluator
+
+    class _DeniedRunner:
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            command = tuple(argv[:3])
+            if command == ("kubectl", "get", "--raw"):
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            if command == ("kubectl", "get", "configmap"):
+                return CommandResult(tuple(argv), 1, "", "Error from server (NotFound)")
+            if command in {("kubectl", "create", "-f"), ("kubectl", "create", "-o")}:
+                body = json.loads(input)
+                items = [
+                    {
+                        "apiVersion": "authorization.k8s.io/v1",
+                        "kind": "SelfSubjectAccessReview",
+                        "spec": item["spec"],
+                        "status": {"allowed": False},
+                    }
+                    for item in body["items"]
+                ]
+                return CommandResult(
+                    tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": items}), ""
+                )
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden)")
+
+    async def fake_states(_cluster, state, **_kwargs):
+        return {
+            spec.key: states_factory(spec)
+            for spec in component_detection.component_specs(state.plan, cluster_id=_cluster.id)
+        }
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    async def keep_marker(_cluster, _plan, marker, _ids):
+        return dict(marker)
+
+    async def no_pool_admin(_cluster_id):
+        return False
+
+    monkeypatch.setattr(evaluator, "_default_runner", lambda _cluster_id: _DeniedRunner())
+    monkeypatch.setattr(evaluator, "validate_stored_cluster_egress", lambda _cluster_id: None)
+    monkeypatch.setattr(cluster_router, "_plan_component_states", fake_states)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+    monkeypatch.setattr(cluster_router, "_reconcile_marker_live_prometheus", keep_marker)
+    monkeypatch.setattr(cluster_router, "_pool_admin_pending", no_pool_admin)
+
+
+def test_permission_check_allows_admin_downstream_of_a_version_mismatched_component(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    def states(spec):
+        if spec.key == "gateway.crds":
+            return {
+                "state": component_detection.COMPONENT_STATE_VERSION_MISMATCH,
+                "detail": "Pinned Gateway API CRD version differs",
+            }
+        return {"state": component_detection.COMPONENT_STATE_ABSENT}
+
+    _mock_denied_permission_evaluation(monkeypatch, states)
+    cluster = _cluster("blocked-upstream-crds")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": "lens-gateway",
+                "namespaceMode": "create",
+                "name": "lens-gateway",
+            },
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "blocked"
+    blocked = {entry["id"]: entry for entry in body["blockedOperations"]}
+    assert "gateway.crds" in blocked
+    assert blocked["gateway.crds"]["missing"][0]["reason"] == "Pinned Gateway API CRD version differs"
+    assert "gateway.manifests" in {entry["id"] for entry in body["adminOperations"]}
+
+
+def test_permission_check_allows_admin_downstream_of_unhealthy_monitoring(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    def states(spec):
+        if spec.key == "monitoring":
+            return {
+                "state": component_detection.COMPONENT_STATE_UNHEALTHY,
+                "detail": "Prometheus has no query Service",
+            }
+        return {"state": component_detection.COMPONENT_STATE_ABSENT}
+
+    _mock_denied_permission_evaluation(monkeypatch, states)
+    cluster = _cluster("blocked-upstream-monitoring")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "blocked"
+    blocked = {entry["id"]: entry for entry in body["blockedOperations"]}
+    assert "monitoring.stack" in blocked
+    assert blocked["monitoring.stack"]["missing"][0]["reason"] == "Prometheus has no query Service"
+    assert "monitoring.grafana" in {entry["id"] for entry in body["adminOperations"]}
