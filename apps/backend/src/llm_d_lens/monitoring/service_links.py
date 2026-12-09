@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
@@ -323,19 +323,32 @@ def prometheus_monitor_matches(
     """
     spec = monitor.get("spec") if isinstance(monitor.get("spec"), Mapping) else {}
     selector = spec.get("selector") if isinstance(spec, Mapping) else {}
-    match_labels = selector.get("matchLabels") if isinstance(selector, Mapping) else {}
-    expressions = selector.get("matchExpressions") if isinstance(selector, Mapping) else ()
+    raw_match_labels = selector.get("matchLabels") if isinstance(selector, Mapping) else {}
+    if raw_match_labels is None:
+        match_labels: Mapping[str, Any] = {}
+    elif isinstance(raw_match_labels, Mapping):
+        match_labels = raw_match_labels
+    else:
+        return False
+    raw_expressions = selector.get("matchExpressions") if isinstance(selector, Mapping) else ()
+    if raw_expressions is None:
+        expressions: Sequence[Any] = ()
+    elif isinstance(raw_expressions, Sequence) and not isinstance(raw_expressions, (str, bytes)):
+        expressions = raw_expressions
+    else:
+        return False
     metadata = monitor.get("metadata") if isinstance(monitor.get("metadata"), Mapping) else {}
     labels = metadata.get("labels") if isinstance(metadata, Mapping) else {}
     if own_monitor_name and str(metadata.get("name") or "") == own_monitor_name:
         return False
-    if not all(
-        isinstance(match_labels, Mapping) and match_labels.get(key) == value for key, value in service_selector.items()
-    ):
+    if not (match_labels or expressions):
+        return False
+    target_labels = service_labels or service_selector
+    if not all(target_labels.get(key) == value for key, value in match_labels.items()):
         return False
     if not all(
-        isinstance(expression, Mapping) and _label_expression_matches(expression, service_labels or service_selector)
-        for expression in expressions or ()
+        isinstance(expression, Mapping) and _label_expression_matches(expression, target_labels)
+        for expression in expressions
     ):
         return False
     if not all(isinstance(labels, Mapping) and labels.get(key) == value for key, value in monitoring_labels.items()):
@@ -777,7 +790,12 @@ def _configured_cluster_monitoring_namespace(
     return default
 
 
-def sync_cluster_monitoring_namespace(cluster_id: str | None, namespace: str) -> bool:
+def sync_cluster_monitoring_namespace(
+    cluster_id: str | None,
+    namespace: str,
+    *,
+    allow_overwrite: bool = False,
+) -> bool:
     """Persist ``namespace`` into ``provisioning_plan['monitoring']['namespace']`` when changed."""
     if not cluster_id:
         return False
@@ -801,9 +819,9 @@ def sync_cluster_monitoring_namespace(cluster_id: str | None, namespace: str) ->
     current_ns = str(getattr(plan.monitoring, "namespace", "") or "").strip()
     if current_ns == target_namespace:
         return False
-    if current_ns:
+    if current_ns and not allow_overwrite:
         # The plan namespace is authoritative once set. Only an explicit plan
-        # change (PUT/PATCH) moves the monitoring stack; a manual install
+        # change (PUT/PATCH) or an admin marker overrides it; a manual install
         # recheck must not silently rewrite it.
         return False
 
@@ -1257,7 +1275,11 @@ async def read_and_persist_monitoring_marker(
         if marker_mon_ns is not None and marker_mon_ns != plan.monitoring.namespace:
             plan.monitoring.namespace = marker_mon_ns
             if prom_port is None and graf_port is None and mon_host is None:
-                persisted = sync_cluster_monitoring_namespace(cluster_id, marker_mon_ns)
+                persisted = sync_cluster_monitoring_namespace(
+                    cluster_id,
+                    marker_mon_ns,
+                    allow_overwrite=True,
+                )
         if prom_port is not None or graf_port is not None or mon_host is not None:
             registry.persist_discovered_monitoring_endpoints(
                 cluster,

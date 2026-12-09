@@ -2632,17 +2632,21 @@ def render_accelerator_monitor_reconcile_script(
             '-v svc_labels="$SERVICE_LABELS" -v req="$REQUIRED_LABELS" -v own="$MONITOR_NAME" \''
             'function has_pair(list, pair, n, i, parts) { if (pair == "") return 1; '
             'n=split(list, parts, ","); for (i=1; i<=n; i++) if (parts[i] == pair) return 1; return 0 } '
+            "function match_labels_match(match_list, target_list, n, i, parts) { "
+            'n=split(match_list, parts, ","); '
+            'for (i=1; i<=n; i++) if (parts[i] != "" && !has_pair(target_list, parts[i])) return 0; return 1 } '
             'function has_all(list, n, i, pairs) { n=split(req, pairs, ";"); '
             "for (i=1; i<=n; i++) if (!has_pair(list, pairs[i])) return 0; return 1 } "
             'function is_lens_managed(list) { return has_pair(list, "app.kubernetes.io/managed-by=lens") } '
             'function label_value(list, key, n, i, pairs, prefix) { n=split(list, pairs, ","); prefix=key "="; '
             "for (i=1; i<=n; i++) if (index(pairs[i], prefix) == 1) return substr(pairs[i], length(prefix)+1); "
             'return "" } '
-            "function expressions_match(list, n, i, expressions, entry, key, rest, operator, values, value) { "
+            "function expressions_match(list, target_list, n, i, expressions, entry, "
+            "key, rest, operator, values, value) { "
             'n=split(list, expressions, ";"); for (i=1; i<=n; i++) { entry=expressions[i]; if (entry == "") continue; '
             'key=substr(entry, 1, index(entry, "=")-1); rest=substr(entry, index(entry, "=")+1); '
             'operator=substr(rest, 1, index(rest, ":")-1); values=substr(rest, index(rest, ":")+1); '
-            "value=label_value(svc_labels, key); "
+            "value=label_value(target_list, key); "
             'if (operator == "In") { if (value == "" || index("+" values, "+" value "+") == 0) return 0 } '
             'else if (operator == "NotIn") { if (value != "" && index("+" values, "+" value "+") > 0) return 0 } '
             'else if (operator == "Exists") { if (value == "") return 0 } '
@@ -2650,7 +2654,10 @@ def render_accelerator_monitor_reconcile_script(
             "else return 0 } return 1 } "
             '{ admits=($3 == "true" || index(" " $4 " ", " " target " ") > 0 '
             '|| ($4 == "" && $1 == target)); '
-            "if (admits && has_pair($5, svc_pair) && expressions_match($6) "
+            'target_labels=(svc_labels != "" ? svc_labels : svc_pair); '
+            'has_selector=($5 != "" || $6 != ""); '
+            "if (admits && has_selector && match_labels_match($5, target_labels) "
+            "&& expressions_match($6, target_labels) "
             '&& (req != "" ? has_all($7) : is_lens_managed($7)) && $2 != own) '
             "{ print $2; exit } }' || true",
             "  done",

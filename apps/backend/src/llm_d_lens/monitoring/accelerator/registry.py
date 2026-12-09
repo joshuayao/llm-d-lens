@@ -30,6 +30,89 @@ if TYPE_CHECKING:
     from llm_d_lens.hardware.models import HardwareProfile
 
 
+_K8S_DNS_SUBDOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?)*\Z"
+)
+_K8S_LABEL_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?\Z")
+
+
+def _validate_label_key(value: Any, *, field: str = "label key") -> str:
+    """Validate a Kubernetes label key (optional <=253 DNS subdomain prefix + '/' + 1-63 name)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    if "/" in value:
+        prefix, name = value.split("/", 1)
+        if not prefix or len(prefix) > 253 or not _K8S_DNS_SUBDOMAIN_RE.fullmatch(prefix):
+            raise ValueError(f"{field} {value!r} has an invalid Kubernetes DNS subdomain prefix")
+    else:
+        name = value
+    if not name or len(name) > 63 or not _K8S_LABEL_NAME_RE.fullmatch(name):
+        raise ValueError(f"{field} {value!r} is not a valid Kubernetes label key")
+    return value
+
+
+def _validate_label_value(value: Any, *, field: str = "label value", allow_empty: bool = False) -> str:
+    """Validate a Kubernetes label value (<=63 chars, alphanumeric boundaries with [-_. ] inside)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    if value == "":
+        if allow_empty:
+            return ""
+        raise ValueError(f"{field} must not be empty")
+    if len(value) > 63 or not _K8S_LABEL_NAME_RE.fullmatch(value):
+        raise ValueError(f"{field} {value!r} is not a valid Kubernetes label value")
+    return value
+
+
+def _helm_escape_key(key: str) -> str:
+    """Escape Helm ``--set`` path separators in a validated Kubernetes label key."""
+    return key.replace(".", r"\.")
+
+
+def _resolve_monitoring_labels(
+    monitoring_labels: Mapping[str, str] | None,
+    monitoring_release: str,
+) -> tuple[str, dict[str, str]]:
+    """Validate and merge ``monitoring_labels`` with the fallback ``release`` label."""
+    validated_release = _validate_label_value(monitoring_release, field="monitoring release", allow_empty=False)
+    validated: dict[str, str] = {}
+    if monitoring_labels is not None:
+        if not isinstance(monitoring_labels, Mapping):
+            raise ValueError("monitoring_labels must be a mapping")
+        for raw_key, raw_value in monitoring_labels.items():
+            key = _validate_label_key(raw_key, field="monitoring label key")
+            value = _validate_label_value(raw_value, field=f"monitoring label value for {key!r}", allow_empty=True)
+            validated[key] = value
+    explicit_release = validated.get("release")
+    mon_rel = explicit_release if explicit_release else validated_release
+    merged = {"release": mon_rel}
+    for key, value in validated.items():
+        if key == "release" and not value:
+            continue
+        merged[key] = value
+    return mon_rel, merged
+
+
+def _dashboard_placement(cluster_id: str | None, monitoring_namespace: str):
+    """Resolve Grafana dashboard placement for ``cluster_id``."""
+    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+
+    lens_namespace: str | None = None
+    if cluster_id:
+        try:
+            from llm_d_lens.cluster.registry import get_cluster  # noqa: PLC0415
+
+            cluster = get_cluster(cluster_id)
+            lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+        except Exception:  # noqa: BLE001 - detection/dashboard placement must not fail discovery/install
+            lens_namespace = None
+    return grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=monitoring_namespace,
+        lens_namespace=lens_namespace,
+    )
+
+
 @dataclass(frozen=True)
 class AcceleratorCleanupSpec:
     """Cleanup target metadata derived from a registered accelerator provider."""

@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 
 import httpx
 
-from llm_d_lens.cluster.registry import get_cluster_monitoring_settings
+from llm_d_lens.cluster.registry import get_cluster, get_cluster_monitoring_settings
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_accelerator_key
 from llm_d_lens.infrastructure import kubernetes as k8s
@@ -35,9 +35,11 @@ from llm_d_lens.monitoring.service_links import (
     find_service as _find_service,
 )
 from llm_d_lens.monitoring.service_links import (
+    grafana_dashboard_placement,
     invalidate_monitoring_access_cache,
     probe_accelerator_metrics_via_prometheus,
     probe_monitoring_access,
+    prometheus_monitor_labels,
     read_and_persist_monitoring_marker,
     redact_monitoring_error,
     resolve_direct_monitoring_links,
@@ -106,6 +108,26 @@ def monitoring_namespace(cluster_id: str | None = None) -> str:
 
 def monitoring_release() -> str:
     return os.getenv("ACCELERATOR_MONITORING_RELEASE", _DEFAULT_MONITORING_RELEASE)
+
+
+def _resolve_dashboard_placement(cluster_id: str | None, monitoring_namespace: str):
+    """Resolve the detected Grafana dashboard placement for a cluster."""
+    lens_namespace: str | None = None
+    if cluster_id:
+        try:
+            cluster = get_cluster(cluster_id)
+            lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+        except Exception:  # noqa: BLE001 - detection/dashboard placement must not fail the caller
+            lens_namespace = None
+    return grafana_dashboard_placement(
+        cluster_id,
+        default_namespace=monitoring_namespace,
+        lens_namespace=lens_namespace,
+    )
+
+
+def _monitoring_labels(cluster_id: str | None) -> dict[str, str]:
+    return prometheus_monitor_labels(cluster_id)
 
 
 async def _monitoring_snapshot(
@@ -336,6 +358,8 @@ async def get_status(
         cluster_id,
         access_mode=access_mode,
         monitoring_namespace=resolved_mon_ns,
+        dashboard_placement=_resolve_dashboard_placement(cluster_id, resolved_mon_ns),
+        monitoring_labels=_monitoring_labels(cluster_id),
     )
     if snapshot.cluster_reachable:
         snapshot.cluster_access_mode = "admin"
@@ -368,6 +392,8 @@ async def verify_status(
         cluster_id,
         access_mode=access_mode,
         monitoring_namespace=resolved_mon_ns,
+        dashboard_placement=_resolve_dashboard_placement(cluster_id, resolved_mon_ns),
+        monitoring_labels=_monitoring_labels(cluster_id),
     )
 
 
@@ -682,7 +708,18 @@ async def preflight(
                 warnings=["Use the Orchestration administrator exporter script handoff for non-admin clusters."],
             )
     monitoring_snapshot = await _monitoring_snapshot(cluster_id, monitoring_namespace=request.monitoring_namespace)
-    response = await provider.preflight(request, cluster_id, monitoring_status=monitoring_snapshot)
+    monitoring_ns = (
+        monitoring_snapshot.namespace
+        if monitoring_snapshot is not None
+        else _resolve_monitoring_namespace(cluster_id, request.monitoring_namespace)
+    )
+    response = await provider.preflight(
+        request,
+        cluster_id,
+        monitoring_status=monitoring_snapshot,
+        dashboard_placement=_resolve_dashboard_placement(cluster_id, monitoring_ns),
+        monitoring_labels=_monitoring_labels(cluster_id),
+    )
     try:
         active_runner = k8s.scoped_runner(cluster_id)
     except FileNotFoundError:
@@ -757,6 +794,9 @@ def get_admin_script(
         monitoring_namespace=effective_mon_ns,
         monitoring_release=monitoring_release(),
         existing_monitoring=existing_monitoring,
+        dashboard_placement=_resolve_dashboard_placement(cluster_id, effective_mon_ns),
+        monitoring_labels=_monitoring_labels(cluster_id),
+        cluster_id=cluster_id,
     )
     warnings: list[str] = []
     if existing_monitoring:
@@ -896,16 +936,8 @@ async def install(
         active_runner = None
     if active_runner is not None:
         await k8s.recover_pending_helm_release(active_runner, cap.release_name, request.namespace)
-    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
-        grafana_dashboard_placement,
-        prometheus_monitor_labels,
-    )
-
-    placement = grafana_dashboard_placement(
-        cluster_id,
-        default_namespace=namespace,
-        lens_namespace=namespace,
-    )
+    placement = _resolve_dashboard_placement(cluster_id, namespace)
+    monitor_labels = _monitoring_labels(cluster_id)
     argv = provider.install_argv(
         request,
         monitoring_namespace=namespace,
@@ -913,10 +945,22 @@ async def install(
         dashboard_namespace=placement.namespace,
         dashboard_label=placement.label,
         dashboard_label_value=placement.label_value,
-        monitoring_labels=prometheus_monitor_labels(cluster_id),
+        dashboard_sidecar=placement.sidecar,
+        monitoring_labels=monitor_labels,
     )
     configure_monitoring = getattr(provider, "configure_monitoring", None)
-    post_install = (lambda: configure_monitoring(namespace, cluster_id)) if callable(configure_monitoring) else None
+    if callable(configure_monitoring):
+
+        async def post_install() -> None:
+            await configure_monitoring(
+                namespace,
+                cluster_id,
+                dashboard_placement=placement,
+                monitoring_labels=monitor_labels,
+            )
+
+    else:
+        post_install = None
     try:
         return await operations.create(
             request,

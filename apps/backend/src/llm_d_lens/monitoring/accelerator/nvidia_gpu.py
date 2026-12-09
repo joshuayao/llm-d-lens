@@ -40,6 +40,11 @@ from .models import (
 from .registry import (
     AcceleratorCleanupSpec,
     AcceleratorMonitorSpec,
+    _dashboard_placement,
+    _helm_escape_key,
+    _resolve_monitoring_labels,
+    _validate_label_key,
+    _validate_label_value,
     accelerator_monitor_name,
     register,
 )
@@ -179,7 +184,25 @@ def _crd_component(name: str, items: list[dict[str, Any]], source: str = "dcgm_e
     )
 
 
-def _dashboard_component(items: list[dict[str, Any]]) -> AcceleratorComponent:
+def _dashboard_component(
+    items: list[dict[str, Any]],
+    *,
+    sidecar_enabled: bool = True,
+    reason: str | None = None,
+) -> AcceleratorComponent:
+    if not sidecar_enabled:
+        diagnostics = (
+            [ComponentDiagnostic(severity="info", code="DASHBOARD_SIDECAR_DISABLED", message=reason)] if reason else []
+        )
+        return AcceleratorComponent(
+            name="grafana_dashboard",
+            status="external",
+            kind="configmap",
+            ready=0,
+            desired=0,
+            source="cluster",
+            diagnostics=diagnostics,
+        )
     if not items:
         return AcceleratorComponent(
             name="grafana_dashboard", status="missing", kind="configmap", ready=0, desired=1, source="none"
@@ -245,8 +268,8 @@ def _derive_status(
         return "installing", "NVIDIA GPU observability is becoming ready"
     # The DCGM exporter chart ships a ServiceMonitor but no Grafana dashboard, so
     # a missing dashboard is "not enabled" (optional components are satisfied
-    # when absent) and must not keep a healthy install degraded.
-    dashboard_ok = dashboard_component.status in {"ready", "missing"}
+    # when absent) and an external/disabled Grafana sidecar is non-degrading.
+    dashboard_ok = dashboard_component.status in {"ready", "missing", "external"}
     if release.status == "deployed" and exporter.status == "ready" and sm_component.status == "ready" and dashboard_ok:
         return "ready", "NVIDIA GPU observability is ready"
     return "degraded", "NVIDIA GPU observability requires attention"
@@ -270,7 +293,10 @@ class NvidiaGpuProvider:
         access_mode: GpuAccess | None = None,
         monitoring_namespace: str | None = None,
         active_operation_id: str | None = None,
+        dashboard_placement: object | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
     ) -> AcceleratorStatusResponse:
+        del monitoring_labels  # discovery only needs the dashboard placement
         observed_at = datetime.now(UTC)
         monitoring_namespace = _resolve_monitoring_namespace(cluster_id, monitoring_namespace)
         try:
@@ -328,11 +354,27 @@ class NvidiaGpuProvider:
         ]
         sm_component = _crd_component("prometheus_service_monitor", exporter_sms)
 
-        dashboards = await k8s.list_resources(
-            "configmaps", namespace=monitoring_namespace, selector="grafana_dashboard=1", cluster_id=cluster_id
-        )
-        dcgm_dashboards = [item for item in dashboards if "dcgm" in _name(item) or "nvidia" in _name(item)]
-        dashboard_component = _dashboard_component(dcgm_dashboards)
+        placement = dashboard_placement or _dashboard_placement(cluster_id, monitoring_namespace)
+        if not getattr(placement, "sidecar", True):
+            dashboard_component = _dashboard_component(
+                [],
+                sidecar_enabled=False,
+                reason=getattr(placement, "reason", None),
+            )
+        else:
+            dash_ns = k8s.validate_namespace(getattr(placement, "namespace", None) or monitoring_namespace)
+            dash_label = _validate_label_key(getattr(placement, "label", "grafana_dashboard"), field="dashboard label")
+            dash_value = _validate_label_value(
+                getattr(placement, "label_value", "1"), field="dashboard label value", allow_empty=True
+            )
+            dashboards = await k8s.list_resources(
+                "configmaps",
+                namespace=dash_ns,
+                selector=f"{dash_label}={dash_value}",
+                cluster_id=cluster_id,
+            )
+            dcgm_dashboards = [item for item in dashboards if "dcgm" in _name(item) or "nvidia" in _name(item)]
+            dashboard_component = _dashboard_component(dcgm_dashboards)
 
         nodes = await k8s.list_resources("nodes", selector=f"{_NODE_LABEL}=true", cluster_id=cluster_id)
         gpu_nodes_component = _gpu_nodes_component(nodes)
@@ -375,6 +417,8 @@ class NvidiaGpuProvider:
         cluster_id: str | None,
         *,
         monitoring_status: ClusterStackStatusResponse | None = None,
+        dashboard_placement: object | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
     ) -> AcceleratorPreflightResponse:
         checks = [
             PreflightCheck(
@@ -474,13 +518,23 @@ class NvidiaGpuProvider:
             )
         )
 
+        from llm_d_lens.monitoring.service_links import prometheus_monitor_labels  # noqa: PLC0415
+
         monitoring_release = (
             monitoring_status.release.name
             if monitoring_status and monitoring_status.release
             else _MONITORING_DEFAULT_RELEASE
         )
+        placement = dashboard_placement or _dashboard_placement(cluster_id, monitoring_namespace)
+        labels = monitoring_labels if monitoring_labels is not None else prometheus_monitor_labels(cluster_id)
         command = self.install_argv(
-            request, monitoring_namespace=monitoring_namespace, monitoring_release=monitoring_release
+            request,
+            monitoring_namespace=monitoring_namespace,
+            monitoring_release=monitoring_release,
+            dashboard_namespace=placement.namespace,
+            dashboard_label=placement.label,
+            dashboard_label_value=placement.label_value,
+            monitoring_labels=labels,
         )
         return AcceleratorPreflightResponse(
             allowed=all(check.passed for check in checks if check.blocking),
@@ -494,26 +548,19 @@ class NvidiaGpuProvider:
         """NVIDIA nodes are labeled by the device plugin / GPU Operator, not Lens."""
         del cluster_id, access_mode
 
-    async def configure_monitoring(self, monitoring_namespace: str, cluster_id: str | None) -> None:
+    async def configure_monitoring(
+        self,
+        monitoring_namespace: str,
+        cluster_id: str | None,
+        *,
+        dashboard_placement: object | None = None,
+        monitoring_labels: Mapping[str, str] | None = None,
+    ) -> None:
         """Provision the DCGM Grafana dashboard the chart does not ship."""
-        from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
-
+        del monitoring_labels  # dashboard provisioning does not use the monitor labels
         from .dcgm_dashboard import dashboard_manifest
 
-        lens_namespace: str | None = None
-        if cluster_id:
-            try:
-                from llm_d_lens.cluster.registry import get_cluster  # noqa: PLC0415
-
-                cluster = get_cluster(cluster_id)
-                lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
-            except Exception:  # noqa: BLE001 - detection/dashboard placement must not fail the install
-                lens_namespace = None
-        placement = grafana_dashboard_placement(
-            cluster_id,
-            default_namespace=monitoring_namespace,
-            lens_namespace=lens_namespace,
-        )
+        placement = dashboard_placement or _dashboard_placement(cluster_id, monitoring_namespace)
         manifest = dashboard_manifest(monitoring_namespace, placement=placement, cluster_id=cluster_id)
         if manifest is None:
             return
@@ -539,11 +586,18 @@ class NvidiaGpuProvider:
         dashboard_namespace: str | None = None,
         dashboard_label: str | None = None,
         dashboard_label_value: str | None = None,
+        dashboard_sidecar: bool = True,
         monitoring_labels: Mapping[str, str] | None = None,
     ) -> list[str]:
         # ServiceMonitor is discovered by the shared Prometheus, namespace-agnostic.
-        del monitoring_namespace, dashboard_namespace, dashboard_label, dashboard_label_value
-        monitor_label_value = (monitoring_labels or {}).get("release") or monitoring_release
+        del monitoring_namespace, dashboard_sidecar
+        if dashboard_namespace is not None and dashboard_namespace.strip():
+            k8s.validate_namespace(dashboard_namespace)
+        if dashboard_label is not None:
+            _validate_label_key(dashboard_label, field="dashboard label")
+        if dashboard_label_value is not None:
+            _validate_label_value(dashboard_label_value, field="dashboard label value", allow_empty=True)
+        _, sm_labels = _resolve_monitoring_labels(monitoring_labels, monitoring_release)
         argv = [
             "helm",
             "upgrade",
@@ -556,8 +610,10 @@ class NvidiaGpuProvider:
             _CHART_VERSION,
             "--set",
             "serviceMonitor.enabled=true",
-            "--set",
-            f"serviceMonitor.additionalLabels.release={monitor_label_value}",
+        ]
+        for key, value in sm_labels.items():
+            argv.extend(["--set-string", f"serviceMonitor.additionalLabels.{_helm_escape_key(key)}={value}"])
+        argv += [
             "--set-string",
             r"nodeSelector.feature\.node\.kubernetes\.io/pci-10de\.present=true",
         ]
@@ -600,8 +656,13 @@ class NvidiaGpuProvider:
         )
 
     @staticmethod
-    def _fallback_servicemonitor_lines(mon_rel: str) -> list[str]:
+    def _fallback_servicemonitor_lines(sm_labels: Mapping[str, str]) -> list[str]:
         """Render managed-mode fallback ServiceMonitor reconciliation when exporter DS install is skipped."""
+        label_lines = [
+            f"    {key}: {json.dumps(value)}"
+            for key, value in sm_labels.items()
+            if key != "app.kubernetes.io/managed-by"
+        ]
         sm_existing_jp = (
             "{range .items[*]}"
             '{.metadata.name}{"\\t"}'
@@ -715,7 +776,7 @@ class NvidiaGpuProvider:
             "  namespace: ${EXISTING_NS}",
             "  labels:",
             "    app.kubernetes.io/managed-by: lens",
-            f"    release: {mon_rel}",
+            *label_lines,
             "spec:",
             "  selector:",
             "    matchLabels:",
@@ -754,19 +815,30 @@ class NvidiaGpuProvider:
 
         target_ns = k8s.validate_namespace(namespace or _DEFAULT_NAMESPACE)
         mon_ns = k8s.validate_namespace(monitoring_namespace or _MONITORING_DEFAULT_NAMESPACE)
-        mon_rel = k8s.validate_namespace((monitoring_labels or {}).get("release") or monitoring_release)
+        _, sm_labels = _resolve_monitoring_labels(monitoring_labels, monitoring_release)
         dash_ns = (
-            k8s.validate_namespace(getattr(dashboard_placement, "namespace", mon_ns))
+            k8s.validate_namespace(getattr(dashboard_placement, "namespace", None) or mon_ns)
             if dashboard_placement is not None
             else mon_ns
         )
+        if dashboard_placement is not None and getattr(dashboard_placement, "sidecar", True):
+            _validate_label_key(getattr(dashboard_placement, "label", "grafana_dashboard"), field="dashboard label")
+            _validate_label_value(
+                getattr(dashboard_placement, "label_value", "1"), field="dashboard label value", allow_empty=True
+            )
+            folder_ann = getattr(dashboard_placement, "folder_annotation", None)
+            if folder_ann:
+                _validate_label_key(folder_ann, field="dashboard folder annotation")
+            for extra_key, extra_val in dict(getattr(dashboard_placement, "labels", {}) or {}).items():
+                _validate_label_key(extra_key, field="dashboard extra label key")
+                _validate_label_value(extra_val, field="dashboard extra label value", allow_empty=True)
         if access_mode is not None and access_mode not in _ACCESS_MODES:
             raise ValueError(f"Unsupported NVIDIA GPU access mode: {access_mode!r}")
 
         values_dict = {
             "serviceMonitor": {
                 "enabled": "__SM_ENABLED__",
-                "additionalLabels": {"release": mon_rel},
+                "additionalLabels": dict(sm_labels),
             },
             "nodeSelector": _node_label_selector(),
             "runtimeClassName": _runtime_class_name(),
@@ -788,7 +860,7 @@ class NvidiaGpuProvider:
             detect_block = [
                 'if [[ -n "$EXISTING_DS" ]]; then',
                 '  echo "Detected ready DCGM exporter DaemonSet ($EXISTING_DS); skipping dcgm-exporter install."',
-                *self._fallback_servicemonitor_lines(mon_rel),
+                *self._fallback_servicemonitor_lines(sm_labels),
             ]
 
         ds_jsonpath = (

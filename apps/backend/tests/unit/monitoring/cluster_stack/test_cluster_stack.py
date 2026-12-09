@@ -30,12 +30,14 @@ class FakeRunner:
         include_pods: bool = False,
         use_labels: bool = True,
         drop_kube_state: bool = False,
+        drop_alertmanager: bool = False,
         external_kube_state: bool = False,
     ) -> None:
         self.installed = installed
         self.include_pods = include_pods
         self.use_labels = use_labels
         self.drop_kube_state = drop_kube_state
+        self.drop_alertmanager = drop_alertmanager
         self.external_kube_state = external_kube_state
 
     def executable(self, name: str) -> str | None:
@@ -95,13 +97,19 @@ class FakeRunner:
                 if self.include_pods:
                     items = [
                         self._pod("prometheus-llmd-kube-prometheus-stack-prometheus-0", 2, 2, "prometheus"),
-                        self._pod("alertmanager-llmd-kube-prometheus-stack-alertmanager-0", 2, 2, "alertmanager"),
                     ]
+                    if not self.drop_alertmanager:
+                        items.append(
+                            self._pod("alertmanager-llmd-kube-prometheus-stack-alertmanager-0", 2, 2, "alertmanager")
+                        )
                 else:
                     items = [
                         self._statefulset("prometheus-llmd-kube-prometheus-stack-prometheus", "prometheus"),
-                        self._statefulset("alertmanager-llmd-kube-prometheus-stack-alertmanager", "alertmanager"),
                     ]
+                    if not self.drop_alertmanager:
+                        items.append(
+                            self._statefulset("alertmanager-llmd-kube-prometheus-stack-alertmanager", "alertmanager")
+                        )
             return _result(argv, json.dumps({"items": items}))
         if "app.kubernetes.io/name=prometheus-operator" in command:
             items = [self._deployment("shared-prometheus-operator")] if self.installed and self.use_labels else []
@@ -205,12 +213,14 @@ class _ReusedKubePrometheusRunner(FakeRunner):
         self,
         *,
         include_prometheus: bool = True,
+        include_alertmanager: bool = True,
         include_adapter: bool = False,
         release_status: str = "deployed",
     ) -> None:
         super().__init__(installed=True)
         self.dashboard_names = [f"llm-d-dashboard-{index}" for index in range(12)]
         self.include_prometheus = include_prometheus
+        self.include_alertmanager = include_alertmanager
         self.include_adapter = include_adapter
         self.release_status = release_status
 
@@ -236,12 +246,11 @@ class _ReusedKubePrometheusRunner(FakeRunner):
         if command == "kubectl get pods,deployments,statefulsets,daemonsets,services -n monitoring -o json":
             items = []
             if self.include_prometheus:
-                items.extend(
-                    [
-                        self._statefulset("prometheus-monitoring-kube-prometheus-prometheus", "prometheus"),
-                        self._statefulset("alertmanager-monitoring-kube-prometheus-alertmanager", "alertmanager"),
-                    ]
-                )
+                items.append(self._statefulset("prometheus-monitoring-kube-prometheus-prometheus", "prometheus"))
+                if self.include_alertmanager:
+                    items.append(
+                        self._statefulset("alertmanager-monitoring-kube-prometheus-alertmanager", "alertmanager")
+                    )
             items.extend(
                 [
                     {
@@ -298,14 +307,13 @@ class _ReusedKubePrometheusRunner(FakeRunner):
                 )
             return _result(argv, json.dumps({"items": items}))
         if command.startswith("kubectl get pods,statefulsets") and "app.kubernetes.io/name in" in command:
-            items = (
-                [
-                    self._statefulset("prometheus-monitoring-kube-prometheus-prometheus", "prometheus"),
-                    self._statefulset("alertmanager-monitoring-kube-prometheus-alertmanager", "alertmanager"),
-                ]
-                if self.include_prometheus
-                else []
-            )
+            items = []
+            if self.include_prometheus:
+                items.append(self._statefulset("prometheus-monitoring-kube-prometheus-prometheus", "prometheus"))
+                if self.include_alertmanager:
+                    items.append(
+                        self._statefulset("alertmanager-monitoring-kube-prometheus-alertmanager", "alertmanager")
+                    )
             return _result(argv, json.dumps({"items": items}))
         if command.startswith("kubectl get configmaps -n lens-system-josh-1"):
             return _result(
@@ -458,6 +466,32 @@ async def test_discovery_reports_degraded_when_one_of_eight_components_is_not_re
     assert len(components) == 8
     assert components["kube_state_metrics"].status == "missing"
     assert status.status == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_discovery_reused_stack_ready_without_alertmanager_but_managed_stays_degraded():
+    reused_runner = _ReusedKubePrometheusRunner(include_alertmanager=False)
+    reused_status = await discover_cluster_stack(
+        "monitoring",
+        reused_runner,
+        expected_dashboards=reused_runner.dashboard_names,
+        reused=True,
+        cluster_id="ddccd6bf",
+        dashboard_namespace="lens-system-josh-1",
+        grafana_namespace="monitoring",
+    )
+    reused_components = {component.name: component for component in reused_status.components}
+    assert reused_components["alertmanager"].status == "missing"
+    assert reused_status.status == "ready"
+
+    managed_status = await discover_cluster_stack(
+        "llm-d-monitoring",
+        FakeRunner(installed=True, drop_alertmanager=True),
+        reused=False,
+    )
+    managed_components = {component.name: component for component in managed_status.components}
+    assert managed_components["alertmanager"].status == "missing"
+    assert managed_status.status == "degraded"
 
 
 @pytest.mark.asyncio
@@ -1336,6 +1370,85 @@ exit 0
     assert "applying Lens monitor" in own_match.stdout
     assert "Existing foreign monitor" not in own_match.stdout
     assert (tmp_path / "applied.yaml").exists()
+
+
+def test_accelerator_monitor_reconcile_bash_match_labels_subset_and_empty_rules(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_monitor_reconcile_script
+
+    script = render_accelerator_monitor_reconcile_script(
+        provider_id="intel_gpu",
+        monitor_name="lens-intel-gpu-exporter-monitor-cluster",
+        service_name_pattern="xpumd|intel-xpumanager",
+        exporter_namespace="lens-x",
+        monitoring_namespace="monitoring",
+        monitor_namespace="lens-x",
+        monitoring_labels={"release": "monitoring"},
+        metrics_port_names=("metrics",),
+        metrics_port_numbers=(8080, 29999),
+        cluster_id="cluster-a",
+    )
+    _assert_bash_syntax(script)
+    custom = tmp_path / "kubectl"
+    custom.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then printf 'xpumd\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "xpumd" ]]; then
+  if [[ "$*" == *"spec.ports"* ]]; then
+    printf 'metrics\\t8080\\n'
+  elif [[ "$*" == *'range $k,$v := .metadata.labels'* ]]; then
+    printf 'app.kubernetes.io/name=xpumd,accelerator=intel,'
+  else
+    printf 'xpumd\\t\\t\\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitor" ]]; then
+  if [[ "${4:-}" == "lens-x" ]]; then printf '%s\\n' "${EXISTING_SM_LINE:-}"; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "podmonitor" ]]; then exit 0; fi
+if [[ "$1" == "apply" ]]; then cat > "${SM_CAPTURE:-/dev/null}"; exit 0; fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    custom.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{tmp_path}:{env.get('PATH', '')}"
+    captured = tmp_path / "applied.yaml"
+    env["SM_CAPTURE"] = str(captured)
+
+    # Extra matchLabels key not on the Service must NOT match (inverted subset regression)
+    env["EXISTING_SM_LINE"] = "lens-x|extra-label|true||app.kubernetes.io/name=xpumd,env=prod,||release=monitoring,"
+    extra = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert extra.returncode == 0, extra.stderr
+    assert "Existing foreign monitor" not in extra.stdout
+    assert captured.exists()
+
+    # Empty matchLabels and empty matchExpressions must NOT match
+    captured.unlink()
+    env["EXISTING_SM_LINE"] = "lens-x|empty-sel|true||||release=monitoring,"
+    empty_sel = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert empty_sel.returncode == 0, empty_sel.stderr
+    assert "Existing foreign monitor" not in empty_sel.stdout
+    assert captured.exists()
+
+    # matchLabels matching another Service label (not SM_SELECTOR_PAIR) must match
+    captured.unlink()
+    env["EXISTING_SM_LINE"] = "lens-x|alt-label|true||accelerator=intel,||release=monitoring,"
+    alt_label = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert alt_label.returncode == 0, alt_label.stderr
+    assert "Existing foreign monitor alt-label" in alt_label.stdout
+    assert not captured.exists()
+
+    # Empty matchLabels with matching matchExpressions must match
+    env["EXISTING_SM_LINE"] = "lens-x|expr-only|true|||accelerator=In:intel+;|release=monitoring,"
+    expr_only = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert expr_only.returncode == 0, expr_only.stderr
+    assert "Existing foreign monitor expr-only" in expr_only.stdout
+    assert not captured.exists()
 
 
 def test_accelerator_monitor_reconcile_discovers_real_reused_prometheus_and_exporter(tmp_path: Path):

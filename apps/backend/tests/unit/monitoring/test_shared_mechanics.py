@@ -685,6 +685,124 @@ def test_prometheus_monitor_matching_python_matches_bash_rules():
     )
 
 
+def test_prometheus_monitor_matching_subset_and_empty_selectors():
+    from llm_d_lens.monitoring.service_links import prometheus_monitor_matches
+
+    service_selector = {"app.kubernetes.io/name": "xpumd"}
+    service_labels = {"app.kubernetes.io/name": "xpumd", "accelerator": "intel"}
+    reused_labels = {"release": "monitoring"}
+
+    def matches(selector_spec, *, labels=service_labels):
+        return prometheus_monitor_matches(
+            {
+                "metadata": {"name": "candidate", "labels": {"release": "monitoring"}},
+                "spec": {
+                    "namespaceSelector": {"any": True},
+                    "selector": selector_spec,
+                },
+            },
+            service_selector=service_selector,
+            monitoring_labels=reused_labels,
+            target_namespace="lens-x",
+            monitor_namespace="lens-x",
+            service_labels=labels,
+        )
+
+    # Extra matchLabels key not present on Service must NOT match (inverted subset regression)
+    assert matches({"matchLabels": {"app.kubernetes.io/name": "xpumd", "env": "prod"}}) is False
+    # matchLabels targeting another Service label (not in service_selector) must match
+    assert matches({"matchLabels": {"accelerator": "intel"}}) is True
+    # Empty/omitted matchLabels with matching matchExpressions must match
+    assert (
+        matches(
+            {
+                "matchLabels": {},
+                "matchExpressions": [{"key": "accelerator", "operator": "In", "values": ["intel"]}],
+            }
+        )
+        is True
+    )
+    assert matches({"matchExpressions": [{"key": "accelerator", "operator": "In", "values": ["intel"]}]}) is True
+    # Empty matchLabels and empty matchExpressions must NOT match
+    assert matches({"matchLabels": {}, "matchExpressions": []}) is False
+    assert matches({}) is False
+    # Non-Mapping matchLabels must return False even with matching expressions
+    assert (
+        matches(
+            {
+                "matchLabels": ["app.kubernetes.io/name=xpumd"],
+                "matchExpressions": [{"key": "accelerator", "operator": "In", "values": ["intel"]}],
+            }
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_cluster_monitoring_namespace_allow_overwrite_and_marker(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import guard
+    from llm_d_lens.cluster import registry as cluster_registry_mod
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.monitoring.service_links import (
+        read_and_persist_monitoring_marker,
+        sync_cluster_monitoring_namespace,
+    )
+
+    plan_ns = {"value": "obs-mon"}
+    updates: list[dict] = []
+    fake_cluster = SimpleNamespace(
+        id="c-marker-ns",
+        gateway_public_url=None,
+        gateway_port=None,
+        lens_namespace="lens-ns",
+    )
+
+    monkeypatch.setattr(cluster_registry_mod, "get_cluster", lambda cid: fake_cluster if cid == "c-marker-ns" else None)
+    monkeypatch.setattr(cluster_registry_mod, "cluster_kubeconfig_namespace", lambda _cid: "lens-ns")
+    monkeypatch.setattr(guard, "load_plan", lambda _cid: None)
+    monkeypatch.setattr(
+        ClusterDao,
+        "get_provisioning_plan",
+        lambda _self, _cid: {"monitoring": {"mode": "existing", "namespace": plan_ns["value"]}},
+    )
+
+    def fake_update(_cid, monitoring_payload, *, invalidate_execution=True):
+        assert invalidate_execution is False
+        plan_ns["value"] = monitoring_payload["namespace"]
+        updates.append(monitoring_payload)
+
+    monkeypatch.setattr(cluster_registry_mod, "update_cluster_monitoring", fake_update)
+
+    # Default allow_overwrite=False preserves existing plan namespace
+    assert sync_cluster_monitoring_namespace("c-marker-ns", "other-mon") is False
+    assert updates == []
+    assert plan_ns["value"] == "obs-mon"
+
+    # Explicit allow_overwrite=True updates existing plan namespace
+    assert sync_cluster_monitoring_namespace("c-marker-ns", "other-mon", allow_overwrite=True) is True
+    assert len(updates) == 1
+    assert plan_ns["value"] == "other-mon"
+
+    # Marker with monitoringNamespace and no NodePorts/host still persists namespace
+    class MarkerNamespaceOnlyRunner:
+        async def run(self, argv: list[str], **_kwargs):
+            return SimpleNamespace(
+                argv=argv,
+                returncode=0,
+                stdout=json.dumps({"data": {"status": "complete", "monitoringNamespace": "reused-mon"}}),
+                stderr="",
+            )
+
+    marker = await read_and_persist_monitoring_marker("c-marker-ns", runner=MarkerNamespaceOnlyRunner())
+    assert marker is not None
+    assert marker["monitoring_namespace"] == "reused-mon"
+    assert marker["persisted"] is True
+    assert plan_ns["value"] == "reused-mon"
+    assert len(updates) == 2
+
+
 def test_persist_monitoring_service_references_invalidates_endpoint_cache(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(prometheus, "invalidate_prometheus_endpoint_cache", lambda cluster_id: calls.append(cluster_id))

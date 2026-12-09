@@ -15,6 +15,7 @@ from llm_d_lens.monitoring.cluster_stack.models import (
     ClusterSummary,
     HelmReleaseSummary,
 )
+from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
 
 
 def _result(argv, stdout="", stderr="", returncode=0):
@@ -123,6 +124,124 @@ def test_install_argv_pins_the_dcgm_exporter_chart():
     assert "4.8.4" in argv
     assert "runtimeClassName=nvidia" in argv
     assert "intel-xpumd" not in argv
+
+
+def test_install_argv_rejects_invalid_monitoring_label_key_or_value():
+    provider = nvidia_gpu.NvidiaGpuProvider()
+    request = AcceleratorInstallRequest(accelerator="nvidia_gpu", namespace="dcgm-exporter")
+    with pytest.raises(ValueError, match="not a valid Kubernetes label key"):
+        provider.install_argv(
+            request,
+            monitoring_namespace="llm-d-monitoring",
+            monitoring_release="llmd",
+            monitoring_labels={"bad key": "value"},
+        )
+    with pytest.raises(ValueError, match="not a valid Kubernetes label value"):
+        provider.install_argv(
+            request,
+            monitoring_namespace="llm-d-monitoring",
+            monitoring_release="llmd",
+            monitoring_labels={"release": "not a value!"},
+        )
+    with pytest.raises(ValueError, match="dashboard label"):
+        provider.install_argv(
+            request,
+            monitoring_namespace="llm-d-monitoring",
+            monitoring_release="llmd",
+            dashboard_label="not valid!",
+        )
+
+
+def test_install_argv_propagates_all_monitoring_labels_to_helm_values():
+    provider = nvidia_gpu.NvidiaGpuProvider()
+    argv = provider.install_argv(
+        AcceleratorInstallRequest(accelerator="nvidia_gpu", namespace="dcgm-exporter"),
+        monitoring_namespace="llm-d-monitoring",
+        monitoring_release="llmd",
+        monitoring_labels={"release": "monitoring", "team": "gpu", "example.com/name": "dcgm"},
+    )
+    joined = " ".join(argv)
+    assert "serviceMonitor.additionalLabels.release=monitoring" in joined
+    assert "serviceMonitor.additionalLabels.team=gpu" in joined
+    assert r"serviceMonitor.additionalLabels.example\.com/name=dcgm" in joined
+
+
+def test_render_install_script_propagates_all_monitoring_labels_to_values_and_servicemonitor():
+    import yaml
+
+    provider = nvidia_gpu.NvidiaGpuProvider()
+    labels = {"release": "monitoring", "team": "gpu"}
+    script = provider.render_install_script(
+        namespace="dcgm-exporter",
+        monitoring_namespace="obs-mon",
+        monitoring_release="llmd",
+        monitoring_labels=labels,
+    )
+    values_block = script.split("cat <<'LENS_DCGM_VALUES'")[1].split("LENS_DCGM_VALUES")[0]
+    parsed = yaml.safe_load(values_block.split("\n", 1)[1])
+    assert parsed["serviceMonitor"]["additionalLabels"] == labels
+
+    sm_lines = provider._fallback_servicemonitor_lines(labels)
+    assert '    release: "monitoring"' in sm_lines
+    assert '    team: "gpu"' in sm_lines
+
+
+@pytest.mark.asyncio
+async def test_discover_status_uses_configured_dashboard_namespace_and_label(monkeypatch):
+    _patch(monkeypatch, installed=True, plugin_ready=True)
+    seen_configmaps: list[tuple[str | None, str | None]] = []
+    original = nvidia_gpu.k8s.list_resources
+
+    async def spy(resource, **kwargs):
+        if resource == "configmaps":
+            seen_configmaps.append((kwargs.get("namespace"), kwargs.get("selector")))
+        return await original(resource, **kwargs)
+
+    monkeypatch.setattr(nvidia_gpu.k8s, "list_resources", spy)
+    monkeypatch.setattr(
+        nvidia_gpu,
+        "_dashboard_placement",
+        lambda *_args: GrafanaDashboardPlacement(
+            namespace="custom-dash",
+            label="lens_dashboard",
+            label_value="enabled",
+        ),
+    )
+    status = await nvidia_gpu.NvidiaGpuProvider().discover_status("dcgm-exporter", None)
+    assert status.status == "ready"
+    assert seen_configmaps == [("custom-dash", "lens_dashboard=enabled")]
+
+
+@pytest.mark.asyncio
+async def test_discover_status_marks_external_dashboard_without_sidecar_and_stays_ready(monkeypatch):
+    _patch(monkeypatch, installed=True, plugin_ready=True)
+    queried_configmaps = False
+    original = nvidia_gpu.k8s.list_resources
+
+    async def spy(resource, **kwargs):
+        nonlocal queried_configmaps
+        if resource == "configmaps":
+            queried_configmaps = True
+        return await original(resource, **kwargs)
+
+    monkeypatch.setattr(nvidia_gpu.k8s, "list_resources", spy)
+    monkeypatch.setattr(
+        nvidia_gpu,
+        "_dashboard_placement",
+        lambda *_args: GrafanaDashboardPlacement(
+            namespace="custom-dash",
+            label="grafana_dashboard",
+            label_value="1",
+            sidecar=False,
+            reason="Existing Grafana has no dashboard sidecar",
+        ),
+    )
+    status = await nvidia_gpu.NvidiaGpuProvider().discover_status("dcgm-exporter", None)
+    by_name = {component.name: component for component in status.components}
+    assert status.status == "ready"
+    assert by_name["grafana_dashboard"].status == "external"
+    assert (by_name["grafana_dashboard"].ready, by_name["grafana_dashboard"].desired) == (0, 0)
+    assert queried_configmaps is False
 
 
 @pytest.mark.asyncio

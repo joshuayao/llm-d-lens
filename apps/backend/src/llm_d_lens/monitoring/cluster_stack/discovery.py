@@ -793,7 +793,8 @@ async def discover_cluster_stack(
         and prometheus.status == "ready"
         and grafana.status == "ready"
         and operator.status in {"ready", "external"}
-        and alertmanager.status in {"ready", "external"}
+        # Reused stacks may omit Alertmanager without degrading the stack.
+        and (alertmanager.status in {"ready", "external"} or (reused and alertmanager.status == "missing"))
         and kube_state.status in {"ready", "external"}
         and node_exporter.status in {"ready", "external"}
         and crds.status == "ready"
