@@ -1093,6 +1093,203 @@ def _cluster_scoped_objects_digest(objects: Sequence[Mapping[str, Any]]) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
+_METRICS_AUTH_ROLE_RULES = {
+    ("authentication.k8s.io", "tokenreviews"),
+    ("authorization.k8s.io", "subjectaccessreviews"),
+}
+_METRICS_READER_CLUSTER_ROLE = "llm-d-prism-metrics-reader"
+_STABLE_EPP_METRICS_AUTH_ROLE = "llm-d-prism-epp-metrics-auth"
+_STABLE_EPP_METRICS_AUTH_BINDING_PREFIX = "llm-d-prism-epp-metrics-auth-"
+
+
+def _metrics_auth_role_rules(document: Mapping[str, Any]) -> set[tuple[str, str]] | None:
+    """Return the grants of an EPP metrics-auth ClusterRole, or None for any other role."""
+    if document.get("kind") != "ClusterRole":
+        return None
+    rules = document.get("rules")
+    if not isinstance(rules, list) or not rules:
+        return None
+    covered: set[tuple[str, str]] = set()
+    for rule in rules:
+        if not isinstance(rule, Mapping):
+            return None
+        verbs = rule.get("verbs")
+        if verbs == ["create"]:
+            api_groups = rule.get("apiGroups")
+            resources = rule.get("resources")
+            if not isinstance(api_groups, list) or not isinstance(resources, list) or rule.get("resourceNames"):
+                return None
+            pairs = {(str(group), str(resource)) for group in api_groups for resource in resources}
+            if not pairs or not pairs <= _METRICS_AUTH_ROLE_RULES:
+                return None
+            covered |= pairs
+            continue
+        if (
+            verbs == ["get"]
+            and rule.get("nonResourceURLs") == ["/metrics"]
+            and not rule.get("apiGroups")
+            and not rule.get("resources")
+            and not rule.get("resourceNames")
+        ):
+            covered.add(("/metrics", ""))
+            continue
+        return None
+    return covered
+
+
+def _metrics_auth_pair(
+    objects: Sequence[Mapping[str, Any]], namespace: str
+) -> tuple[set[tuple[str, str]], Mapping, Mapping] | None:
+    """Return ``(rules, role, binding)`` when the cluster-scoped set is the EPP metrics-auth pair."""
+    if len(objects) != 2:
+        return None
+    roles = [item for item in objects if item.get("kind") == "ClusterRole"]
+    bindings = [item for item in objects if item.get("kind") == "ClusterRoleBinding"]
+    if len(roles) != 1 or len(bindings) != 1:
+        return None
+    try:
+        role_doc = yaml.safe_load(str(roles[0].get("manifest") or ""))
+        binding_doc = yaml.safe_load(str(bindings[0].get("manifest") or ""))
+    except yaml.YAMLError:
+        return None
+    if not isinstance(role_doc, Mapping) or not isinstance(binding_doc, Mapping):
+        return None
+    rules = _metrics_auth_role_rules(role_doc)
+    if not rules:
+        return None
+    role_name = (role_doc.get("metadata") or {}).get("name")
+    role_ref = binding_doc.get("roleRef") or {}
+    if role_ref.get("kind") != "ClusterRole" or role_ref.get("name") != role_name:
+        return None
+    subjects = binding_doc.get("subjects")
+    if not isinstance(subjects, list) or not subjects:
+        return None
+    for subject in subjects:
+        if (
+            not isinstance(subject, Mapping)
+            or subject.get("kind") != "ServiceAccount"
+            or subject.get("namespace") != namespace
+        ):
+            return None
+    return rules, role_doc, binding_doc
+
+
+def _metrics_auth_covered(
+    rules: set[tuple[str, str]],
+    *,
+    namespace: str,
+    epp_service_accounts: Sequence[str],
+    epp_coverage: Mapping[str, set[str]] | None,
+    marker: Mapping[str, Any],
+    metrics_reader_available: bool | None,
+) -> bool:
+    """Whether existing namespace-wide RBAC already grants the metrics-auth rules."""
+    if rules & _METRICS_AUTH_ROLE_RULES:
+        if epp_coverage is not None:
+            if not epp_bound_in_namespace(epp_coverage, namespace, epp_service_accounts):
+                return False
+        elif not bootstrap_marker_authorizes(
+            marker,
+            namespace=namespace,
+            epp_service_accounts=epp_service_accounts,
+            require_epp=True,
+        ):
+            return False
+    return not (("/metrics", "") in rules and metrics_reader_available is False)
+
+
+def _canonical_metrics_auth_objects(role_doc: Mapping, binding_doc: Mapping, namespace: str) -> list[dict[str, Any]]:
+    """Re-render the metrics-auth pair with names stable per namespace (not deployment)."""
+    canonical_role = dict(role_doc)
+    canonical_role["metadata"] = {**(role_doc.get("metadata") or {}), "name": _STABLE_EPP_METRICS_AUTH_ROLE}
+    binding_name = f"{_STABLE_EPP_METRICS_AUTH_BINDING_PREFIX}{namespace}"
+    canonical_binding = dict(binding_doc)
+    canonical_binding["metadata"] = {**(binding_doc.get("metadata") or {}), "name": binding_name}
+    canonical_binding["roleRef"] = {**(binding_doc.get("roleRef") or {}), "name": _STABLE_EPP_METRICS_AUTH_ROLE}
+    subjects = [dict(subject) for subject in binding_doc.get("subjects") or () if isinstance(subject, Mapping)]
+    group = f"system:serviceaccounts:{namespace}"
+    if not any(item.get("kind") == "Group" and item.get("name") == group for item in subjects):
+        subjects.append({"kind": "Group", "apiGroup": "rbac.authorization.k8s.io", "name": group})
+    canonical_binding["subjects"] = subjects
+    return [
+        {
+            "apiVersion": canonical_role.get("apiVersion"),
+            "kind": "ClusterRole",
+            "name": _STABLE_EPP_METRICS_AUTH_ROLE,
+            "apiGroup": "rbac.authorization.k8s.io",
+            "resource": "clusterroles",
+            "manifest": yaml_dumps(canonical_role, sort_keys=False),
+        },
+        {
+            "apiVersion": canonical_binding.get("apiVersion"),
+            "kind": "ClusterRoleBinding",
+            "name": binding_name,
+            "apiGroup": "rbac.authorization.k8s.io",
+            "resource": "clusterrolebindings",
+            "manifest": yaml_dumps(canonical_binding, sort_keys=False),
+        },
+    ]
+
+
+def _resolve_cluster_scoped_objects(
+    objects: Sequence[Mapping[str, Any]],
+    *,
+    namespace: str,
+    epp_service_accounts: Sequence[str],
+    epp_coverage: Mapping[str, set[str]] | None,
+    marker: Mapping[str, Any],
+    metrics_reader_available: bool | None,
+) -> list[dict[str, Any]]:
+    """Drop metrics-auth RBAC already covered by the stable auth-delegator binding, else canonicalize it."""
+    pair = _metrics_auth_pair(objects, namespace)
+    if pair is None:
+        return list(objects)
+    rules, role_doc, binding_doc = pair
+    if _metrics_auth_covered(
+        rules,
+        namespace=namespace,
+        epp_service_accounts=epp_service_accounts,
+        epp_coverage=epp_coverage,
+        marker=marker,
+        metrics_reader_available=metrics_reader_available,
+    ):
+        return []
+    return _canonical_metrics_auth_objects(role_doc, binding_doc, namespace)
+
+
+async def _metrics_reader_available(runner: Any, cache: list[bool | None] | None = None) -> bool | None:
+    """Whether the shared metrics-reader ClusterRole already grants ``/metrics``."""
+    if cache:
+        return cache[0]
+    try:
+        result = await runner.run(
+            ["kubectl", "get", "clusterrole", _METRICS_READER_CLUSTER_ROLE, "-o", "json"], timeout=15
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        available: bool | None = None
+    else:
+        available = None
+        if isinstance(result, CommandResult) and result.returncode == 0:
+            try:
+                document = json.loads(result.stdout or "{}")
+            except (ValueError, AttributeError):
+                document = {}
+            rules = document.get("rules") if isinstance(document, Mapping) else None
+            if isinstance(rules, list):
+                available = any(
+                    isinstance(rule, Mapping)
+                    and rule.get("verbs") == ["get"]
+                    and rule.get("nonResourceURLs") == ["/metrics"]
+                    for rule in rules
+                )
+        elif isinstance(result, CommandResult) and "not found" in (result.stderr or "").lower():
+            # A readable cluster proves the shared role is genuinely absent.
+            available = False
+    if cache is not None:
+        cache.append(available)
+    return available
+
+
 def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
     """Extract EPP ServiceAccounts, cluster-scoped resources and CRD/storage usage."""
     if manifest is None or not manifest.strip():
@@ -2269,6 +2466,7 @@ async def _check_multi_target_deployment_permissions(
     )
 
     all_keys: list[tuple[str, ...]] = []
+    metrics_reader_cache: list[bool | None] = []
     bind_deadline = time.monotonic() + SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else None
     for entry in prepared_specs:
         namespace = entry["namespace"]
@@ -2293,6 +2491,17 @@ async def _check_multi_target_deployment_permissions(
             bind_deadline=bind_deadline,
         )
         epp_coverage = await _epp_coverage_once(epp_coverage_cache, active_runner) if entry["uses_router"] else None
+        metrics_reader_available = (
+            await _metrics_reader_available(active_runner, metrics_reader_cache) if entry["uses_router"] else None
+        )
+        entry["cluster_scoped_objects"] = _resolve_cluster_scoped_objects(
+            entry["cluster_scoped_objects"],
+            namespace=namespace,
+            epp_service_accounts=entry["epp_service_accounts"],
+            epp_coverage=epp_coverage,
+            marker=marker,
+            metrics_reader_available=metrics_reader_available,
+        )
         op_specs = _ssar_operation_specs(
             namespace=namespace,
             namespace_labels=entry["labels"],
@@ -2478,6 +2687,15 @@ async def check_deployment_permissions(
         wait_for_bind_seconds=SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else 0.0,
     )
     epp_coverage = await epp_auth_delegator_coverage(active_runner) if uses_router else None
+    metrics_reader_available = await _metrics_reader_available(active_runner) if uses_router else None
+    cluster_scoped_objects = _resolve_cluster_scoped_objects(
+        manifest_hints.get("cluster_scoped_objects") or [],
+        namespace=namespace,
+        epp_service_accounts=epp_service_accounts,
+        epp_coverage=epp_coverage,
+        marker=marker,
+        metrics_reader_available=metrics_reader_available,
+    )
     op_specs = _ssar_operation_specs(
         namespace=namespace,
         namespace_labels=labels,
@@ -2490,7 +2708,7 @@ async def check_deployment_permissions(
         satellite_storage=satellite_storage,
         epp_coverage=epp_coverage,
         deployment_name=request.deployment_name,
-        cluster_scoped_objects=manifest_hints.get("cluster_scoped_objects") or [],
+        cluster_scoped_objects=cluster_scoped_objects,
     )
 
     cluster = cluster_registry.get_cluster(request.cluster_id)
@@ -2533,7 +2751,7 @@ async def check_deployment_permissions(
         "missing": missing,
         "warnings": warnings,
         "marker": marker,
-        "clusterScopedObjects": manifest_hints.get("cluster_scoped_objects") or [],
+        "clusterScopedObjects": cluster_scoped_objects,
         "eppServiceAccounts": epp_service_accounts,
         "usesStorage": uses_storage,
         "usesLws": uses_lws,
