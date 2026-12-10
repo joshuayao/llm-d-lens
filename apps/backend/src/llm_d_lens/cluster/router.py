@@ -523,6 +523,22 @@ def _completion_operation_entry(operation: Any, state: str = "pending", detail: 
     return entry
 
 
+#: Longest failure message kept in one progress item.
+_PROGRESS_ITEM_MESSAGE_MAX_LENGTH = 160
+
+
+def _progress_item_payload(item: Mapping[str, Any]) -> dict[str, str]:
+    """One small progress item; a failed item may carry a bounded message."""
+    entry = {
+        "label": str(item.get("label") or ""),
+        "state": str(item.get("state") or "waiting"),
+    }
+    message = str(item.get("message") or "").strip()
+    if entry["state"] == "failed" and message:
+        entry["message"] = message[:_PROGRESS_ITEM_MESSAGE_MAX_LENGTH]
+    return entry
+
+
 def _completion_progress_update(
     cluster_id: str,
     *,
@@ -532,6 +548,7 @@ def _completion_progress_update(
     operation_id: str | None = None,
     operation_state: str | None = None,
     operation_detail: str | None = None,
+    operation_items: Sequence[Mapping[str, Any]] | None = None,
     status: str | None = None,
     error: Mapping[str, Any] | None = None,
     clear_error: bool = False,
@@ -580,6 +597,13 @@ def _completion_progress_update(
             row["state"] = operation_state
         if operation_detail:
             row["detail"] = operation_detail
+        if operation_items is not None:
+            # One item per plan image; keep only the fields the view needs so
+            # the polled record cannot grow with node-level detail. A failed
+            # item keeps a bounded message; other states do not.
+            row["progressItems"] = [
+                _progress_item_payload(item) for item in operation_items if isinstance(item, Mapping)
+            ]
     if clear_error:
         record["error"] = None
     if error is not None:
@@ -4759,6 +4783,86 @@ def _recover_completed_admin_token(
     return token, True
 
 
+def _principal_owns_cluster(cluster: Any, principal: Any) -> bool:
+    """Whether ``principal`` is the cluster owner whose run issued the token.
+
+    Auth-disabled clusters have no recorded owner and run as the ``system``
+    sentinel; only that sentinel (or an unauthenticated direct call) matches.
+    This mirrors the progress endpoint's rule that run tokens are owner-only.
+    """
+    owner_user_id = getattr(cluster, "owner_user_id", None)
+    principal_user_id = getattr(principal, "user_id", None)
+    if owner_user_id is None:
+        return principal is None or principal_user_id in (None, "system")
+    return principal_user_id == owner_user_id
+
+
+def _live_execution_token(cluster_id: str) -> str | None:
+    """Return the live run token without extending its heartbeat.
+
+    Read-only liveness check: repeated 409s or idempotent replays must not keep
+    an otherwise stale/orphaned run alive.
+    """
+    current = _execution().state(cluster_id) or {}
+    if not _execution_is_active(current):
+        return None
+    return current.get("token") or None
+
+
+def _idempotent_done_operation_response(
+    cluster: Any,
+    principal: Any,
+    operation_id: str,
+    ledger: Mapping[str, str] | None = None,
+) -> JSONResponse | None:
+    """Replay an already-done operation while its owner's run is still live.
+
+    A re-click must not start a fresh run (that would clear the ledger) or leave
+    the client token-less while the live token blocks every later operation.
+    Returns ``None`` when the operation is not ``user_done``/``admin_done`` or
+    no live run/owner exists, so the caller keeps the current 409.
+    """
+    current_ledger = dict(ledger) if ledger is not None else (_execution().operations(cluster.id) or {})
+    status = current_ledger.get(operation_id)
+    if status not in {"user_done", "admin_done"}:
+        return None
+    if not _principal_owns_cluster(cluster, principal):
+        return None
+    token = _live_execution_token(cluster.id)
+    if not token:
+        return None
+    return JSONResponse(
+        status_code=200,
+        content={
+            "operationId": operation_id,
+            "status": status,
+            "token": token,
+            "result": {},
+            "executionOperations": current_ledger,
+        },
+        headers={"X-Lens-Execution-Token": token},
+    )
+
+
+def _execution_in_progress_response(
+    cluster: Any,
+    principal: Any,
+    detail: str,
+    *,
+    extra: Mapping[str, object] | None = None,
+) -> JSONResponse:
+    """A 409 execution_in_progress that reveals the live token to its owner."""
+    token = _live_execution_token(cluster.id) if _principal_owns_cluster(cluster, principal) else None
+    return problem(
+        409,
+        "Execution in progress",
+        detail,
+        "execution_in_progress",
+        extra=dict(extra or {}),
+        headers={"X-Lens-Execution-Token": token} if token else None,
+    )
+
+
 @router.post(
     "/clusters/{cluster_id}/operations/{operation_id}/execute",
     response_model=OperationExecuteResponse,
@@ -4811,6 +4915,9 @@ async def execute_cluster_operation(
         raise ClusterOverviewError(str(error), status_code=400, code="operation_invalid") from error
     operation = next((item for item in operations if item.id == operation_id), None)
     if operation is None and operation_id in _OPERATIONS_THAT_MAY_BECOME_UNNECESSARY:
+        replay = _idempotent_done_operation_response(cluster, principal, operation_id)
+        if replay is not None:
+            return replay
         raise ClusterOverviewError(
             "No longer needed: the operation is already satisfied; refresh the operation list.",
             status_code=409,
@@ -4857,6 +4964,9 @@ async def execute_cluster_operation(
         operation_id in _OPERATIONS_THAT_MAY_BECOME_UNNECESSARY
         and statuses.get(operation_id) in _DONE_OPERATION_STATUSES
     ):
+        replay = _idempotent_done_operation_response(cluster, principal, operation_id, ledger)
+        if replay is not None:
+            return replay
         raise ClusterOverviewError(
             "No longer needed: the operation is already satisfied; refresh the operation list.",
             status_code=409,
@@ -4921,7 +5031,12 @@ async def execute_cluster_operation(
     ) -> OperationExecuteResponse | Response:
         nonlocal execution_token, admin_ids
         if not busy_held:
-            _ensure_cluster_idle(cluster.id)
+            try:
+                _ensure_cluster_idle(cluster.id)
+            except ClusterOverviewError as error:
+                if error.code == "execution_in_progress":
+                    return _execution_in_progress_response(cluster, principal, error.message)
+                raise
             _busy_clusters.add(cluster.id)
         # A terminal record from a previous run must not suppress this run's updates.
         _completion_progress_update(
@@ -4950,6 +5065,16 @@ async def execute_cluster_operation(
                 operation_detail=message,
             )
 
+        async def _operation_progress_items(items: list[dict[str, str]]) -> None:
+            nonlocal progress_published
+            progress_published = True
+            # Merge into the existing row so its id/title/state/detail survive.
+            _completion_progress_update(
+                cluster.id,
+                operation_id=operation.id,
+                operation_items=items,
+            )
+
         try:
             if admin_ids and not execution_token:
                 if not (report.marker or {}).get("verified"):
@@ -4965,7 +5090,19 @@ async def execute_cluster_operation(
                 # reload) even though the permission report is now `ready`. Recover the
                 # live run or acquire a new one and restore the admin_done ledger,
                 # without requiring the user to verify again.
-                execution_token, recovered_acquired = _recover_completed_admin_token(cluster.id, execution, admin_ids)
+                try:
+                    execution_token, recovered_acquired = _recover_completed_admin_token(
+                        cluster.id, execution, admin_ids
+                    )
+                except ClusterOverviewError as error:
+                    if error.code == "execution_in_progress":
+                        return _execution_in_progress_response(
+                            cluster,
+                            principal,
+                            error.message,
+                            extra={"planHash": state.plan_hash, "operationId": operation_id},
+                        )
+                    raise
             try:
                 token, acquired = guard_module.begin_user_operation(
                     cluster.id,
@@ -4979,12 +5116,12 @@ async def execute_cluster_operation(
             except execution.ExecutionInProgress as error:
                 if recovered_acquired and execution_token:
                     execution.release(cluster.id, execution_token)
-                raise ClusterOverviewError(
+                return _execution_in_progress_response(
+                    cluster,
+                    principal,
                     str(error),
-                    status_code=409,
-                    code="execution_in_progress",
-                    title="Execution in progress",
-                ) from error
+                    extra={"planHash": state.plan_hash, "operationId": operation_id},
+                )
             if not acquired and not execution.refresh(cluster.id, token):
                 if recovered_acquired:
                     execution.release(cluster.id, token)
@@ -5012,6 +5149,7 @@ async def execute_cluster_operation(
                         detections=detections,
                         record_component_installed=record_component_installed,
                         on_progress=_operation_progress,
+                        on_progress_items=_operation_progress_items,
                     )
             except execution.OperationPermissionError as error:
                 if operation.user_owned_secrets:
@@ -5131,7 +5269,12 @@ async def execute_cluster_operation(
                 _busy_clusters.discard(cluster.id)
 
     if request.headers.get(_ASYNC_COMPLETION_HEADER) == "1":
-        _ensure_cluster_idle(cluster.id)
+        try:
+            _ensure_cluster_idle(cluster.id)
+        except ClusterOverviewError as error:
+            if error.code == "execution_in_progress":
+                return _execution_in_progress_response(cluster, principal, error.message)
+            raise
         _busy_clusters.add(cluster.id)
         initial = _completion_progress_update(
             cluster.id,
@@ -5361,12 +5504,7 @@ async def complete_cluster_execution(
                 existing = _completion_progress_snapshot(cluster.id)
                 if existing is not None and existing.get("status") == "running":
                     return JSONResponse(status_code=202, content=existing)
-            raise ClusterOverviewError(
-                str(error),
-                status_code=409,
-                code="execution_in_progress",
-                title="Execution in progress",
-            ) from error
+            return _execution_in_progress_response(cluster, principal, str(error), extra={"planHash": plan_hash})
 
     try:
         if request.headers.get(_ASYNC_COMPLETION_HEADER) == "1":
@@ -5651,6 +5789,14 @@ async def _complete_execution_run(
                     operation_detail=message,
                 )
 
+        async def _operation_progress_items(items: list[dict[str, str]], _operation=operation) -> None:
+            if progress:
+                _completion_progress_update(
+                    cluster.id,
+                    operation_id=_operation.id,
+                    operation_items=items,
+                )
+
         try:
             async with _execution_heartbeat(cluster.id, execution_token):
                 warning = await execution.execute_lens_operation(
@@ -5658,6 +5804,7 @@ async def _complete_execution_run(
                     state.plan,
                     operation,
                     on_progress=_operation_progress,
+                    on_progress_items=_operation_progress_items,
                 )
         except execution.OperationPermissionError as error:
             clear_capability_cache()

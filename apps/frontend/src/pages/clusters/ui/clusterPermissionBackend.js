@@ -191,6 +191,26 @@ export const OPERATION_PROGRESS_POLL_MS = 1000;
 export const OPERATION_PROGRESS_MAX_FAILURES = 5;
 
 /**
+ * Recover a live async operation run after a lost wait: reload the backend
+ * ledger and adopt the live token from the progress record when it is exposed.
+ */
+export async function recoverExecutionRun(clusterId) {
+    const detail = await getCluster(clusterId).catch(() => null);
+    let progress = null;
+    try {
+        progress = await executionCompletionProgress(clusterId);
+    } catch {
+        // Progress is best effort; the caller falls back to a forced cancel.
+    }
+    return {
+        detail,
+        ledger: detail?.executionOperations || {},
+        token: progress?.result?.token || progress?.error?.executionToken || null,
+        progress,
+    };
+}
+
+/**
  * Poll an async operation's progress record until it is terminal. Network and
  * 5xx failures are retried with backoff; 4xx failures (expired access, missing
  * run) fail immediately. Returns null when ``isActive`` turns false so an

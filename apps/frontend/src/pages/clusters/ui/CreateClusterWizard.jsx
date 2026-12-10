@@ -53,6 +53,7 @@ import {
     permissionDetails,
     permissionRemediation,
     putPlan,
+    recoverExecutionRun,
     saveDraftHfToken,
     verifyAdminHandoff,
 } from './clusterPermissionBackend';
@@ -81,6 +82,7 @@ import {
     operationLedgerForRun,
     operationProgressForLedger,
     applyReuseDefaults,
+    planExecutionRecovery,
     planFromWizardState,
     planSyncFromPermissionReport,
     reuseComponentLabel,
@@ -133,17 +135,63 @@ function completionProgressError(problem) {
     return error;
 }
 
+const PROGRESS_ITEM_STATES = new Set(['ready', 'pulling', 'waiting', 'failed']);
+const MIDDLE_TRUNCATE_LENGTH = 54;
+
+/** Normalize optional structured per-image progress from the backend. */
+function normalizeProgressItems(value) {
+    if (!Array.isArray(value)) return undefined;
+    const items = value.map((entry) => {
+        if (!entry || typeof entry !== 'object') return null;
+        const label = String(entry.label ?? entry.name ?? entry.image ?? '').trim();
+        if (!label) return null;
+        const rawState = String(entry.state ?? '').toLowerCase();
+        return {
+            label,
+            state: PROGRESS_ITEM_STATES.has(rawState) ? rawState : 'waiting',
+            message: String(entry.message ?? entry.detail ?? '').trim(),
+        };
+    }).filter(Boolean);
+    return items.length ? items : undefined;
+}
+
+/** Keep both ends of a long image reference so the tag stays recognizable. */
+function middleTruncate(value, maxLength = MIDDLE_TRUNCATE_LENGTH) {
+    const text = String(value ?? '');
+    if (text.length <= maxLength) return text;
+    const head = Math.ceil((maxLength - 1) / 2);
+    const tail = Math.max(1, Math.floor((maxLength - 1) / 2));
+    return `${text.slice(0, head)}…${text.slice(-tail)}`;
+}
+
+function progressDetailTone(state) {
+    if (state === 'failed') return 'text-rose-600 dark:text-rose-300';
+    if (state === 'warning') return 'text-amber-700 dark:text-amber-300';
+    if (state === 'running') return 'text-theme-muted';
+    return 'text-theme-muted';
+}
+
 function completionProgressRows(progress) {
-    return (progress?.operations || []).map((item) => ({
-        key: item.id,
-        label: item.title || item.id,
-        state: item.state === 'done' || item.state === 'warning' || item.state === 'failed'
-            ? item.state
-            : item.state === 'running'
-                ? 'running'
-                : 'pending',
-        detail: item.detail || undefined,
-    }));
+    const topLevelItems = normalizeProgressItems(progress?.progressItems ?? progress?.progress_items);
+    const rows = (progress?.operations || []).map((item) => {
+        const progressItems = normalizeProgressItems(item.progressItems ?? item.progress_items);
+        return {
+            key: item.id,
+            label: item.title || item.id,
+            state: item.state === 'done' || item.state === 'warning' || item.state === 'failed'
+                ? item.state
+                : item.state === 'running'
+                    ? 'running'
+                    : 'pending',
+            detail: item.detail || undefined,
+            ...(progressItems ? { progressItems } : {}),
+        };
+    });
+    if (topLevelItems && !rows.some((row) => row.progressItems)) {
+        const target = rows.find((row) => row.state === 'running') || rows[0];
+        if (target) target.progressItems = topLevelItems;
+    }
+    return rows;
 }
 
 function mergeProgressRows(current, rows) {
@@ -222,6 +270,109 @@ function ReuseSummary({ children }) {
         </div>
     );
 }
+
+/** Structured per-image progress for the image pre-pull operation. */
+export function ExecutionProgressDetail({ state, detail, progressItems }) {
+    const [showWaiting, setShowWaiting] = useState(false);
+    const items = normalizeProgressItems(progressItems);
+
+    if (!items) {
+        if (!detail) return null;
+        return (
+            <p className={cn('mt-0.5 break-words text-[11px]', progressDetailTone(state))}>
+                {detail}
+            </p>
+        );
+    }
+
+    const readyCount = items.filter((item) => item.state === 'ready').length;
+    const waiting = items.filter((item) => item.state === 'waiting');
+    const collapseWaiting = waiting.length > 3 && !showWaiting;
+    const visibleItems = collapseWaiting
+        ? items.filter((item) => item.state !== 'waiting')
+        : items;
+    const percent = items.length ? Math.round((readyCount / items.length) * 100) : 0;
+
+    return (
+        <div className="mt-1 space-y-1.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                <p className="text-[11px] font-medium text-theme-text">
+                    {`Pulling images · ${readyCount} of ${items.length} ready`}
+                </p>
+                {waiting.length > 0 && (
+                    <span className="text-[10px] text-theme-muted">{`${waiting.length} waiting`}</span>
+                )}
+            </div>
+            <div
+                role="progressbar"
+                aria-label={`Image pull: ${readyCount} of ${items.length} ready`}
+                aria-valuemin={0}
+                aria-valuemax={items.length}
+                aria-valuenow={readyCount}
+                className="h-1 w-full overflow-hidden rounded-full bg-theme-border"
+            >
+                <div
+                    className={cn(
+                        'h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none',
+                        readyCount === items.length
+                            ? 'bg-emerald-500 dark:bg-emerald-400'
+                            : 'bg-sky-500 dark:bg-sky-400',
+                    )}
+                    style={{ width: `${percent}%` }}
+                />
+            </div>
+            <ul className="space-y-0.5">
+                {visibleItems.map((item, index) => (
+                    <li key={`${item.label}-${index}`} className="flex items-start gap-2 py-0.5 text-[11px]">
+                        <span className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center" aria-hidden="true">
+                            {item.state === 'ready' && <Check size={12} className="text-emerald-600 dark:text-emerald-400" />}
+                            {item.state === 'pulling' && <Spinner size="xs" className="text-sky-600 dark:text-sky-400" />}
+                            {item.state === 'failed' && <AlertTriangle size={12} className="text-rose-600 dark:text-rose-400" />}
+                            {item.state === 'waiting' && <span className="h-1.5 w-1.5 rounded-full bg-slate-500/70" />}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                            <span className="flex items-start justify-between gap-2">
+                                <span
+                                    className="min-w-0 break-all font-mono text-[11px] text-theme-text"
+                                    title={item.label}
+                                >
+                                    {middleTruncate(item.label)}
+                                </span>
+                                <span className={cn('shrink-0', {
+                                    'text-emerald-600 dark:text-emerald-400': item.state === 'ready',
+                                    'text-sky-600 dark:text-sky-400': item.state === 'pulling',
+                                    'text-theme-muted': item.state === 'waiting',
+                                    'text-rose-600 dark:text-rose-400': item.state === 'failed',
+                                })}>
+                                    {item.state === 'ready' ? 'Ready'
+                                        : item.state === 'pulling' ? 'Pulling'
+                                            : item.state === 'failed' ? 'Failed' : 'Waiting'}
+                                </span>
+                            </span>
+                            {item.state === 'failed' && item.message && (
+                                <span className="mt-0.5 block break-words text-[10px] text-rose-600 dark:text-rose-300">
+                                    {item.message}
+                                </span>
+                            )}
+                        </span>
+                    </li>
+                ))}
+            </ul>
+            {waiting.length > 3 && (
+                <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setShowWaiting((current) => !current)}
+                    aria-expanded={showWaiting}
+                    className="h-6 px-1 text-[10px]"
+                >
+                    {showWaiting ? 'Hide waiting' : `Show ${waiting.length} waiting`}
+                </Button>
+            )}
+        </div>
+    );
+}
+
 
 const ACCELERATOR_VENDORS = [
     { id: 'intel', label: 'Intel GPU', disabled: false, accessModes: ['dra', 'plugin'] },
@@ -1905,9 +2056,14 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         stop?.();
     }, []);
 
-    useEffect(() => () => {
-        wizardMountedRef.current = false;
-        stopExecutionProgressPoll();
+    useEffect(() => {
+        // StrictMode runs setup -> cleanup -> setup; re-arm on every setup so
+        // the second mount can still poll and apply the async result.
+        wizardMountedRef.current = true;
+        return () => {
+            wizardMountedRef.current = false;
+            stopExecutionProgressPoll();
+        };
     }, [stopExecutionProgressPoll]);
 
     // Wait for an async operation run and merge its per-step progress. The
@@ -2034,8 +2190,84 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             initial,
                             setFinishStatus,
                         );
-                        // Unmounted or stopped: do not apply state.
-                        if (!result) return;
+                        if (!result) {
+                            if (!wizardMountedRef.current) return;
+                            console.warn(
+                                '[CreateClusterWizard] Lost the operation wait; recovering the live run.',
+                                operation.id,
+                            );
+                            let recovered = await recoverExecutionRun(cluster.id);
+                            if (recovered.ledger && Object.keys(recovered.ledger).length) {
+                                ledger = recovered.ledger;
+                                setOperationLedger(ledger);
+                            }
+                            if (recovered.token) {
+                                token = recovered.token;
+                                setExecutionToken(token);
+                            }
+                            let decision = planExecutionRecovery({
+                                recovered,
+                                mounted: wizardMountedRef.current,
+                            });
+                            if (decision.action === 'retry' && decision.revalidate) {
+                                await sleep(COMPLETION_POLL_MS);
+                                recovered = await recoverExecutionRun(cluster.id);
+                                if (recovered.ledger && Object.keys(recovered.ledger).length) {
+                                    ledger = recovered.ledger;
+                                    setOperationLedger(ledger);
+                                }
+                                if (recovered.token) {
+                                    token = recovered.token;
+                                    setExecutionToken(token);
+                                }
+                                decision = planExecutionRecovery({
+                                    recovered,
+                                    mounted: wizardMountedRef.current,
+                                    idleRetried: true,
+                                });
+                            }
+                            if (decision.action === 'resume') {
+                                result = decision.result || {};
+                            } else if (decision.action === 'retry') {
+                                result = await waitForExecutionOperation(
+                                    cluster.id,
+                                    operation.id,
+                                    decision.progress,
+                                    setFinishStatus,
+                                );
+                                if (!result) {
+                                    if (!wizardMountedRef.current) return;
+                                    console.warn(
+                                        '[CreateClusterWizard] Could not follow the live run; leaving it for retry.',
+                                        operation.id,
+                                    );
+                                    setError('Could not read the live execution run. Click Execute to retry.');
+                                    return;
+                                }
+                            } else if (decision.action === 'cancel') {
+                                console.warn(
+                                    '[CreateClusterWizard] No active run remains; resetting the execution state.',
+                                    operation.id,
+                                );
+                                await cancelExecution(cluster.id, { token, force: true }).catch(() => {});
+                                clearExecutionToken(cluster.id);
+                                setExecutionToken(null);
+                                setOperationLedger({});
+                                setFinishStatus([]);
+                                setExecutionFailedKey(operation.id);
+                                setNotice('Execution run reset. Click Execute to start cleanly.');
+                                return;
+                            } else {
+                                if (!wizardMountedRef.current) return;
+                                if (decision.error) throw completionProgressError(decision.error);
+                                console.warn(
+                                    '[CreateClusterWizard] Could not read the live run; leaving it for retry.',
+                                    operation.id,
+                                );
+                                setError('Could not read the live execution run. Click Execute to retry.');
+                                return;
+                            }
+                        }
                     } else if (initial?.status === 'failed') {
                         throw completionProgressError(initial.error);
                     } else {
@@ -2052,10 +2284,73 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         return;
                     }
                     if (action.reason === 'not_required') {
-                        setNotice(errorMessage(stepError, 'That operation is no longer needed; refreshing the operation list.'));
+                        console.warn(
+                            '[CreateClusterWizard] Operation no longer required; reloading the live run before continuing.',
+                            operation.id,
+                        );
                         setExecutionFailedKey(null);
-                        await runPermissionCheck({ ledgerOverride: ledger, tokenOverride: token });
-                        continue;
+                        let recovered = await recoverExecutionRun(cluster.id);
+                        if (recovered.ledger) {
+                            ledger = recovered.ledger;
+                            setOperationLedger(ledger);
+                        }
+                        if (recovered.token) {
+                            token = recovered.token;
+                            setExecutionToken(token);
+                        }
+                        let decision = planExecutionRecovery({
+                            recovered,
+                            mounted: wizardMountedRef.current,
+                            notRequired: true,
+                        });
+                        if (decision.action === 'retry' && decision.revalidate) {
+                            await sleep(COMPLETION_POLL_MS);
+                            recovered = await recoverExecutionRun(cluster.id);
+                            if (recovered.ledger) {
+                                ledger = recovered.ledger;
+                                setOperationLedger(ledger);
+                            }
+                            if (recovered.token) {
+                                token = recovered.token;
+                                setExecutionToken(token);
+                            }
+                            decision = planExecutionRecovery({
+                                recovered,
+                                mounted: wizardMountedRef.current,
+                                notRequired: true,
+                                idleRetried: true,
+                            });
+                        }
+                        const recoveredToken = decision.token || decision.result?.token || token;
+                        if (decision.action === 'resume' && recoveredToken) {
+                            token = recoveredToken;
+                            setExecutionToken(recoveredToken);
+                            await runPermissionCheck({
+                                ledgerOverride: ledger,
+                                tokenOverride: recoveredToken,
+                            });
+                            continue;
+                        }
+                        if (decision.action !== 'cancel') {
+                            if (!wizardMountedRef.current) return;
+                            console.warn(
+                                '[CreateClusterWizard] Could not recover the live token; leaving the run for retry.',
+                                operation.id,
+                            );
+                            setError('Could not read the live execution run. Click Execute to retry.');
+                            return;
+                        }
+                        console.warn(
+                            '[CreateClusterWizard] No live execution token recovered; cancelling the orphaned run.',
+                            operation.id,
+                        );
+                        await cancelExecution(cluster.id, { token: null, force: true }).catch(() => {});
+                        clearExecutionToken(cluster.id);
+                        setExecutionToken(null);
+                        setOperationLedger({});
+                        setFinishStatus([]);
+                        setNotice('Execution run reset. Click Execute to start cleanly.');
+                        return;
                     }
                     if (action.markFailed) {
                         ledger = { ...ledger, [operation.id]: 'failed' };
@@ -4031,8 +4326,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                     <p className={cn('text-xs font-medium', item.state === 'failed' ? 'text-rose-600 dark:text-rose-300' : 'text-theme-text')}>
                                                         {item.label}
                                                     </p>
-                                                    {item.detail && (
-                                                        <p className={cn('mt-0.5 break-words text-[11px]', item.state === 'warning' ? 'text-amber-700 dark:text-amber-300' : 'text-rose-600 dark:text-rose-300')}>{item.detail}</p>
+                                                    {(item.progressItems || item.detail) && (
+                                                        <ExecutionProgressDetail
+                                                            state={item.state}
+                                                            detail={item.detail}
+                                                            progressItems={item.progressItems}
+                                                        />
                                                     )}
                                                 </div>
                                             </li>

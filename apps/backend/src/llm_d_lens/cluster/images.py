@@ -17,6 +17,8 @@ import contextlib
 import json
 import os
 import shlex
+from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
 from llm_d_lens.cluster.registry import validate_container_image_ref
@@ -53,16 +55,125 @@ def prepull_timeout_seconds() -> int:
     return value if value > 0 else IMAGE_PREPULL_TIMEOUT_SECONDS
 
 
+#: Longest label the execution view should render for one image reference.
+_IMAGE_LABEL_MAX_LENGTH = 44
+#: A digest-pinned label keeps this many hex characters.
+_IMAGE_DIGEST_HEX_LENGTH = 12
+#: Hard cap for the ``@algorithm:<hex>`` suffix so the repository stays visible.
+_IMAGE_DIGEST_SUFFIX_MAX_LENGTH = 24
+#: Longest per-image failure message carried in the progress item.
+_IMAGE_MESSAGE_MAX_LENGTH = 160
+
+
+def _short_image_digest(digest: str) -> str:
+    """``sha256:<64 hex>`` -> ``sha256:<12 hex>``; leave a bare digest short too."""
+    value = str(digest or "").strip()
+    algorithm, separator, hex_part = value.partition(":")
+    if separator and hex_part:
+        return f"{algorithm}:{hex_part[:_IMAGE_DIGEST_HEX_LENGTH]}"
+    return value[:_IMAGE_DIGEST_HEX_LENGTH]
+
+
+def _image_prepull_label(image: str, *, include_host: bool = False) -> str:
+    """A short, identifiable label for an image reference.
+
+    A digest is shortened to ``@sha256:<12 hex>`` and the repository stays
+    visible. The registry host is dropped unless ``include_host`` is set (the
+    collision fallback). A still-long reference keeps its last two path
+    components and then its tail.
+    """
+    ref = str(image or "").strip()
+    if not ref:
+        return ""
+    repository, at_sign, digest = ref.partition("@")
+    digest_suffix = ""
+    if at_sign and digest:
+        digest_suffix = f"@{_short_image_digest(digest)}"[:_IMAGE_DIGEST_SUFFIX_MAX_LENGTH]
+    if not include_host:
+        host, separator, remainder = repository.partition("/")
+        if separator and ("." in host or ":" in host or host == "localhost"):
+            repository = remainder
+    repository_budget = _IMAGE_LABEL_MAX_LENGTH - len(digest_suffix)
+    if repository_budget <= 0:
+        return (repository + digest_suffix)[-_IMAGE_LABEL_MAX_LENGTH:]
+    if len(repository) > repository_budget:
+        parts = repository.split("/")
+        if len(parts) > 2:
+            repository = "/".join(parts[-2:])
+        if len(repository) > repository_budget:
+            if repository_budget <= 1:
+                repository = repository[-repository_budget:]
+            else:
+                repository = "…" + repository[-(repository_budget - 1) :]
+    return repository + digest_suffix
+
+
+def _image_prepull_labels(names: Sequence[str]) -> list[str]:
+    """Labels for ``names``; colliding labels re-add the registry host."""
+    labels = [_image_prepull_label(name) for name in names]
+    counts = Counter(labels)
+    if all(count == 1 for count in counts.values()):
+        return labels
+    resolved: list[str] = []
+    used: set[str] = set()
+    for name, label in zip(names, labels, strict=True):
+        candidate = label
+        if counts[label] > 1 or candidate in used:
+            candidate = _image_prepull_label(name, include_host=True)
+        if candidate in used:
+            base = candidate
+            suffix = 2
+            while candidate in used:
+                tail = f"#{suffix}"
+                candidate = f"{base[: _IMAGE_LABEL_MAX_LENGTH - len(tail)]}{tail}"
+                suffix += 1
+        used.add(candidate)
+        resolved.append(candidate)
+    return resolved
+
+
+def image_prepull_progress_items(status: dict[str, Any]) -> list[dict[str, str]]:
+    """Per-image progress items for the execution view.
+
+    States map the DaemonSet's per-image readiness to the four values the
+    frontend renders: ``ready``, ``pulling`` (the pull is running), ``waiting``
+    (a container is still starting or retrying and reports a message) and
+    ``failed``. Labels are disambiguated when two images shorten alike. A failed
+    item carries a bounded message; nothing here is secret.
+    """
+    images = [
+        entry
+        for entry in status.get("images") or []
+        if isinstance(entry, dict) and str(entry.get("name") or "").strip()
+    ]
+    labels = _image_prepull_labels([str(entry.get("name") or "") for entry in images])
+    items: list[dict[str, str]] = []
+    for entry, label in zip(images, labels, strict=True):
+        state = str(entry.get("state") or "pulling")
+        if state == "ready":
+            normalized = "ready"
+        elif state == "failed":
+            normalized = "failed"
+        elif state == "pulling" and str(entry.get("message") or "").strip():
+            normalized = "waiting"
+        else:
+            normalized = "pulling"
+        item = {"label": label, "state": normalized}
+        if normalized == "failed":
+            message = str(entry.get("message") or "").strip()
+            if message:
+                item["message"] = message[:_IMAGE_MESSAGE_MAX_LENGTH]
+        items.append(item)
+    return items
+
+
 def image_prepull_progress_message(status: dict[str, Any]) -> str:
-    """A short progress line for the execution view."""
+    """A short aggregate progress line for the execution view."""
     images = status.get("images") or []
     if not images:
-        return "Pulling images: waiting for the puller DaemonSet"
+        return "Pulling images · waiting for the puller DaemonSet"
     ready = sum(1 for entry in images if entry.get("state") == "ready")
-    waiting = [str(entry.get("name") or "") for entry in images if entry.get("state") != "ready"]
-    if not waiting:
-        return f"Pulling images: {ready}/{len(images)} ready"
-    return f"Pulling images: {ready}/{len(images)} ready (waiting: {', '.join(name for name in waiting if name)})"
+    return f"Pulling images · {ready} of {len(images)} ready"
 
 
 #: Canonical accelerator name -> hardware profile accelerator key. The profile

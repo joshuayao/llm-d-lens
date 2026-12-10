@@ -897,6 +897,7 @@ async def _wait_for_image_prepull(
     wait: Any,
     runner: Any,
     on_progress: Callable[[str], Awaitable[None]] | None,
+    on_progress_items: Callable[[list[dict[str, str]]], Awaitable[None]] | None = None,
 ) -> None:
     """Wait for the prepull rollout in slices, reporting per-image progress.
 
@@ -904,22 +905,33 @@ async def _wait_for_image_prepull(
     single long ``kubectl rollout status`` would hide progress. Each slice stays
     bounded (``_WAIT_SLICE_SECONDS``) like every other wait; between slices the
     per-image readiness is read and published to the execution view.
+
+    ``on_progress`` keeps receiving the short text detail. The optional
+    ``on_progress_items`` receives the structured per-image list
+    (``[{"label": ..., "state": ...}, ...]``) for the record's ``progressItems``.
     """
     from llm_d_lens.cluster.images import (  # noqa: PLC0415
+        image_prepull_progress_items,
         image_prepull_progress_message,
         image_prepull_status,
     )
 
     deadline = time.monotonic() + max(1, int(wait.timeout_seconds))
     last_message: str | None = None
+    last_items: list[dict[str, str]] | None = None
 
     async def _publish() -> dict[str, Any]:
-        nonlocal last_message
+        nonlocal last_message, last_items
         status = await image_prepull_status(cluster_id, runner=runner)
         message = image_prepull_progress_message(status)
         if on_progress is not None and message != last_message:
             await on_progress(message)
             last_message = message
+        if on_progress_items is not None:
+            items = image_prepull_progress_items(status)
+            if items != last_items:
+                await on_progress_items(items)
+                last_items = items
         return status
 
     def _failed_detail(status: dict[str, Any]) -> str:
@@ -1651,6 +1663,7 @@ async def execute_user_operation(
     detections: Mapping[str, Mapping[str, Any]] | None = None,
     record_component_installed: bool = True,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_progress_items: Callable[[list[dict[str, str]]], Awaitable[None]] | None = None,
 ) -> None:
     """Apply one user operation and wait for its readiness checks.
 
@@ -1743,7 +1756,9 @@ async def execute_user_operation(
                 _record_created_crds(cluster_id, operation, created)
         for wait in operation.apply.wait:
             if operation.id == "images.prepull" and wait.kind == "rollout":
-                await _wait_for_image_prepull(cluster_id, operation, wait, active_runner, on_progress)
+                await _wait_for_image_prepull(
+                    cluster_id, operation, wait, active_runner, on_progress, on_progress_items
+                )
             else:
                 await _wait_for_operation(active_runner, operation, wait)
         if component_key and record_component_installed:
@@ -1988,6 +2003,7 @@ async def execute_lens_operation(
     *,
     runner: Any | None = None,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_progress_items: Callable[[list[dict[str, str]]], Awaitable[None]] | None = None,
 ) -> str | None:
     """Run one Lens-local operation and its readiness waits.
 
@@ -2360,7 +2376,7 @@ async def execute_lens_operation(
         )
     for wait in operation.apply.wait:
         if operation.id == "images.prepull" and wait.kind == "rollout":
-            await _wait_for_image_prepull(cluster_id, operation, wait, active_runner, on_progress)
+            await _wait_for_image_prepull(cluster_id, operation, wait, active_runner, on_progress, on_progress_items)
         else:
             await _wait_for_operation(active_runner, operation, wait)
     return None

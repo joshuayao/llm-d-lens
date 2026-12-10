@@ -16,6 +16,7 @@ import {
     permissionRemediation,
     previewClusterDeletion,
     putPlan,
+    recoverExecutionRun,
     saveDraftHfToken,
     verifyAdminHandoff,
     waitForOperationProgress,
@@ -433,6 +434,26 @@ test('completeExecution can start background completion and poll its progress', 
     assert.equal(calls[0].options.headers.get('X-Lens-Async-Completion'), '1');
     assert.deepEqual(await executionCompletionProgress('c1'), { status: 'succeeded', phase: 'done' });
     assert.equal(calls[1].url, '/api/cluster/clusters/c1/execution/complete/progress');
+});
+
+test('recoverExecutionRun reloads the ledger and adopts the progress token', async (t) => {
+    t.mock.method(globalThis, 'fetch', async (url) => {
+        if (url.endsWith('/execution/complete/progress')) {
+            return Response.json({
+                status: 'succeeded',
+                result: { operationId: 'gateway.namespace', status: 'user_done', token: 'live-token' },
+            });
+        }
+        if (url === '/api/cluster/clusters/c1') {
+            return Response.json({ executionOperations: { 'gateway.namespace': 'user_done' } });
+        }
+        return Response.json({});
+    });
+
+    const recovered = await recoverExecutionRun('c1');
+    assert.deepEqual(recovered.ledger, { 'gateway.namespace': 'user_done' });
+    assert.equal(recovered.token, 'live-token');
+    assert.equal(recovered.progress.status, 'succeeded');
 });
 
 test('waitForOperationProgress retries transient failures with backoff', async () => {

@@ -10,6 +10,7 @@ from llm_d_lens import versions
 from llm_d_lens.cluster import images as images_module
 from llm_d_lens.cluster.images import (
     IMAGE_PREPULL_TIMEOUT_SECONDS,
+    image_prepull_progress_items,
     image_prepull_progress_message,
     image_prepull_status,
     prepull_images,
@@ -179,22 +180,119 @@ def test_image_prepull_timeout_defaults_and_env_override(monkeypatch):
         assert prepull_timeout_seconds() == IMAGE_PREPULL_TIMEOUT_SECONDS
 
 
-def test_image_prepull_progress_message_names_waiting_images():
+def test_image_prepull_progress_message_stays_short_and_counts_ready_images():
     status = {
         "state": "pulling",
         "images": [
             {"name": "ghcr.io/llm-d/router:v1", "state": "ready"},
             {"name": "vllm/vllm-openai:v0.30.0", "state": "pulling"},
+            {"name": "docker.io/istio/pilot:1.29.10", "state": "ready"},
         ],
     }
-    assert image_prepull_progress_message(status) == ("Pulling images: 1/2 ready (waiting: vllm/vllm-openai:v0.30.0)")
+    message = image_prepull_progress_message(status)
+    assert message == "Pulling images · 2 of 3 ready"
+    assert "vllm" not in message
+    assert "waiting" not in message
 
     status["images"][1]["state"] = "ready"
-    assert image_prepull_progress_message(status) == "Pulling images: 2/2 ready"
+    assert image_prepull_progress_message(status) == "Pulling images · 3 of 3 ready"
 
     assert image_prepull_progress_message({"state": "idle", "images": []}) == (
-        "Pulling images: waiting for the puller DaemonSet"
+        "Pulling images · waiting for the puller DaemonSet"
     )
+
+
+def test_image_prepull_progress_items_map_each_image_state():
+    status = {
+        "state": "pulling",
+        "desired": 2,
+        "images": [
+            {"name": "ghcr.io/llm-d/router:v1", "ready": 2, "desired": 2, "state": "ready"},
+            {"name": "vllm/vllm-openai:v0.30.0", "ready": 1, "desired": 2, "state": "pulling"},
+            {
+                "name": "docker.io/istio/pilot:1.29.10",
+                "ready": 0,
+                "desired": 2,
+                "state": "pulling",
+                "message": "ContainerCreating",
+            },
+            {"name": "registry.internal:5000/org/vllm:v0.8.5", "ready": 0, "desired": 2, "state": "failed"},
+        ],
+    }
+
+    assert image_prepull_progress_items(status) == [
+        {"label": "llm-d/router:v1", "state": "ready"},
+        {"label": "vllm/vllm-openai:v0.30.0", "state": "pulling"},
+        {"label": "istio/pilot:1.29.10", "state": "waiting"},
+        {"label": "org/vllm:v0.8.5", "state": "failed"},
+    ]
+
+
+def test_image_prepull_progress_items_keep_repository_and_short_digest():
+    ref = "ghcr.io/llm-d/llm-d-cuda@sha256:" + "a" * 64
+    items = image_prepull_progress_items({"images": [{"name": ref, "ready": 0, "desired": 1, "state": "pulling"}]})
+
+    label = items[0]["label"]
+    assert "llm-d/llm-d-cuda" in label
+    assert "sha256:aaaaaaaaaaaa" in label
+    assert "a" * 13 not in label
+    assert len(label) <= images_module._IMAGE_LABEL_MAX_LENGTH
+
+    long_ref = "registry.example.com/very/long/path/to/model@sha256:" + "b" * 64
+    long_label = image_prepull_progress_items(
+        {"images": [{"name": long_ref, "ready": 0, "desired": 1, "state": "pulling"}]}
+    )[0]["label"]
+    assert "model@sha256:bbbbbbbbbbbb" in long_label
+    assert len(long_label) <= images_module._IMAGE_LABEL_MAX_LENGTH
+
+
+def test_image_prepull_progress_items_disambiguate_colliding_labels():
+    status = {
+        "images": [
+            {"name": "ghcr.io/org/model:v1", "ready": 0, "desired": 1, "state": "pulling"},
+            {"name": "docker.io/org/model:v1", "ready": 0, "desired": 1, "state": "pulling"},
+        ]
+    }
+
+    labels = [item["label"] for item in image_prepull_progress_items(status)]
+    assert len(set(labels)) == 2
+    assert "ghcr.io/org/model:v1" in labels
+    assert "docker.io/org/model:v1" in labels
+
+
+def test_image_prepull_progress_items_carry_a_bounded_failure_message():
+    long_message = "ImagePullBackOff " + "x" * 300
+    failed = image_prepull_progress_items(
+        {
+            "images": [
+                {
+                    "name": "vllm/vllm-openai:v0.30.0",
+                    "ready": 0,
+                    "desired": 1,
+                    "state": "failed",
+                    "message": long_message,
+                }
+            ]
+        }
+    )[0]
+    assert failed["state"] == "failed"
+    assert failed["message"] == long_message[:160]
+    assert len(failed["message"]) == 160
+
+    ready = image_prepull_progress_items(
+        {"images": [{"name": "ghcr.io/org/ready:v1", "ready": 1, "desired": 1, "state": "ready", "message": "ignored"}]}
+    )[0]
+    assert "message" not in ready
+
+
+def test_image_prepull_progress_items_shorten_long_references_but_keep_the_tag():
+    long_ref = "registry.example.com/some/deeply/nested/repository/vllm-openai:v0.30.0"
+    items = image_prepull_progress_items({"images": [{"name": long_ref, "ready": 0, "desired": 1, "state": "pulling"}]})
+
+    label = items[0]["label"]
+    assert len(label) <= images_module._IMAGE_LABEL_MAX_LENGTH
+    assert "vllm-openai:v0.30.0" in label
+    assert "registry.example.com" not in label
 
 
 def test_render_puller_readiness_probe_reports_the_pending_image_safely():

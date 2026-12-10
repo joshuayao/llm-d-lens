@@ -436,6 +436,51 @@ export function executionFailureAction(error) {
     return { blocked: false, markFailed: true, clearRun: true, reclass: false, refreshSplit: false, reloadLedger: false, reason: 'failed' };
 }
 
+/**
+ * Decide what to do after a lost operation wait or a 409 operation_not_required.
+ * ``recovered`` is the result of recoverExecutionRun: the cluster ledger, the
+ * live token (when exposed) and the progress record. A transient missing
+ * progress record must never cancel a healthy run.
+ */
+export function planExecutionRecovery({
+    waitResult = null,
+    recovered = null,
+    mounted = true,
+    idleRetried = false,
+    notRequired = false,
+} = {}) {
+    if (!mounted) return { action: 'show-error', reason: 'unmounted', retryable: false };
+    if (waitResult) return { action: 'resume', result: waitResult };
+    const progress = recovered?.progress || null;
+    const token = recovered?.token || null;
+    const ledger = recovered?.ledger || null;
+    if (notRequired && token) {
+        return { action: 'resume', token, ledger };
+    }
+    if (progress?.status === 'running') {
+        return { action: 'retry', progress, token, ledger };
+    }
+    if (notRequired && (progress?.status === 'succeeded' || progress?.status === 'failed')) {
+        // A terminal record with no recoverable token cannot continue the run;
+        // reset it instead of trying the next operation token-less.
+        return { action: 'cancel', reason: `${progress.status}_without_token` };
+    }
+    if (progress?.status === 'succeeded') {
+        return { action: 'resume', result: progress.result || {}, token, ledger };
+    }
+    if (progress?.status === 'failed') {
+        return { action: 'show-error', error: progress.error, token, ledger };
+    }
+    if (progress?.status === 'idle') {
+        // Give the backend one short retry to publish the record before
+        // concluding that no run is active.
+        return idleRetried
+            ? { action: 'cancel', reason: 'idle' }
+            : { action: 'retry', progress, token, ledger, revalidate: true };
+    }
+    return { action: 'show-error', retryable: true, token, ledger };
+}
+
 export function completeFailureAction(error) {
     if (
         error?.status === 403
