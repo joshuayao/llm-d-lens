@@ -992,7 +992,13 @@ script. In that script the embedded pool block runs before the satellite block.
     the same user previously saved a draft Hugging Face token via
     `PUT /draft-hf-token`; explicit `secretValues` still takes precedence.
     Returns `{operationId, status, token, result}` and
-    `X-Lens-Execution-Token`. Supports online `manifests_from_chart` execution
+    `X-Lens-Execution-Token`. Send `X-Lens-Async-Completion: 1` to run long
+    operations (for example the image pre-pull) in the background: the route
+    returns `202` with the progress record, and the client polls
+    `GET /execution/complete/progress` until the status is `succeeded` or
+    `failed`, then applies the record's `result` exactly like the synchronous
+    response. Without the header the route stays synchronous for API/MCP
+    clients. Supports online `manifests_from_chart` execution
     (`503 admin_script_source_unavailable` when chart CRD resolution or
     validation fails). A 403 re-splits the operation into the orchestration
     administrator handoff with upstream dependency closure (preserving

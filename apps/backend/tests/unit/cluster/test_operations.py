@@ -10,6 +10,7 @@ from dataclasses import replace
 import pytest
 import yaml
 
+from llm_d_lens.cluster import images as images_module
 from llm_d_lens.cluster import operations as operations_module
 from llm_d_lens.cluster.capabilities import CheckRule
 from llm_d_lens.cluster.gateway_crds import REQUIRED_CRDS, manifest_urls
@@ -443,7 +444,12 @@ def test_images_enabled_create_mode_adds_namespace_and_prepull():
     assert prepull.apply.kind == "manifests"
     assert prepull.apply.namespace == LENS_NAMESPACE
     assert prepull.apply.wait == (
-        OperationWait(kind="rollout", target=f"daemonset/{IMAGES_NAME}", namespace=LENS_NAMESPACE),
+        OperationWait(
+            kind="rollout",
+            target=f"daemonset/{IMAGES_NAME}",
+            namespace=LENS_NAMESPACE,
+            timeout_seconds=images_module.IMAGE_PREPULL_TIMEOUT_SECONDS,
+        ),
     )
     manifest = prepull.apply.manifests[0]
     assert manifest["kind"] == "DaemonSet"

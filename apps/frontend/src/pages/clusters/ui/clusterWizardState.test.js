@@ -3295,3 +3295,18 @@ test('deletionKeepsLensNamespace detects the preexisting-namespace warning', () 
     assert.match(source, /deletionKeepsLensNamespace\(deletePreview\)/);
     assert.match(source, /was not created by Lens, so it will be kept/);
 });
+
+test('the wizard runs user operations asynchronously and applies the polled result', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    const backend = readFileSync(new URL('./clusterPermissionBackend.js', import.meta.url), 'utf8');
+
+    assert.match(source, /background: true/);
+    assert.match(source, /await waitForExecutionOperation\(/);
+    assert.match(source, /progress\.status !== 'succeeded'/);
+    assert.match(source, /return progress\.result \|\| \{\}/);
+    assert.match(source, /result\?\.token \|\| started\?\.token \|\| token/);
+    assert.match(source, /executionProgressPollRef/);
+    assert.match(source, /wizardMountedRef\.current = false;/);
+    assert.match(source, /stopExecutionProgressPoll\(\)/);
+    assert.match(backend, /X-Lens-Async-Completion/);
+});

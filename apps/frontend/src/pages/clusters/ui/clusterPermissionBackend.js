@@ -143,18 +143,26 @@ async function executionRequest(url, options) {
  * POST /api/cluster/clusters/{id}/operations/{operationId}/execute — run one
  * user operation. The first user operation acquires the token; later operations
  * reuse it. `secretValues` is only sent for user-owned secret operations.
+ * With `background`, the backend returns a 202 progress record immediately and
+ * the caller polls :func:`executionCompletionProgress`.
  */
-export function executeOperation(clusterId, operationId, { planHash, token, secretValues } = {}) {
+export function executeOperation(
+    clusterId,
+    operationId,
+    { planHash, token, secretValues, background = false } = {},
+) {
     const body = {};
     if (secretValues !== undefined) body.secretValues = secretValues;
+    const headers = executionHeaders(
+        { planHash, token },
+        Object.keys(body).length ? { 'Content-Type': 'application/json' } : undefined,
+    );
+    if (background) headers.set('X-Lens-Async-Completion', '1');
     return executionRequest(
         clusterUrl(clusterId, `/operations/${encodeURIComponent(operationId)}/execute`),
         {
             method: 'POST',
-            headers: executionHeaders(
-                { planHash, token },
-                Object.keys(body).length ? { 'Content-Type': 'application/json' } : undefined,
-            ),
+            headers,
             body: Object.keys(body).length ? JSON.stringify(body) : undefined,
         },
     );
@@ -177,6 +185,53 @@ export function completeExecution(clusterId, { planHash, token, background = fal
 /** GET /api/cluster/clusters/{id}/execution/complete/progress — polled completion record. */
 export function executionCompletionProgress(clusterId) {
     return requestJson(clusterUrl(clusterId, '/execution/complete/progress'));
+}
+
+export const OPERATION_PROGRESS_POLL_MS = 1000;
+export const OPERATION_PROGRESS_MAX_FAILURES = 5;
+
+/**
+ * Poll an async operation's progress record until it is terminal. Network and
+ * 5xx failures are retried with backoff; 4xx failures (expired access, missing
+ * run) fail immediately. Returns null when ``isActive`` turns false so an
+ * unmounted page cannot apply late state.
+ */
+export async function waitForOperationProgress(
+    clusterId,
+    initialProgress,
+    {
+        poll = () => executionCompletionProgress(clusterId),
+        sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        isActive = () => true,
+        onProgress = () => {},
+    } = {},
+) {
+    let progress = initialProgress;
+    let failures = 0;
+    while (isActive() && progress?.status === 'running') {
+        await sleep(OPERATION_PROGRESS_POLL_MS);
+        if (!isActive()) return null;
+        try {
+            progress = await poll();
+            failures = 0;
+        } catch (error) {
+            const status = Number(error?.status);
+            if (Number.isFinite(status) && status >= 400 && status < 500) throw error;
+            failures += 1;
+            if (failures >= OPERATION_PROGRESS_MAX_FAILURES) {
+                const failure = new Error('Lost contact while waiting for the operation. Re-check the cluster state.');
+                failure.cause = error;
+                throw failure;
+            }
+            // Back off between consecutive transient failures.
+            await sleep(OPERATION_PROGRESS_POLL_MS * failures);
+            if (!isActive()) return null;
+            continue;
+        }
+        if (!isActive()) return null;
+        onProgress(progress);
+    }
+    return progress;
 }
 
 /**

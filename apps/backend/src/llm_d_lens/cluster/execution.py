@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
@@ -331,9 +331,12 @@ class OperationUnauthorizedError(OperationExecutionError):
 class OperationWaitFailedError(OperationExecutionError):
     """An operation applied but did not become ready."""
 
-    def __init__(self, operation_id: str, wait_kind: str) -> None:
+    def __init__(self, operation_id: str, wait_kind: str, *, detail: str | None = None) -> None:
+        message = f"Operation {operation_id!r} did not pass its {wait_kind} wait"
+        if detail:
+            message = f"{message}: {detail}"
         super().__init__(
-            f"Operation {operation_id!r} did not pass its {wait_kind} wait",
+            message,
             status_code=504,
             code="operation_wait_failed",
             operation_id=operation_id,
@@ -885,6 +888,89 @@ async def _wait_for_operation(runner: Any, operation: Any, wait: Any) -> None:
                     continue
         if time.monotonic() >= deadline:
             raise OperationWaitFailedError(operation.id, wait.kind)
+        await asyncio.sleep(1)
+
+
+async def _wait_for_image_prepull(
+    cluster_id: str,
+    operation: Any,
+    wait: Any,
+    runner: Any,
+    on_progress: Callable[[str], Awaitable[None]] | None,
+) -> None:
+    """Wait for the prepull rollout in slices, reporting per-image progress.
+
+    Large model-server images can take many minutes on a slow registry, so a
+    single long ``kubectl rollout status`` would hide progress. Each slice stays
+    bounded (``_WAIT_SLICE_SECONDS``) like every other wait; between slices the
+    per-image readiness is read and published to the execution view.
+    """
+    from llm_d_lens.cluster.images import (  # noqa: PLC0415
+        image_prepull_progress_message,
+        image_prepull_status,
+    )
+
+    deadline = time.monotonic() + max(1, int(wait.timeout_seconds))
+    last_message: str | None = None
+
+    async def _publish() -> dict[str, Any]:
+        nonlocal last_message
+        status = await image_prepull_status(cluster_id, runner=runner)
+        message = image_prepull_progress_message(status)
+        if on_progress is not None and message != last_message:
+            await on_progress(message)
+            last_message = message
+        return status
+
+    def _failed_detail(status: dict[str, Any]) -> str:
+        images = status.get("images") or []
+        failed: list[str] = []
+        for entry in images:
+            if entry.get("state") != "failed":
+                continue
+            name = str(entry.get("name") or "")
+            message = str(entry.get("message") or "").strip()
+            if name and message:
+                failed.append(f"{name}: {message}")
+            elif name:
+                failed.append(name)
+        detail = ", ".join(failed)
+        return "pull failed for: " + (detail or "unknown images")
+
+    # Publish immediately so the view shows the images before the first wait
+    # slice (the pull can be long and the first slice hides the list).
+    status = await _publish()
+    if status.get("state") == "ready":
+        return
+    if status.get("state") == "failed":
+        raise OperationWaitFailedError(operation.id, wait.kind, detail=_failed_detail(status))
+
+    while True:
+        remaining = max(1, int(deadline - time.monotonic()))
+        slice_seconds = min(remaining, _WAIT_SLICE_SECONDS)
+        result = await _run_wait_command(
+            runner,
+            _wait_command(wait, slice_seconds),
+            operation_id=operation.id,
+            timeout=slice_seconds + _WAIT_SUBPROCESS_GRACE_SECONDS,
+        )
+        status = await _publish()
+        if result.returncode == 0 or status.get("state") == "ready":
+            return
+        images = status.get("images") or []
+        if status.get("state") == "failed":
+            raise OperationWaitFailedError(operation.id, wait.kind, detail=_failed_detail(status))
+        if time.monotonic() >= deadline:
+            if not images:
+                detail = "Image pre-pull DaemonSet did not become ready. Retry; images already pulled are cached."
+            else:
+                waiting = [str(entry.get("name") or "") for entry in images if entry.get("state") != "ready"]
+                detail = (
+                    "still pulling: "
+                    + ", ".join(name for name in waiting if name)
+                    + ". Retry; images already pulled are cached."
+                )
+            raise OperationWaitFailedError(operation.id, wait.kind, detail=detail)
         await asyncio.sleep(1)
 
 
@@ -1564,6 +1650,7 @@ async def execute_user_operation(
     runner: Any | None = None,
     detections: Mapping[str, Mapping[str, Any]] | None = None,
     record_component_installed: bool = True,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> None:
     """Apply one user operation and wait for its readiness checks.
 
@@ -1655,7 +1742,10 @@ async def execute_user_operation(
                     created &= declared_crds
                 _record_created_crds(cluster_id, operation, created)
         for wait in operation.apply.wait:
-            await _wait_for_operation(active_runner, operation, wait)
+            if operation.id == "images.prepull" and wait.kind == "rollout":
+                await _wait_for_image_prepull(cluster_id, operation, wait, active_runner, on_progress)
+            else:
+                await _wait_for_operation(active_runner, operation, wait)
         if component_key and record_component_installed:
             _record_component_installed(cluster_id, operation, detected)
     finally:
@@ -1897,6 +1987,7 @@ async def execute_lens_operation(
     operation: Any,
     *,
     runner: Any | None = None,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> str | None:
     """Run one Lens-local operation and its readiness waits.
 
@@ -2268,5 +2359,8 @@ async def execute_lens_operation(
             operation_id=operation.id,
         )
     for wait in operation.apply.wait:
-        await _wait_for_operation(active_runner, operation, wait)
+        if operation.id == "images.prepull" and wait.kind == "rollout":
+            await _wait_for_image_prepull(cluster_id, operation, wait, active_runner, on_progress)
+        else:
+            await _wait_for_operation(active_runner, operation, wait)
     return None

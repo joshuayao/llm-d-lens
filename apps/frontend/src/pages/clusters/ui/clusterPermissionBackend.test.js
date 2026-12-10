@@ -9,6 +9,7 @@ import {
     executionCompletionProgress,
     getCluster,
     getPlan,
+    OPERATION_PROGRESS_MAX_FAILURES,
     parseDeleteCleanupHandoff,
     permissionCheck,
     permissionDetails,
@@ -17,6 +18,7 @@ import {
     putPlan,
     saveDraftHfToken,
     verifyAdminHandoff,
+    waitForOperationProgress,
 } from './clusterPermissionBackend.js';
 
 test('cluster and plan reads target the encoded cluster routes', async (t) => {
@@ -123,6 +125,20 @@ test('executeOperation sends plan/token headers and only secret values when pres
     assert.equal(calls[0].options.headers.get('X-Lens-Execution-Token'), null);
     assert.deepEqual(JSON.parse(calls[1].options.body), { secretValues: { HF_TOKEN: 'secret' } });
     assert.equal(calls[1].options.headers.get('X-Lens-Execution-Token'), 'run-token');
+});
+
+test('executeOperation opts into async execution with the completion header', async (t) => {
+    let captured;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        captured = { url, options };
+        return Response.json({ status: 'running', phase: 'starting' });
+    });
+
+    const started = await executeOperation('c1', 'images.prepull', { planHash: 'plan-hash', background: true });
+    assert.equal(started.body.status, 'running');
+    assert.equal(captured.url, '/api/cluster/clusters/c1/operations/images.prepull/execute');
+    assert.equal(captured.options.headers.get('X-Lens-Async-Completion'), '1');
+    assert.equal(captured.options.headers.get('X-Lens-Plan-Hash'), 'plan-hash');
 });
 
 test('completeExecution posts the plan hash and run token', async (t) => {
@@ -417,4 +433,70 @@ test('completeExecution can start background completion and poll its progress', 
     assert.equal(calls[0].options.headers.get('X-Lens-Async-Completion'), '1');
     assert.deepEqual(await executionCompletionProgress('c1'), { status: 'succeeded', phase: 'done' });
     assert.equal(calls[1].url, '/api/cluster/clusters/c1/execution/complete/progress');
+});
+
+test('waitForOperationProgress retries transient failures with backoff', async () => {
+    const sleeps = [];
+    let calls = 0;
+    const progress = await waitForOperationProgress(
+        'c1',
+        { status: 'running' },
+        {
+            poll: async () => {
+                calls += 1;
+                if (calls < 3) {
+                    const error = new Error('bad gateway');
+                    error.status = 502;
+                    throw error;
+                }
+                return { status: 'succeeded', result: { token: 'run-token' } };
+            },
+            sleep: async (ms) => { sleeps.push(ms); },
+        },
+    );
+
+    assert.equal(progress.result.token, 'run-token');
+    assert.equal(calls, 3);
+    assert.ok(sleeps.length >= 4);
+    assert.ok(sleeps.includes(2000), 'consecutive failures must back off');
+});
+
+test('waitForOperationProgress fails fast on authorization errors', async () => {
+    let calls = 0;
+    const error = new Error('forbidden');
+    error.status = 403;
+
+    await assert.rejects(
+        waitForOperationProgress(
+            'c1',
+            { status: 'running' },
+            {
+                poll: async () => { calls += 1; throw error; },
+                sleep: async () => {},
+            },
+        ),
+        (failure) => failure === error,
+    );
+    assert.equal(calls, 1);
+});
+
+test('waitForOperationProgress stops after bounded transient failures', async () => {
+    let calls = 0;
+    await assert.rejects(
+        waitForOperationProgress(
+            'c1',
+            { status: 'running' },
+            {
+                poll: async () => {
+                    calls += 1;
+                    const error = new Error('unavailable');
+                    error.status = 503;
+                    throw error;
+                },
+                sleep: async () => {},
+            },
+        ),
+        /Lost contact while waiting for the operation/,
+    );
+    assert.equal(calls, OPERATION_PROGRESS_MAX_FAILURES);
 });

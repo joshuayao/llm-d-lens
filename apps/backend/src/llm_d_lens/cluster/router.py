@@ -506,6 +506,10 @@ _busy_clusters: set[str] = set()
 #: can still report success from the cluster record.
 _COMPLETION_PROGRESS: dict[str, dict[str, Any]] = {}
 _ASYNC_COMPLETION_HEADER = "X-Lens-Async-Completion"
+#: A terminal progress record is transient; drop it after a few minutes so a
+#: run token cannot remain readable indefinitely when nobody polls it.
+_PROGRESS_TERMINAL_TTL_SECONDS = 300
+_TERMINAL_PROGRESS_STATUSES = frozenset({"succeeded", "failed"})
 
 
 def _completion_operation_entry(operation: Any, state: str = "pending", detail: str | None = None) -> dict[str, Any]:
@@ -530,11 +534,18 @@ def _completion_progress_update(
     operation_detail: str | None = None,
     status: str | None = None,
     error: Mapping[str, Any] | None = None,
+    clear_error: bool = False,
+    result: Mapping[str, Any] | None = None,
+    clear_result: bool = False,
+    owner_user_id: str | None = None,
 ) -> dict[str, Any]:
     """Update the polled completion record in place and return it."""
 
     now = datetime.now(UTC).isoformat()
     record = _COMPLETION_PROGRESS.get(cluster_id)
+    if record is not None and _progress_is_expired(record):
+        _COMPLETION_PROGRESS.pop(cluster_id, None)
+        record = None
     if record is None:
         record = {
             "status": "running",
@@ -544,8 +555,14 @@ def _completion_progress_update(
             "startedAt": now,
             "updatedAt": now,
             "error": None,
+            "result": None,
+            "ownerUserId": owner_user_id,
         }
         _COMPLETION_PROGRESS[cluster_id] = record
+    elif status == "running":
+        # A new run always replaces any owner from an earlier run, including
+        # auth-disabled mode where the current owner is None.
+        record["ownerUserId"] = owner_user_id
     if phase is not None:
         record["phase"] = phase
     if detail is not None:
@@ -563,15 +580,70 @@ def _completion_progress_update(
             row["state"] = operation_state
         if operation_detail:
             row["detail"] = operation_detail
+    if clear_error:
+        record["error"] = None
     if error is not None:
         record["error"] = dict(error)
+    if clear_result:
+        record["result"] = None
+    if result is not None:
+        record["result"] = dict(result)
     record["updatedAt"] = now
     return record
 
 
+def _progress_is_expired(record: Mapping[str, Any] | None, now: datetime | None = None) -> bool:
+    if not record or record.get("status") not in _TERMINAL_PROGRESS_STATUSES:
+        return False
+    updated = str(record.get("updatedAt") or "")
+    if not updated:
+        return False
+    try:
+        stamp = datetime.fromisoformat(updated)
+    except ValueError:
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    return (now or datetime.now(UTC)) - stamp >= timedelta(seconds=_PROGRESS_TERMINAL_TTL_SECONDS)
+
+
 def _completion_progress_snapshot(cluster_id: str) -> dict[str, Any] | None:
     record = _COMPLETION_PROGRESS.get(cluster_id)
+    if record is not None and _progress_is_expired(record):
+        _COMPLETION_PROGRESS.pop(cluster_id, None)
+        return None
     return dict(record) if record is not None else None
+
+
+def _clear_progress_tokens(cluster_id: str) -> None:
+    """Drop a terminal run token after the initiator read it once."""
+    record = _COMPLETION_PROGRESS.get(cluster_id)
+    if record is None:
+        return
+    result = record.get("result")
+    if isinstance(result, dict) and result.get("token"):
+        result["token"] = None
+    error = record.get("error")
+    if isinstance(error, dict) and error.get("executionToken"):
+        error["executionToken"] = None
+
+
+def _progress_for_principal(record: Mapping[str, Any], *, is_owner: bool) -> dict[str, Any]:
+    """A shallow copy with run tokens visible only to the initiating principal."""
+    payload = dict(record)
+    result = record.get("result")
+    if isinstance(result, dict):
+        result = dict(result)
+        if not is_owner:
+            result["token"] = None
+        payload["result"] = result
+    error = record.get("error")
+    if isinstance(error, dict):
+        error = dict(error)
+        if not is_owner:
+            error["executionToken"] = None
+        payload["error"] = error
+    return payload
 
 
 def _ensure_cluster_idle(cluster_id: str) -> None:
@@ -4696,13 +4768,15 @@ async def execute_cluster_operation(
     operation_id: str,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     payload: OperationExecuteRequest | None = None,
     plan_hash: str | None = Header(default=None, alias="X-Lens-Plan-Hash"),
     execution_token: str | None = Header(default=None, alias="X-Lens-Execution-Token"),
-) -> OperationExecuteResponse:
+) -> OperationExecuteResponse | Response:
     """Execute one user operation under the edit kubeconfig."""
     cluster = registry.require_cluster(cluster_id)
     principal = current_principal(request)
+    principal_user_id = getattr(principal, "user_id", None)
     require_cluster_or_owner_access(principal, cluster.id, cluster.owner_user_id)
     if not cluster.draft:
         raise ClusterOverviewError(
@@ -4837,178 +4911,316 @@ async def execute_cluster_operation(
         cluster=cluster,
         actor_user_id=owner_for_create(principal),
     )
-    _ensure_cluster_idle(cluster.id)
-    _busy_clusters.add(cluster.id)
-    recovered_acquired = False
-    try:
-        if admin_ids and not execution_token:
-            if not (report.marker or {}).get("verified"):
-                raise ClusterOverviewError(
-                    "The Orchestration administrator handoff must be verified before user operations",
-                    status_code=409,
-                    code="admin_handoff_incomplete",
-                    title="Orchestration administrator handoff is incomplete",
-                    extra={"planHash": state.plan_hash, "adminOperations": admin_ids},
-                )
-            # Every admin operation is already recorded admin_done and the marker is
-            # verified. The browser may have lost the run token (for example after a
-            # reload) even though the permission report is now `ready`. Recover the
-            # live run or acquire a new one and restore the admin_done ledger,
-            # without requiring the user to verify again.
-            execution_token, recovered_acquired = _recover_completed_admin_token(cluster.id, execution, admin_ids)
-        try:
-            token, acquired = guard_module.begin_user_operation(
+
+    async def _run_operation(
+        *,
+        busy_held: bool = False,
+        keep_progress: bool = False,
+        http_response: Response | None = None,
+        owner_user_id: str | None = None,
+    ) -> OperationExecuteResponse | Response:
+        nonlocal execution_token, admin_ids
+        if not busy_held:
+            _ensure_cluster_idle(cluster.id)
+            _busy_clusters.add(cluster.id)
+        # A terminal record from a previous run must not suppress this run's updates.
+        _completion_progress_update(
+            cluster.id,
+            status="running",
+            phase="user-operations",
+            detail=f"Running {getattr(operation, 'title', None) or operation.id}",
+            operations=[_completion_operation_entry(operation, state="running")],
+            error=None,
+            clear_error=True,
+            clear_result=True,
+            owner_user_id=owner_user_id,
+        )
+        recovered_acquired = False
+        progress_published = False
+
+        async def _operation_progress(message: str) -> None:
+            nonlocal progress_published
+            progress_published = True
+            _completion_progress_update(
                 cluster.id,
-                plan_hash=plan_hash,
-                execution_token=execution_token,
+                phase="user-operations",
+                operations=[_completion_operation_entry(operation, state="running")],
+                operation_id=operation.id,
+                operation_state="running",
+                operation_detail=message,
             )
-        except guard_module.GuardError as error:
-            if recovered_acquired and execution_token:
-                execution.release(cluster.id, execution_token)
-            raise _guard_problem(error) from error
-        except execution.ExecutionInProgress as error:
-            if recovered_acquired and execution_token:
-                execution.release(cluster.id, execution_token)
-            raise ClusterOverviewError(
-                str(error),
-                status_code=409,
-                code="execution_in_progress",
-                title="Execution in progress",
-            ) from error
-        if not acquired and not execution.refresh(cluster.id, token):
-            if recovered_acquired:
-                execution.release(cluster.id, token)
-            raise ClusterOverviewError(
-                "The execution token is stale or no longer owns the run",
-                status_code=409,
-                code="execution_token_invalid",
-                title="Execution token invalid",
-            )
+
         try:
-            async with _execution_heartbeat(cluster.id, token):
-                detections = None
-                record_component_installed = True
-                component_key = getattr(operation, "component_key", None)
-                if component_key:
-                    decision = await _run_component_decision(cluster, state, token, str(component_key))
-                    detections = {str(component_key): decision}
-                    record_component_installed = (
-                        _component_group_last_operation_id(operations, str(component_key)) == operation.id
+            if admin_ids and not execution_token:
+                if not (report.marker or {}).get("verified"):
+                    raise ClusterOverviewError(
+                        "The Orchestration administrator handoff must be verified before user operations",
+                        status_code=409,
+                        code="admin_handoff_incomplete",
+                        title="Orchestration administrator handoff is incomplete",
+                        extra={"planHash": state.plan_hash, "adminOperations": admin_ids},
                     )
-                await execution.execute_user_operation(
+                # Every admin operation is already recorded admin_done and the marker is
+                # verified. The browser may have lost the run token (for example after a
+                # reload) even though the permission report is now `ready`. Recover the
+                # live run or acquire a new one and restore the admin_done ledger,
+                # without requiring the user to verify again.
+                execution_token, recovered_acquired = _recover_completed_admin_token(cluster.id, execution, admin_ids)
+            try:
+                token, acquired = guard_module.begin_user_operation(
                     cluster.id,
-                    operation,
-                    secret_values=values,
-                    detections=detections,
-                    record_component_installed=record_component_installed,
+                    plan_hash=plan_hash,
+                    execution_token=execution_token,
                 )
-        except execution.OperationPermissionError as error:
-            if operation.user_owned_secrets:
-                execution.mark_operation(cluster.id, token, operation_id, "failed")
+            except guard_module.GuardError as error:
+                if recovered_acquired and execution_token:
+                    execution.release(cluster.id, execution_token)
+                raise _guard_problem(error) from error
+            except execution.ExecutionInProgress as error:
+                if recovered_acquired and execution_token:
+                    execution.release(cluster.id, execution_token)
+                raise ClusterOverviewError(
+                    str(error),
+                    status_code=409,
+                    code="execution_in_progress",
+                    title="Execution in progress",
+                ) from error
+            if not acquired and not execution.refresh(cluster.id, token):
+                if recovered_acquired:
+                    execution.release(cluster.id, token)
+                raise ClusterOverviewError(
+                    "The execution token is stale or no longer owns the run",
+                    status_code=409,
+                    code="execution_token_invalid",
+                    title="Execution token invalid",
+                )
+            try:
+                async with _execution_heartbeat(cluster.id, token):
+                    detections = None
+                    record_component_installed = True
+                    component_key = getattr(operation, "component_key", None)
+                    if component_key:
+                        decision = await _run_component_decision(cluster, state, token, str(component_key))
+                        detections = {str(component_key): decision}
+                        record_component_installed = (
+                            _component_group_last_operation_id(operations, str(component_key)) == operation.id
+                        )
+                    await execution.execute_user_operation(
+                        cluster.id,
+                        operation,
+                        secret_values=values,
+                        detections=detections,
+                        record_component_installed=record_component_installed,
+                        on_progress=_operation_progress,
+                    )
+            except execution.OperationPermissionError as error:
+                if operation.user_owned_secrets:
+                    execution.mark_operation(cluster.id, token, operation_id, "failed")
+                    clear_capability_cache()
+                    missing = _operation_missing_rules(operation)
+                    return problem(
+                        409,
+                        "Operation blocked",
+                        "This operation needs user-owned secret access; fix the user's permissions before retrying",
+                        "operation_blocked",
+                        extra={
+                            "operationId": operation_id,
+                            "planHash": state.plan_hash,
+                            "blockedOperations": [{"id": operation_id, "executor": "user", "missing": missing}],
+                            "missing": missing,
+                        },
+                        headers={"X-Lens-Execution-Token": token},
+                    )
+                execution.mark_operation(cluster.id, token, operation_id, "failed_permission")
                 clear_capability_cache()
-                missing = _operation_missing_rules(operation)
+                try:
+                    all_fresh, fresh_operations, fresh, fresh_states = await _plan_evaluation(
+                        cluster, state, force=True
+                    )
+                    fresh_ledger = execution.operations(cluster.id) or {}
+                    fresh_statuses = _operation_satisfaction(
+                        all_fresh,
+                        states=fresh_states,
+                        ledger=fresh_ledger,
+                        marker=fresh.marker,
+                        report=fresh,
+                        record_states=await _load_admin_record_operation_states(cluster, state),
+                    )
+                    fresh = _prune_satisfied_report(fresh, fresh_statuses)
+                    fresh_admin_ids = tuple(entry["id"] for entry in fresh.admin_operations)
+                    fresh_blocked_ids = tuple(entry["id"] for entry in fresh.blocked_operations)
+                except Exception:  # noqa: BLE001 - the permission error is still the primary response
+                    fresh_operations = []
+                    fresh_admin_ids = ()
+                    fresh_blocked_ids = ()
+                admin_ids, _reclassified, _completed_ids = _effective_admin_operation_ids(
+                    cluster.id,
+                    list(fresh_operations),
+                    current_admin_ids=fresh_admin_ids,
+                    extra_admin_ids=(operation_id,),
+                    blocked_ids=fresh_blocked_ids,
+                    satisfied_ids=(
+                        operation_id for operation_id, status in fresh_statuses.items() if status == "satisfied-record"
+                    ),
+                )
                 return problem(
-                    409,
-                    "Operation blocked",
-                    "This operation needs user-owned secret access; fix the user's permissions before retrying",
-                    "operation_blocked",
+                    403,
+                    "Kubernetes permission denied",
+                    error.message,
+                    "kubernetes_permission_denied",
                     extra={
                         "operationId": operation_id,
+                        "adminOperations": admin_ids,
                         "planHash": state.plan_hash,
-                        "blockedOperations": [{"id": operation_id, "executor": "user", "missing": missing}],
-                        "missing": missing,
+                        "remediation": {
+                            "path": f"/api/cluster/clusters/{cluster.id}/permission-remediation",
+                        },
                     },
                     headers={"X-Lens-Execution-Token": token},
                 )
-            execution.mark_operation(cluster.id, token, operation_id, "failed_permission")
-            clear_capability_cache()
-            try:
-                all_fresh, fresh_operations, fresh, fresh_states = await _plan_evaluation(cluster, state, force=True)
-                fresh_ledger = execution.operations(cluster.id) or {}
-                fresh_statuses = _operation_satisfaction(
-                    all_fresh,
-                    states=fresh_states,
-                    ledger=fresh_ledger,
-                    marker=fresh.marker,
-                    report=fresh,
-                    record_states=await _load_admin_record_operation_states(cluster, state),
+            except execution.OperationUnauthorizedError as error:
+                execution.mark_operation(cluster.id, token, operation_id, "failed")
+                execution.release(cluster.id, token)
+                raise ClusterOverviewError(
+                    error.message,
+                    status_code=401,
+                    code="kubeconfig_unauthorized",
+                    title="Kubeconfig unauthorized",
+                ) from error
+            except execution.OperationExecutionError as error:
+                execution.mark_operation(cluster.id, token, operation_id, "failed")
+                if acquired or recovered_acquired:
+                    execution.release(cluster.id, token)
+                raise ClusterOverviewError(
+                    error.message,
+                    status_code=error.status_code,
+                    code=error.code,
+                    title="Operation failed",
+                    extra={"operationId": operation_id},
+                ) from error
+            except Exception:
+                if acquired or recovered_acquired:
+                    execution.release(cluster.id, token)
+                raise
+            if not execution.mark_operation(cluster.id, token, operation_id, "user_done"):
+                if acquired or recovered_acquired:
+                    execution.release(cluster.id, token)
+                raise ClusterOverviewError(
+                    "The execution token is no longer valid",
+                    status_code=409,
+                    code="execution_token_invalid",
+                    title="Execution token invalid",
                 )
-                fresh = _prune_satisfied_report(fresh, fresh_statuses)
-                fresh_admin_ids = tuple(entry["id"] for entry in fresh.admin_operations)
-                fresh_blocked_ids = tuple(entry["id"] for entry in fresh.blocked_operations)
-            except Exception:  # noqa: BLE001 - the permission error is still the primary response
-                fresh_operations = []
-                fresh_admin_ids = ()
-                fresh_blocked_ids = ()
-            admin_ids, _reclassified, _completed_ids = _effective_admin_operation_ids(
-                cluster.id,
-                list(fresh_operations),
-                current_admin_ids=fresh_admin_ids,
-                extra_admin_ids=(operation_id,),
-                blocked_ids=fresh_blocked_ids,
-                satisfied_ids=(
-                    operation_id for operation_id, status in fresh_statuses.items() if status == "satisfied-record"
-                ),
+            if http_response is not None:
+                http_response.headers["X-Lens-Execution-Token"] = token
+            return OperationExecuteResponse(
+                operation_id=operation_id,
+                status="user_done",
+                token=token,
+                result={},
             )
-            return problem(
-                403,
-                "Kubernetes permission denied",
-                error.message,
-                "kubernetes_permission_denied",
-                extra={
-                    "operationId": operation_id,
-                    "adminOperations": admin_ids,
-                    "planHash": state.plan_hash,
-                    "remediation": {
-                        "path": f"/api/cluster/clusters/{cluster.id}/permission-remediation",
-                    },
-                },
-                headers={"X-Lens-Execution-Token": token},
-            )
-        except execution.OperationUnauthorizedError as error:
-            execution.mark_operation(cluster.id, token, operation_id, "failed")
-            execution.release(cluster.id, token)
-            raise ClusterOverviewError(
-                error.message,
-                status_code=401,
-                code="kubeconfig_unauthorized",
-                title="Kubeconfig unauthorized",
-            ) from error
-        except execution.OperationExecutionError as error:
-            execution.mark_operation(cluster.id, token, operation_id, "failed")
-            if acquired or recovered_acquired:
-                execution.release(cluster.id, token)
-            raise ClusterOverviewError(
-                error.message,
-                status_code=error.status_code,
-                code=error.code,
-                title="Operation failed",
-                extra={"operationId": operation_id},
-            ) from error
-        except Exception:
-            if acquired or recovered_acquired:
-                execution.release(cluster.id, token)
-            raise
-        if not execution.mark_operation(cluster.id, token, operation_id, "user_done"):
-            if acquired or recovered_acquired:
-                execution.release(cluster.id, token)
-            raise ClusterOverviewError(
-                "The execution token is no longer valid",
-                status_code=409,
-                code="execution_token_invalid",
-                title="Execution token invalid",
-            )
-        if response is not None:
-            response.headers["X-Lens-Execution-Token"] = token
-        return OperationExecuteResponse(
-            operation_id=operation_id,
-            status="user_done",
-            token=token,
-            result={},
+
+        finally:
+            if not keep_progress:
+                # The record was only for this user operation; leaving it "running"
+                # would make the next async completion attach to a stale record.
+                _COMPLETION_PROGRESS.pop(cluster.id, None)
+            if not busy_held:
+                # A background task keeps the cluster busy until it writes the
+                # terminal progress record.
+                _busy_clusters.discard(cluster.id)
+
+    if request.headers.get(_ASYNC_COMPLETION_HEADER) == "1":
+        _ensure_cluster_idle(cluster.id)
+        _busy_clusters.add(cluster.id)
+        initial = _completion_progress_update(
+            cluster.id,
+            status="running",
+            phase="starting",
+            detail=f"Running {getattr(operation, 'title', None) or operation.id}",
+            operations=[_completion_operation_entry(operation, state="running")],
+            error=None,
+            clear_error=True,
+            clear_result=True,
+            owner_user_id=principal_user_id,
         )
 
-    finally:
-        _busy_clusters.discard(cluster.id)
+        async def _background_operation() -> None:
+            try:
+                result = await _run_operation(
+                    busy_held=True,
+                    keep_progress=True,
+                    owner_user_id=principal_user_id,
+                )
+                if isinstance(result, Response):
+                    payload = json.loads(bytes(result.body or b"{}") or b"{}")
+                    token = result.headers.get("X-Lens-Execution-Token")
+                    if token:
+                        payload["executionToken"] = token
+                    _completion_progress_update(
+                        cluster.id,
+                        status="failed",
+                        operation_id=operation.id,
+                        operation_state="failed",
+                        error=payload,
+                        clear_result=True,
+                        owner_user_id=principal_user_id,
+                    )
+                    return
+                _completion_progress_update(
+                    cluster.id,
+                    status="succeeded",
+                    phase="done",
+                    detail="Operation complete",
+                    operation_id=operation.id,
+                    operation_state="done",
+                    result=result.model_dump(by_alias=True),
+                    error=None,
+                    clear_error=True,
+                    owner_user_id=principal_user_id,
+                )
+            except ClusterOverviewError as error:
+                _completion_progress_update(
+                    cluster.id,
+                    status="failed",
+                    operation_id=operation.id,
+                    operation_state="failed",
+                    error=error.problem(),
+                    clear_result=True,
+                    owner_user_id=principal_user_id,
+                )
+            except Exception as error:  # noqa: BLE001 - the polled record must carry every failure
+                from llm_d_lens.cluster import guard as guard_module  # noqa: PLC0415
+
+                if isinstance(error, guard_module.GuardError):
+                    payload = _guard_problem(error).problem()
+                else:
+                    logger.exception(
+                        "event=cluster_operation_failed cluster_id=%s operation_id=%s",
+                        cluster.id,
+                        operation.id,
+                    )
+                    payload = ClusterOverviewError(
+                        "Cluster operation failed",
+                        code="operation_execute_failed",
+                        title="Cluster operation failed",
+                        extra={"operationId": operation.id},
+                    ).problem()
+                _completion_progress_update(
+                    cluster.id,
+                    status="failed",
+                    operation_id=operation.id,
+                    operation_state="failed",
+                    error=payload,
+                    clear_result=True,
+                    owner_user_id=principal_user_id,
+                )
+            finally:
+                _busy_clusters.discard(cluster.id)
+
+        background_tasks.add_task(_background_operation)
+        return JSONResponse(status_code=202, content=initial)
+    return await _run_operation(http_response=response, owner_user_id=principal_user_id)
 
 
 @router.post(
@@ -5031,7 +5243,9 @@ async def complete_cluster_execution(
 ) -> Response:
     """Complete a guarded operation run after every operation is done."""
     cluster = registry.require_cluster(cluster_id)
-    require_cluster_or_owner_access(current_principal(request), cluster.id, cluster.owner_user_id)
+    principal = current_principal(request)
+    principal_user_id = getattr(principal, "user_id", None)
+    require_cluster_or_owner_access(principal, cluster.id, cluster.owner_user_id)
     if not cluster.draft:
         raise ClusterOverviewError(
             "An active cluster cannot complete an execution run",
@@ -5164,6 +5378,7 @@ async def complete_cluster_execution(
                 execution_token,
                 replace_stale=bool(self_acquired_token),
                 release_on_failure=bool(self_acquired_token),
+                owner_user_id=principal_user_id,
             )
         return await _complete_execution_run(cluster, state, operations, execution_token)
     except Exception:
@@ -5183,6 +5398,7 @@ def _start_async_completion(
     *,
     replace_stale: bool = False,
     release_on_failure: bool = False,
+    owner_user_id: str | None = None,
 ) -> JSONResponse:
     """Start completion in the background and return the initial progress record.
 
@@ -5214,6 +5430,7 @@ def _start_async_completion(
         detail="Checking the completed plan operations",
         operations=initial_operations,
         error=None,
+        owner_user_id=owner_user_id,
     )
     background_tasks.add_task(
         _run_background_completion,
@@ -5424,12 +5641,23 @@ async def _complete_execution_run(
             )
         if operation.lens_action in {"monitoring-verify", "monitoring-dashboards"}:
             ran_monitoring_lens = True
+
+        async def _operation_progress(message: str, _operation=operation) -> None:
+            report("operations", message)
+            if progress:
+                _completion_progress_update(
+                    cluster.id,
+                    operation_id=_operation.id,
+                    operation_detail=message,
+                )
+
         try:
             async with _execution_heartbeat(cluster.id, execution_token):
                 warning = await execution.execute_lens_operation(
                     cluster.id,
                     state.plan,
                     operation,
+                    on_progress=_operation_progress,
                 )
         except execution.OperationPermissionError as error:
             clear_capability_cache()
@@ -5592,10 +5820,21 @@ async def read_execution_completion_progress(cluster_id: str, request: Request) 
     """Return the background completion record for one cluster."""
 
     cluster = registry.require_cluster(cluster_id)
-    require_cluster_or_owner_access(current_principal(request), cluster.id, cluster.owner_user_id)
-    record = _completion_progress_snapshot(cluster.id)
-    if record is not None:
-        return record
+    principal = current_principal(request)
+    require_cluster_or_owner_access(principal, cluster.id, cluster.owner_user_id)
+    progress = _completion_progress_snapshot(cluster.id)
+    if progress is not None:
+        principal_user_id = getattr(principal, "user_id", None)
+        record_owner = progress.get("ownerUserId")
+        is_owner = (record_owner is None and principal_user_id is None) or (
+            record_owner is not None and principal_user_id == record_owner
+        )
+        payload = _progress_for_principal(progress, is_owner=is_owner)
+        if is_owner and progress.get("status") in _TERMINAL_PROGRESS_STATUSES:
+            # The initiating caller gets the run token once; later reads (and
+            # the stored record) retain only the non-secret outcome.
+            _clear_progress_tokens(cluster.id)
+        return payload
     if not cluster.draft:
         return {
             "status": "succeeded",

@@ -884,7 +884,11 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
     operation。对于 `cache.hf-secret`，如果同一用户此前已通过 `PUT /draft-hf-token`
     保存了 draft Hugging Face token，则可省略 `secretValues`；显式传入的 `secretValues`
     仍具有更高优先级。返回 `{operationId, status, token, result}` 和
-    `X-Lens-Execution-Token`。支持在线 `manifests_from_chart` 执行（当 chart
+    `X-Lens-Execution-Token`。传入 `X-Lens-Async-Completion: 1` 可让长时间 operation
+    （例如 image pre-pull）在后台运行：路由立即返回带进度记录的 `202`，客户端轮询
+    `GET /execution/complete/progress`，直到状态为 `succeeded` 或 `failed`，再把记录中的
+    `result` 按同步响应同样的方式应用。不传该 header 时，路由对 API/MCP 客户端保持同步。
+    支持在线 `manifests_from_chart` 执行（当 chart
     CRD 解析或校验失败时返回 `503 admin_script_source_unavailable`）。403 会按
     上游依赖闭包重新拆分并进入编排平台管理员 handoff（保留已完成的 `user_done`
     前置条件）；`409 operation_dependency_missing` 会列出仍未满足的前置 operation；

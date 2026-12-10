@@ -2,14 +2,18 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
 from llm_d_lens import versions
 from llm_d_lens.cluster import images as images_module
 from llm_d_lens.cluster.images import (
+    IMAGE_PREPULL_TIMEOUT_SECONDS,
+    image_prepull_progress_message,
     image_prepull_status,
     prepull_images,
+    prepull_timeout_seconds,
     render_image_puller_daemonset,
     start_image_prepull,
 )
@@ -160,3 +164,137 @@ def test_start_image_prepull_and_status_use_cluster_and_plan_vllm_image(monkeypa
     names = [item["name"] for item in status["images"]]
     assert custom in names
     assert resolve_by_accelerator_key("nvidia").deployment.runtime_image not in names
+
+
+def test_image_prepull_timeout_defaults_and_env_override(monkeypatch):
+    monkeypatch.delenv("LENS_IMAGE_PREPULL_TIMEOUT_SECONDS", raising=False)
+    assert prepull_timeout_seconds() == IMAGE_PREPULL_TIMEOUT_SECONDS
+
+    monkeypatch.setenv("LENS_IMAGE_PREPULL_TIMEOUT_SECONDS", "600")
+    assert prepull_timeout_seconds() == 600
+
+    # A blank, malformed or non-positive override keeps the safer default.
+    for raw in ("", "   ", "soon", "0", "-30"):
+        monkeypatch.setenv("LENS_IMAGE_PREPULL_TIMEOUT_SECONDS", raw)
+        assert prepull_timeout_seconds() == IMAGE_PREPULL_TIMEOUT_SECONDS
+
+
+def test_image_prepull_progress_message_names_waiting_images():
+    status = {
+        "state": "pulling",
+        "images": [
+            {"name": "ghcr.io/llm-d/router:v1", "state": "ready"},
+            {"name": "vllm/vllm-openai:v0.30.0", "state": "pulling"},
+        ],
+    }
+    assert image_prepull_progress_message(status) == ("Pulling images: 1/2 ready (waiting: vllm/vllm-openai:v0.30.0)")
+
+    status["images"][1]["state"] = "ready"
+    assert image_prepull_progress_message(status) == "Pulling images: 2/2 ready"
+
+    assert image_prepull_progress_message({"state": "idle", "images": []}) == (
+        "Pulling images: waiting for the puller DaemonSet"
+    )
+
+
+def test_render_puller_readiness_probe_reports_the_pending_image_safely():
+    import shlex
+
+    import yaml
+
+    image = "registry.internal:5000/org/vllm:v0.8.5"
+    manifest = render_image_puller_daemonset(
+        [image],
+        namespace="lens-images",
+        name="lens-image-puller",
+        image="busybox:1.36",
+    )
+
+    parsed = yaml.safe_load(manifest)
+    probe = parsed["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["exec"]["command"]
+    assert probe[:2] == ["sh", "-c"]
+    command = probe[2]
+    message = f"image not pulled yet: {image}"
+    # The probe prints an actionable line and fails while the marker is absent.
+    assert command == f"test -f /tmp/lens-image-pull-done-0 || {{ echo {shlex.quote(message)}; exit 1; }}"
+    assert message in command
+
+
+def _prepull_wait(timeout_seconds: int = 1):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster.operations import OperationWait
+
+    operation = SimpleNamespace(id="images.prepull")
+    wait = OperationWait(kind="rollout", target="lens-image-puller", timeout_seconds=timeout_seconds)
+    return operation, wait
+
+
+def test_image_prepull_wait_publishes_before_the_first_slice(monkeypatch):
+    from llm_d_lens.cluster import execution as execution_module
+
+    events: list[str] = []
+
+    async def fake_status(_cluster_id, *, runner=None):
+        events.append("status")
+        return {"state": "pulling", "images": [{"name": "model", "state": "pulling"}]}
+
+    async def fake_wait(*_args, **_kwargs):
+        events.append("wait")
+        return CommandResult(("kubectl",), 0, "", "")
+
+    monkeypatch.setattr(images_module, "image_prepull_status", fake_status)
+    monkeypatch.setattr(execution_module, "_run_wait_command", fake_wait)
+    operation, wait = _prepull_wait()
+
+    asyncio.run(execution_module._wait_for_image_prepull("c1", operation, wait, runner=None, on_progress=None))
+
+    assert events[:2] == ["status", "wait"]
+
+
+def test_image_prepull_wait_empty_images_has_a_clean_timeout_message(monkeypatch):
+    from llm_d_lens.cluster import execution as execution_module
+
+    async def fake_status(_cluster_id, *, runner=None):
+        return {"state": "pulling", "images": []}
+
+    async def fake_wait(*_args, **_kwargs):
+        return CommandResult(("kubectl",), 1, "", "")
+
+    ticks = iter([0.0, 0.0, 2.0])
+
+    monkeypatch.setattr(images_module, "image_prepull_status", fake_status)
+    monkeypatch.setattr(execution_module, "_run_wait_command", fake_wait)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(execution_module, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(execution_module.asyncio, "sleep", AsyncMock())
+    operation, wait = _prepull_wait()
+
+    with pytest.raises(execution_module.OperationWaitFailedError) as failed:
+        asyncio.run(execution_module._wait_for_image_prepull("c1", operation, wait, runner=None, on_progress=None))
+
+    assert "Image pre-pull DaemonSet did not become ready" in str(failed.value)
+    assert "Retry; images already pulled are cached." in str(failed.value)
+
+
+def test_image_prepull_wait_includes_the_failed_image_message(monkeypatch):
+    from llm_d_lens.cluster import execution as execution_module
+
+    async def fake_status(_cluster_id, *, runner=None):
+        return {
+            "state": "failed",
+            "images": [{"name": "vllm", "state": "failed", "message": "ImagePullBackOff"}],
+        }
+
+    async def fake_wait(*_args, **_kwargs):
+        raise AssertionError("a failed status must not wait")
+
+    monkeypatch.setattr(images_module, "image_prepull_status", fake_status)
+    monkeypatch.setattr(execution_module, "_run_wait_command", fake_wait)
+    operation, wait = _prepull_wait()
+
+    with pytest.raises(execution_module.OperationWaitFailedError) as failed:
+        asyncio.run(execution_module._wait_for_image_prepull("c1", operation, wait, runner=None, on_progress=None))
+
+    assert "pull failed for: vllm: ImagePullBackOff" in str(failed.value)

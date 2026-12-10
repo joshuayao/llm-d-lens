@@ -98,6 +98,7 @@ from .images import (
     IMAGES_NAMESPACE,
     PULLER_IMAGE,
     prepull_images,
+    prepull_timeout_seconds,
     render_image_puller_daemonset,
 )
 from .models import LENS_HELM_RELEASE_LABELS
@@ -1450,7 +1451,14 @@ def _images_prepull_operation(plan: ProvisioningPlan, *, namespace_planned: bool
             kind="manifests",
             manifests=(manifest,),
             namespace=namespace,
-            wait=(OperationWait(kind="rollout", target=f"daemonset/{IMAGES_NAME}", namespace=namespace),),
+            wait=(
+                OperationWait(
+                    kind="rollout",
+                    target=f"daemonset/{IMAGES_NAME}",
+                    namespace=namespace,
+                    timeout_seconds=prepull_timeout_seconds(),
+                ),
+            ),
         ),
         requirement=OperationRequirement(
             checks=_combine_checks(

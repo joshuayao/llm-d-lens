@@ -46,6 +46,7 @@ import {
     deleteCluster,
     executeOperation,
     executionCompletionProgress,
+    waitForOperationProgress,
     getCluster,
     inspectLensNamespace,
     permissionCheck,
@@ -151,6 +152,12 @@ function mergeProgressRows(current, rows) {
     for (const row of rows) merged.set(row.key, { ...(merged.get(row.key) || {}), ...row });
     return [...merged.values()];
 }
+
+// Poll the operation progress record while a user operation (for example the
+// image pre-pull) is still running, so its per-step detail reaches the view.
+// Only the running record's row for this operation is merged, so a previous
+// run's terminal record cannot overwrite the current state.
+// (Execution uses the component-level waiter below so unmount can stop it.)
 
 const STEPS = [
     { id: 'basics', label: 'Basic Info', icon: Server },
@@ -1889,6 +1896,50 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     };
 
     const cancelRequestedRef = useRef(false);
+    const executionProgressPollRef = useRef(null);
+    const wizardMountedRef = useRef(true);
+
+    const stopExecutionProgressPoll = useCallback(() => {
+        const stop = executionProgressPollRef.current;
+        executionProgressPollRef.current = null;
+        stop?.();
+    }, []);
+
+    useEffect(() => () => {
+        wizardMountedRef.current = false;
+        stopExecutionProgressPoll();
+    }, [stopExecutionProgressPoll]);
+
+    // Wait for an async operation run and merge its per-step progress. The
+    // stop function stays in a ref so unmount/route changes cannot leave a
+    // poller running or apply state after the wizard is gone.
+    const waitForExecutionOperation = useCallback(async (clusterId, operationId, initialProgress, setFinishStatus) => {
+        if (!wizardMountedRef.current) return null;
+        let active = true;
+        const stop = () => { active = false; };
+        executionProgressPollRef.current = stop;
+        try {
+            const progress = await waitForOperationProgress(clusterId, initialProgress, {
+                poll: () => executionCompletionProgress(clusterId),
+                isActive: () => active && wizardMountedRef.current,
+                onProgress: (next) => {
+                    const rows = completionProgressRows(next).filter((row) => row.key === operationId);
+                    if (rows.length) {
+                        setFinishStatus((current) => mergeProgressRows(current, rows));
+                    }
+                },
+            });
+            if (!progress || !active || !wizardMountedRef.current) return null;
+            if (progress.status === 'failed') throw completionProgressError(progress.error);
+            if (progress.status !== 'succeeded') {
+                throw new Error('Operation progress is unavailable. Re-check the cluster state.');
+            }
+            return progress.result || {};
+        } finally {
+            active = false;
+            if (executionProgressPollRef.current === stop) executionProgressPollRef.current = null;
+        }
+    }, []);
 
     // Execute the user operations in dependency order, then let
     // execution/complete run the Lens operations and finalize the draft.
@@ -1969,11 +2020,28 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 }
                 let result;
                 try {
-                    result = await executeOperation(cluster.id, operation.id, {
+                    const started = await executeOperation(cluster.id, operation.id, {
                         planHash,
                         token,
                         secretValues,
+                        background: true,
                     });
+                    const initial = started?.body;
+                    if (initial?.status === 'running') {
+                        result = await waitForExecutionOperation(
+                            cluster.id,
+                            operation.id,
+                            initial,
+                            setFinishStatus,
+                        );
+                        // Unmounted or stopped: do not apply state.
+                        if (!result) return;
+                    } else if (initial?.status === 'failed') {
+                        throw completionProgressError(initial.error);
+                    } else {
+                        result = initial || {};
+                    }
+                    token = result?.token || started?.token || token;
                 } catch (stepError) {
                     token = stepError?.executionToken || token;
                     if (token) setExecutionToken(token);
@@ -2033,7 +2101,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     }
                     return;
                 }
-                token = result?.token || token;
                 if (token) setExecutionToken(token);
                 ledger = { ...ledger, [operation.id]: 'user_done' };
                 setOperationLedger(ledger);

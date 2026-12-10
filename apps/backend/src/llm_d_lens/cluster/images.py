@@ -36,6 +36,34 @@ PULLER_IMAGE = os.environ.get("LENS_IMAGE_PULLER_IMAGE", "busybox:1.36")
 DONE_FILE = "/tmp/lens-image-pull-done"  # noqa: S108 - marker inside the puller container
 _APPLY_TIMEOUT = 120.0
 _QUERY_TIMEOUT = 60.0
+#: Large model-server images take many minutes on a slow registry; the default
+#: 300 s wait aborted a pull that later succeeded. 30 minutes covers the
+#: observed 8 GiB / 16 MB/s pull with headroom.
+IMAGE_PREPULL_TIMEOUT_SECONDS = 1800
+_IMAGE_PREPULL_TIMEOUT_ENV = "LENS_IMAGE_PREPULL_TIMEOUT_SECONDS"
+
+
+def prepull_timeout_seconds() -> int:
+    """The prepull wait timeout, overridable with ``LENS_IMAGE_PREPULL_TIMEOUT_SECONDS``."""
+    raw = os.environ.get(_IMAGE_PREPULL_TIMEOUT_ENV, "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return IMAGE_PREPULL_TIMEOUT_SECONDS
+    return value if value > 0 else IMAGE_PREPULL_TIMEOUT_SECONDS
+
+
+def image_prepull_progress_message(status: dict[str, Any]) -> str:
+    """A short progress line for the execution view."""
+    images = status.get("images") or []
+    if not images:
+        return "Pulling images: waiting for the puller DaemonSet"
+    ready = sum(1 for entry in images if entry.get("state") == "ready")
+    waiting = [str(entry.get("name") or "") for entry in images if entry.get("state") != "ready"]
+    if not waiting:
+        return f"Pulling images: {ready}/{len(images)} ready"
+    return f"Pulling images: {ready}/{len(images)} ready (waiting: {', '.join(name for name in waiting if name)})"
+
 
 #: Canonical accelerator name -> hardware profile accelerator key. The profile
 #: (loaded from the registry, not a hardcoded file) owns the model-server image.
@@ -117,6 +145,7 @@ def render_image_puller_daemonset(images: list[str], *, namespace: str, name: st
         assert item is not None
         done = _done_file(index)
         command = f"nsenter -t 1 -m -u -i -n -p -- crictl pull {shlex.quote(item)} && touch {done} && sleep infinity"
+        probe = f"test -f {done} || {{ echo {shlex.quote('image not pulled yet: ' + item)}; exit 1; }}"
         containers.append(
             {
                 "name": f"pull-{index}",
@@ -124,7 +153,7 @@ def render_image_puller_daemonset(images: list[str], *, namespace: str, name: st
                 "securityContext": {"privileged": True},
                 "command": ["sh", "-c", command],
                 "readinessProbe": {
-                    "exec": {"command": ["sh", "-c", f"test -f {done}"]},
+                    "exec": {"command": ["sh", "-c", probe]},
                     "initialDelaySeconds": 5,
                     "periodSeconds": 5,
                 },
@@ -226,12 +255,14 @@ async def start_image_prepull(
     return await image_prepull_status(cluster_id, images=images)
 
 
-async def image_prepull_status(cluster_id: str, *, images: list[str] | None = None) -> dict[str, Any]:
+async def image_prepull_status(
+    cluster_id: str, *, images: list[str] | None = None, runner: Any | None = None
+) -> dict[str, Any]:
     """Read the puller DaemonSet's per-node readiness."""
     resolved_images = images if images is not None else _LAST_IMAGES.get(cluster_id, [])
     if not resolved_images and images is None:
         resolved_images = _images_from_stored_plan(cluster_id)
-    runner = scoped_runner(cluster_id)
+    runner = runner or scoped_runner(cluster_id)
     result = await runner.run(
         ["kubectl", "get", "daemonset", IMAGES_NAME, "-n", _images_namespace(cluster_id), "-o", "json"],
         timeout=_QUERY_TIMEOUT,
