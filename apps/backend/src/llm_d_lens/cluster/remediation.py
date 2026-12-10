@@ -2078,6 +2078,9 @@ def render_admin_operations_script(
 
     cluster = _validate_cluster_id(cluster_id)
     admin_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in admin_operation_ids))
+    # A standalone Grafana install runs after monitoring.stack. Discover both
+    # Services only after Grafana exists; otherwise its marker entries are empty.
+    separate_grafana_admin = "monitoring.grafana" in admin_ids
     synthetic_done_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in synthetic_done_operation_ids))
     if not admin_ids and not pool_script and not synthetic_done_ids:
         raise AdminScriptValidationError("at least one admin operation is required")
@@ -2516,7 +2519,7 @@ def render_admin_operations_script(
         append_component_var = _bash_component_var(detection_key) if detection_key else ""
         quoted_component_var = _quote(append_component_var, "component variable") if append_component_var else "''"
         body_lines.append(f"append_done {_quote(operation.id, 'operation id')} {quoted_component_var}")
-        if operation.id == "monitoring.stack":
+        if (operation.id == "monitoring.stack" and not separate_grafana_admin) or operation.id == "monitoring.grafana":
             from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
                 render_nodeport_discovery_snippet,
             )
@@ -2524,6 +2527,7 @@ def render_admin_operations_script(
             body_lines.extend(
                 render_nodeport_discovery_snippet(
                     monitoring_namespace=plan.monitoring.namespace,
+                    grafana_namespace=plan.monitoring.grafana_namespace or plan.monitoring.namespace,
                     emit_marker_vars=True,
                 )
             )

@@ -2740,6 +2740,12 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
     monitoring_ns = monitoring.namespace or MONITORING_NAMESPACE
     grafana_ns = monitoring.grafana_namespace or monitoring_ns
     grafana_enabled_in_stack = grafana_ns == monitoring_ns
+    # A managed stack installs its own Grafana into the monitoring namespace.
+    # Emitting a separate installation operation for the same namespace would
+    # duplicate that component (and, once detection sees the stack's Grafana as
+    # healthy, leave an operation the executor no longer knows). A reused stack
+    # and a separately chosen Grafana namespace still need the standalone step.
+    standalone_grafana = not (monitoring.mode == "managed" and grafana_enabled_in_stack)
     from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
         grafana_dashboard_placement,
         prometheus_monitor_labels,
@@ -2748,7 +2754,7 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
 
     dashboard_placement = grafana_dashboard_placement(
         cluster_id,
-        default_namespace=monitoring_ns,
+        default_namespace=grafana_ns,
         lens_namespace=plan.lens_namespace,
     )
     operations: list[Operation] = []
@@ -2818,53 +2824,55 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                 component_key="monitoring",
             )
         )
-        grafana_checks = _combine_checks(
-            _cluster_checks(("namespaces",), api_group="", verbs=("get", "create", "patch")),
-            _ns_checks(
-                ("deployments", "statefulsets", "daemonsets"),
-                api_group="apps",
-                verbs=("get", "list", "watch", "create", "update", "patch"),
-                namespace=grafana_ns,
-            ),
-            _ns_checks(
-                ("services", "configmaps", "secrets", "serviceaccounts"),
-                api_group="",
-                verbs=("get", "list", "watch", "create", "update", "patch"),
-                namespace=grafana_ns,
-            ),
-            _cluster_checks(
-                ("customresourcedefinitions",),
-                api_group="apiextensions.k8s.io",
-                verbs=("get", "list", "watch", "create", "update", "patch"),
-            ),
-        )
-        operations.append(
-            Operation(
-                id="monitoring.grafana",
-                step="monitoring",
-                title="Install or reuse the cluster Grafana",
-                scope="cluster",
-                namespace=grafana_ns,
-                apply=OperationApply(
-                    kind="command",
-                    argv=("bash", "-s"),
-                    stdin=render_grafana_script(
-                        namespace=grafana_ns,
-                        monitoring_namespace=monitoring_ns,
-                        release=GRAFANA_RELEASE,
-                        dashboard_label=dashboard_placement.label,
-                        dashboard_label_value=dashboard_placement.label_value,
-                    ),
+        if standalone_grafana:
+            grafana_checks = _combine_checks(
+                _cluster_checks(("namespaces",), api_group="", verbs=("get", "create", "patch")),
+                _ns_checks(
+                    ("deployments", "statefulsets", "daemonsets"),
+                    api_group="apps",
+                    verbs=("get", "list", "watch", "create", "update", "patch"),
                     namespace=grafana_ns,
-                    apply_options=ApplyOptions(timeout_seconds=600),
                 ),
-                requirement=OperationRequirement(checks=grafana_checks),
-                depends_on=("monitoring.stack",),
-                executor="auto",
-                admin_only=False,
-                component_key="monitoring.grafana",
+                _ns_checks(
+                    ("services", "configmaps", "secrets", "serviceaccounts"),
+                    api_group="",
+                    verbs=("get", "list", "watch", "create", "update", "patch"),
+                    namespace=grafana_ns,
+                ),
+                _cluster_checks(
+                    ("customresourcedefinitions",),
+                    api_group="apiextensions.k8s.io",
+                    verbs=("get", "list", "watch", "create", "update", "patch"),
+                ),
             )
-        )
+            operations.append(
+                Operation(
+                    id="monitoring.grafana",
+                    step="monitoring",
+                    title="Install or reuse the cluster Grafana",
+                    scope="cluster",
+                    namespace=grafana_ns,
+                    apply=OperationApply(
+                        kind="command",
+                        argv=("bash", "-s"),
+                        stdin=render_grafana_script(
+                            namespace=grafana_ns,
+                            monitoring_namespace=monitoring_ns,
+                            release=GRAFANA_RELEASE,
+                            dashboard_label=dashboard_placement.label,
+                            dashboard_label_value=dashboard_placement.label_value,
+                            grafana_node_port=graf_node_port,
+                        ),
+                        namespace=grafana_ns,
+                        apply_options=ApplyOptions(timeout_seconds=600),
+                    ),
+                    requirement=OperationRequirement(checks=grafana_checks),
+                    depends_on=("monitoring.stack",),
+                    executor="auto",
+                    admin_only=False,
+                    component_key="monitoring.grafana",
+                )
+            )
         operations.append(
             Operation(
                 id="monitoring.dashboards",
@@ -2880,7 +2888,7 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                         sidecar=dashboard_placement.sidecar,
                     )
                 ),
-                depends_on=("monitoring.grafana",),
+                depends_on=("monitoring.grafana",) if standalone_grafana else ("monitoring.stack",),
                 executor="lens",
                 lens_action="monitoring-dashboards",
             )

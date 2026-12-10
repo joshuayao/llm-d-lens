@@ -1413,8 +1413,19 @@ def test_monitoring_stack_appends_nodeport_discovery_and_populates_marker(monkey
 
     seen_calls: list[dict] = []
 
-    def fake_snippet(*, monitoring_namespace: str = "llm-d-monitoring", emit_marker_vars: bool = True) -> list[str]:
-        seen_calls.append({"monitoring_namespace": monitoring_namespace, "emit_marker_vars": emit_marker_vars})
+    def fake_snippet(
+        *,
+        monitoring_namespace: str = "llm-d-monitoring",
+        grafana_namespace: str | None = None,
+        emit_marker_vars: bool = True,
+    ) -> list[str]:
+        seen_calls.append(
+            {
+                "monitoring_namespace": monitoring_namespace,
+                "grafana_namespace": grafana_namespace,
+                "emit_marker_vars": emit_marker_vars,
+            }
+        )
         return [
             'MONITORING_PROMETHEUS_NODE_PORT="30900"',
             'MONITORING_GRAFANA_NODE_PORT="30300"',
@@ -1440,7 +1451,7 @@ def test_monitoring_stack_appends_nodeport_discovery_and_populates_marker(monkey
         admin_operation_ids=["monitoring.stack"],
     )
 
-    assert seen_calls == [{"monitoring_namespace": "obs-mon", "emit_marker_vars": True}]
+    assert seen_calls == [{"monitoring_namespace": "obs-mon", "grafana_namespace": "obs-mon", "emit_marker_vars": True}]
     assert generated.script.rindex("write_marker complete") > generated.script.rindex(
         'MONITORING_PROMETHEUS_NODE_PORT="30900"'
     )
@@ -1454,6 +1465,170 @@ def test_monitoring_stack_appends_nodeport_discovery_and_populates_marker(monkey
     assert 'prometheusNodePort: "30900"' in marker_text
     assert 'grafanaNodePort: "30300"' in marker_text
     assert 'monitoringHost: "10.0.0.42"' in marker_text
+
+
+def _admin_script_operation_ids(script: str) -> list[str]:
+    return [
+        operation_id
+        for line in script.splitlines()
+        if line.startswith("CURRENT_OP=")
+        if (operation_id := line.split("=", 1)[1].strip().strip("'\""))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("monitoring", "standalone_grafana"),
+    [
+        ({"mode": "managed"}, False),
+        (
+            {
+                "mode": "existing",
+                "namespace": "monitoring",
+                "prometheusUrl": "http://10.0.0.5:9090",
+            },
+            True,
+        ),
+    ],
+)
+def test_admin_script_operations_are_known_to_the_operation_catalog(monitoring, standalone_grafana):
+    """Every id the script runs must be a real plan operation.
+
+    A managed stack installs its Grafana inside the same Helm release, so the
+    script must not emit a second ``monitoring.grafana`` step for that namespace;
+    a reused stack keeps the standalone Grafana operation.
+    """
+
+    plan = _plan(monitoring=monitoring)
+    operations = _operations(plan)
+    known_ids = {operation.id for operation in operations}
+    admin_ids = [
+        operation.id
+        for operation in operations
+        if operation.executor != "lens" and operation.apply.kind != "lens" and not operation.user_owned_secrets
+    ]
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+    )
+
+    emitted_ids = _admin_script_operation_ids(generated.script)
+    assert emitted_ids
+    assert set(emitted_ids) <= known_ids
+    assert set(emitted_ids) == set(generated.admin_operations)
+    assert ("monitoring.grafana" in emitted_ids) is standalone_grafana
+    if standalone_grafana:
+        assert "Install or reuse the cluster Grafana" in generated.script
+    else:
+        # The managed kube-prometheus-stack release owns Grafana in this namespace.
+        assert "\ngrafana:" in generated.script
+        assert "\n  enabled: true" in generated.script
+        assert "Install or reuse the cluster Grafana" not in generated.script
+    subprocess.run(["bash", "-n", "-"], input=generated.script, text=True, check=True)
+
+
+@pytest.mark.parametrize("mode", ["managed", "existing"])
+def test_admin_script_grafana_step_uses_the_grafana_namespace(mode):
+    monitoring = {
+        "mode": mode,
+        "namespace": "prometheus-a",
+        "grafanaNamespace": "grafana-b",
+    }
+    if mode == "existing":
+        monitoring["prometheusUrl"] = "http://10.0.0.5:9090"
+    plan = _plan(monitoring=monitoring)
+    operations = _operations(plan)
+    admin_ids = [
+        operation.id
+        for operation in operations
+        if operation.executor != "lens" and operation.apply.kind != "lens" and not operation.user_owned_secrets
+    ]
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+    )
+
+    assert "CURRENT_OP=monitoring.grafana" in generated.script
+    assert "GRAFANA_NS=grafana-b" in generated.script
+    assert "MONITORING_NS=prometheus-a" in generated.script
+    assert "Install or reuse the cluster Grafana" in generated.script
+    subprocess.run(["bash", "-n", "-"], input=generated.script, text=True, check=True)
+
+
+def test_nodeport_discovery_runs_after_a_standalone_grafana_install(monkeypatch, tmp_path):
+    from llm_d_lens.monitoring.cluster_stack import service as cluster_stack_service
+
+    seen_calls: list[dict] = []
+
+    def fake_snippet(
+        *,
+        monitoring_namespace: str = "llm-d-monitoring",
+        grafana_namespace: str | None = None,
+        emit_marker_vars: bool = True,
+    ) -> list[str]:
+        seen_calls.append(
+            {
+                "monitoring_namespace": monitoring_namespace,
+                "grafana_namespace": grafana_namespace,
+                "emit_marker_vars": emit_marker_vars,
+            }
+        )
+        return [
+            'MONITORING_PROMETHEUS_NODE_PORT="30900"',
+            'MONITORING_GRAFANA_NODE_PORT="31300"',
+            'MONITORING_HOST="10.0.0.42"',
+        ]
+
+    monkeypatch.setattr(cluster_stack_service, "render_nodeport_discovery_snippet", fake_snippet, raising=False)
+    plan = _plan(monitoring={"mode": "managed", "namespace": "prometheus-a", "grafanaNamespace": "grafana-b"})
+    stack = _custom_operation(
+        "monitoring.stack",
+        apply=OperationApply(
+            kind="command",
+            argv=("bash", "-s"),
+            stdin="echo installing stack\n",
+            namespace="prometheus-a",
+        ),
+    )
+    grafana = _custom_operation(
+        "monitoring.grafana",
+        apply=OperationApply(
+            kind="command",
+            argv=("bash", "-s"),
+            stdin="echo installing grafana\n",
+            namespace="grafana-b",
+        ),
+        depends_on=("monitoring.stack",),
+    )
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=[stack, grafana],
+        admin_operation_ids=["monitoring.stack", "monitoring.grafana"],
+    )
+
+    assert seen_calls == [
+        {
+            "monitoring_namespace": "prometheus-a",
+            "grafana_namespace": "grafana-b",
+            "emit_marker_vars": True,
+        }
+    ]
+    assert generated.script.index('MONITORING_GRAFANA_NODE_PORT="31300"') > generated.script.index(
+        "append_done monitoring.grafana"
+    )
+
+    result, _record = _run_admin_script(tmp_path, generated.script)
+    assert result.returncode == 0, result.stderr
+    marker_text = (tmp_path / "marker.yaml").read_text()
+    assert 'prometheusNodePort: "30900"' in marker_text
+    assert 'grafanaNodePort: "31300"' in marker_text
 
 
 def test_render_admin_cleanup_script_orders_helm_rbac_and_namespace_and_validates_cluster_scoped(tmp_path):

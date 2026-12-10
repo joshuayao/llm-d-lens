@@ -266,7 +266,6 @@ def test_gke_does_not_apply_the_pinned_gateway_crds():
         "gateway.ipp",
         "gateway.exposure",
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.verify",
     }
@@ -280,7 +279,6 @@ def test_gateway_crds_is_omitted_without_a_configured_provider():
 
     assert [operation.id for operation in build_operations(plan)] == [
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.verify",
     ]
@@ -561,7 +559,6 @@ def test_all_operations_are_returned_in_dependency_order():
         "images.namespace",
         "images.prepull",
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.verify",
     ]
@@ -616,7 +613,6 @@ def test_operations_are_returned_in_dependency_order():
         "gateway.ipp",
         "gateway.exposure",
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.verify",
     ]
@@ -2474,13 +2470,52 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
     assert ("create", "", "pods", "portforward", "namespace", LENS_NAMESPACE) in verify_checks
     assert verify.depends_on == (
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.accelerator.intel_gpu",
         "monitoring.accelerator.intel_gpu.monitor",
         "monitoring.accelerator.nvidia_gpu",
         "monitoring.accelerator.nvidia_gpu.monitor",
     )
+
+
+@pytest.mark.parametrize(
+    "monitoring",
+    [
+        {"mode": "managed", "namespace": "prometheus-a", "grafanaNamespace": "grafana-b"},
+        {
+            "mode": "existing",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+            "prometheusUrl": "http://10.0.0.5:9090",
+        },
+    ],
+)
+def test_monitoring_grafana_uses_its_own_namespace(monitoring):
+    plan = _plan(monitoring=monitoring)
+    operations = _by_id(build_operations(plan))
+
+    assert operations["monitoring.stack"].namespace == "prometheus-a"
+    grafana = operations["monitoring.grafana"]
+    assert grafana.namespace == "grafana-b"
+    assert grafana.apply.namespace == "grafana-b"
+    assert "GRAFANA_NS=grafana-b" in (grafana.apply.stdin or "")
+    assert "MONITORING_NS=prometheus-a" in (grafana.apply.stdin or "")
+    assert operations["monitoring.dashboards"].depends_on == ("monitoring.grafana",)
+    assert "monitoring.grafana" in operations["monitoring.verify"].depends_on
+
+
+def test_standalone_grafana_script_applies_a_configured_node_port():
+    plan = _plan(
+        monitoring={
+            "mode": "managed",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+            "grafanaNodePort": 31300,
+        }
+    )
+    grafana = _by_id(build_operations(plan))["monitoring.grafana"]
+
+    assert "  service:\n    type: NodePort\n    nodePort: 31300" in (grafana.apply.stdin or "")
 
 
 def test_monitoring_monitor_uses_detected_exporter_namespace(monkeypatch):

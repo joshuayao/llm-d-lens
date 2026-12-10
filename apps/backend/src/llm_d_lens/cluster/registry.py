@@ -1442,6 +1442,7 @@ def persist_discovered_monitoring_endpoints(
             "enabled": monitoring.enabled,
             "mode": monitoring.mode,
             "namespace": monitoring.namespace,
+            "grafanaNamespace": monitoring.grafana_namespace,
             "prometheusUrl": next_prom_url,
             "grafanaUrl": next_graf_url,
             "prometheusNodePort": next_prom_port,

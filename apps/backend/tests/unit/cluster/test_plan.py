@@ -1310,6 +1310,50 @@ clusters:
     assert len(invalidated_prom) == len(persisted_calls)
 
 
+def test_persist_discovered_monitoring_endpoints_keeps_a_separate_grafana_namespace(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import registry
+
+    persisted_calls: list[dict] = []
+
+    class FakeDao:
+        def update_monitoring_plan(self, cluster_id, monitoring_payload, *, invalidate_execution=False):
+            persisted_calls.append(dict(monitoring_payload))
+            return SimpleNamespace(id=cluster_id)
+
+    monkeypatch.setattr(registry, "_dao", lambda: FakeDao())
+    monkeypatch.setattr(registry, "read_kubeconfig", lambda _cid: "")
+    monkeypatch.setattr("llm_d_lens.cluster.service.invalidate_monitoring_cache", lambda _cid: None)
+    monkeypatch.setattr("llm_d_lens.monitoring.prometheus.invalidate_prometheus_endpoint_cache", lambda _cid: None)
+
+    plan = _normalized(
+        monitoring={
+            "mode": "managed",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+        }
+    )
+    cluster = registry.Cluster(
+        id=CLUSTER_ID,
+        name="c1",
+        description="",
+        created_at="2026-01-01T00:00:00Z",
+    )
+
+    registry.persist_discovered_monitoring_endpoints(
+        cluster,
+        plan,
+        prometheus_node_port=30090,
+        grafana_node_port=30300,
+        host="10.0.0.9",
+    )
+
+    assert persisted_calls
+    assert persisted_calls[-1]["namespace"] == "prometheus-a"
+    assert persisted_calls[-1]["grafanaNamespace"] == "grafana-b"
+
+
 def test_persist_discovered_monitoring_endpoints_clears_stale_auto_url_on_port_collision(monkeypatch):
     from types import SimpleNamespace
 

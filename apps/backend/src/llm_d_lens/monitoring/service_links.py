@@ -790,6 +790,42 @@ def _configured_cluster_monitoring_namespace(
     return default
 
 
+def resolve_grafana_namespace(cluster_id: str | None, *, fallback: str) -> str:
+    """Resolve the Grafana namespace independently of the Prometheus namespace.
+
+    Detection records where the reusable Grafana lives; before detection runs,
+    the stored plan's ``monitoring.grafanaNamespace`` is authoritative. Only when
+    neither is known does the caller's fallback (usually the Prometheus
+    namespace) apply.
+    """
+    default = str(fallback or "").strip()
+    if not cluster_id:
+        return default
+    try:
+        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        locations = authoritative_locations(ClusterDao().get_component_detections(cluster_id))
+        entry = locations.get("monitoring.grafana") or {}
+        detected = str(entry.get("namespace") or "").strip()
+        if detected and _is_valid_dns1123_label(detected):
+            return detected
+    except Exception:  # noqa: BLE001 - detection metadata is optional
+        logger.debug("Could not read Grafana detection for %s", cluster_id, exc_info=True)
+    try:
+        from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+        cluster = registry.get_cluster(cluster_id)
+        if cluster is not None:
+            plan, _plan_hash = _load_cluster_plan_preserving_monitoring(cluster)
+            configured = str(getattr(getattr(plan, "monitoring", None), "grafana_namespace", "") or "").strip()
+            if configured and _is_valid_dns1123_label(configured):
+                return configured
+    except Exception:  # noqa: BLE001 - the plan is optional for this lookup
+        logger.debug("Could not read the Grafana plan setting for %s", cluster_id, exc_info=True)
+    return default
+
+
 def sync_cluster_monitoring_namespace(
     cluster_id: str | None,
     namespace: str,
@@ -1196,6 +1232,20 @@ def _parse_marker_node_port(raw: Any) -> int | None:
     return port if _MARKER_NODE_PORT_MIN <= port <= _MARKER_NODE_PORT_MAX else None
 
 
+def _marker_service_reference(data: Mapping[str, Any], prefix: str) -> dict[str, Any] | None:
+    """A Service reference an administrator marker recorded, when valid."""
+    service = str(data.get(f"{prefix}Service") or "").strip()
+    namespace = str(data.get(f"{prefix}ServiceNamespace") or "").strip()
+    raw_port = str(data.get(f"{prefix}ServicePort") or "").strip()
+    if not service or not _is_valid_dns1123_label(namespace):
+        return None
+    return {
+        "namespace": namespace,
+        "service": service,
+        "port": int(raw_port) if raw_port.isdigit() else None,
+    }
+
+
 def _parse_marker_host(raw: Any) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -1287,6 +1337,15 @@ async def read_and_persist_monitoring_marker(
                 prometheus_node_port=prom_port,
                 grafana_node_port=graf_port,
                 host=mon_host,
+            )
+            persisted = True
+        prometheus_service = _marker_service_reference(data, "prometheus")
+        grafana_service = _marker_service_reference(data, "grafana")
+        if prometheus_service is not None or grafana_service is not None:
+            registry.persist_monitoring_service_references(
+                cluster_id,
+                prometheus=prometheus_service,
+                grafana=grafana_service,
             )
             persisted = True
 

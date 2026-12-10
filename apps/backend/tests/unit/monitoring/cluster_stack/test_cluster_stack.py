@@ -1178,6 +1178,23 @@ fi
     assert "Grafana URL: http://[fd00::10]:31300" in proc_v6.stdout
 
 
+def test_nodeport_discovery_snippet_uses_a_separate_grafana_namespace():
+    from llm_d_lens.monitoring.cluster_stack.service import render_nodeport_discovery_snippet
+
+    snippet = render_nodeport_discovery_snippet(
+        monitoring_namespace="prometheus-a",
+        grafana_namespace="grafana-b",
+        emit_marker_vars=True,
+    )
+    joined = "\n".join(snippet)
+    assert "_MON_NS=prometheus-a" in joined
+    assert "_GRAF_NS=grafana-b" in joined
+    assert '_GRAFANA_SVC="$(kubectl get svc -n "$_GRAF_NS"' in joined
+    assert 'MONITORING_GRAFANA_SERVICE_NAMESPACE="$_GRAF_NS"' in joined
+    wrapped = "\n".join(["#!/usr/bin/env bash", "set -euo pipefail", *snippet])
+    _assert_bash_syntax(wrapped)
+
+
 def test_nodeport_discovery_snippet_picks_sprocean_prometheus_not_alertmanager(tmp_path: Path):
     from llm_d_lens.monitoring.cluster_stack.service import render_nodeport_discovery_snippet
 
@@ -4212,6 +4229,13 @@ def test_render_grafana_script_reuses_existing_or_installs_standalone():
     assert "prometheus:\n  enabled: false" in script
     assert "operated-prometheus=true" in script
     assert 'name=="web"' in script
+
+    with_port = stack_service.render_grafana_script(
+        namespace="grafana",
+        monitoring_namespace="monitoring",
+        grafana_node_port=31300,
+    )
+    assert "  service:\n    type: NodePort\n    nodePort: 31300" in with_port
 
 
 def test_monitoring_stack_values_can_disable_grafana_for_a_separate_grafana():

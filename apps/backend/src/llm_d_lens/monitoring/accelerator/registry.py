@@ -95,7 +95,10 @@ def _resolve_monitoring_labels(
 
 def _dashboard_placement(cluster_id: str | None, monitoring_namespace: str):
     """Resolve Grafana dashboard placement for ``cluster_id``."""
-    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement  # noqa: PLC0415
+    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+        grafana_dashboard_placement,
+        resolve_grafana_namespace,
+    )
 
     lens_namespace: str | None = None
     if cluster_id:
@@ -108,7 +111,7 @@ def _dashboard_placement(cluster_id: str | None, monitoring_namespace: str):
             lens_namespace = None
     return grafana_dashboard_placement(
         cluster_id,
-        default_namespace=monitoring_namespace,
+        default_namespace=resolve_grafana_namespace(cluster_id, fallback=monitoring_namespace),
         lens_namespace=lens_namespace,
     )
 

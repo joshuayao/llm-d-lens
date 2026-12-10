@@ -43,6 +43,7 @@ from llm_d_lens.monitoring.service_links import (
     read_and_persist_monitoring_marker,
     redact_monitoring_error,
     resolve_direct_monitoring_links,
+    resolve_grafana_namespace,
 )
 from llm_d_lens.monitoring.service_links import (
     service_name as _service_name,
@@ -121,7 +122,7 @@ def _resolve_dashboard_placement(cluster_id: str | None, monitoring_namespace: s
             lens_namespace = None
     return grafana_dashboard_placement(
         cluster_id,
-        default_namespace=monitoring_namespace,
+        default_namespace=resolve_grafana_namespace(cluster_id, fallback=monitoring_namespace),
         lens_namespace=lens_namespace,
     )
 
