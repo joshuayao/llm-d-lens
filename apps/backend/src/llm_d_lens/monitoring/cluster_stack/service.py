@@ -51,10 +51,12 @@ from llm_d_lens.monitoring.service_links import (
     grafana_dashboard_placement,
     invalidate_monitoring_access_cache,
     monitoring_marker_name,
+    monitoring_service_reference,
     probe_monitoring_access,
     read_and_persist_monitoring_marker,
     redact_monitoring_error,
     resolve_direct_monitoring_links,
+    resolve_grafana_namespace,
     resolve_monitoring_marker_namespace,
     sync_cluster_monitoring_namespace,
 )
@@ -1368,6 +1370,47 @@ _PROMETHEUS_PORT = 9090
 _GRAFANA_PORT = 80
 
 
+async def _grafana_reference_link(cluster_id: str | None) -> ObservabilityLink | None:
+    """Build a Grafana link from the recorded Service, including a port-forward."""
+    if not cluster_id:
+        return None
+    reference = monitoring_service_reference(cluster_id, "grafana")
+    if reference is None:
+        return None
+    namespace = str(reference["namespace"])
+    service = str(reference["service"])
+    port = int(reference.get("port") or _GRAFANA_PORT)
+    try:
+        local_port = (
+            await ensure_port_forward(
+                namespace,
+                service,
+                port,
+                address="0.0.0.0",  # noqa: S104 - browser dashboard links target the Lens host
+                cluster_id=cluster_id,
+            )
+        ).local_port
+    except (PortForwardError, FileNotFoundError, TimeoutError, OSError) as error:
+        return ObservabilityLink(
+            kind="grafana",
+            label="Grafana",
+            available=False,
+            service=service,
+            namespace=namespace,
+            port=port,
+            message=redact_monitoring_error(str(error)),
+        )
+    return ObservabilityLink(
+        kind="grafana",
+        label="Grafana",
+        available=True,
+        service=service,
+        namespace=namespace,
+        port=port,
+        local_port=local_port,
+    )
+
+
 async def get_links(namespace: str | None = None, *, cluster_id: str | None = None) -> ClusterStackLinksResponse:
     """Discover Prometheus/Grafana in the Cluster infrastructure stack via direct URLs or tunnels."""
     namespace = _resolve_monitoring_namespace(namespace, cluster_id)
@@ -1414,7 +1457,10 @@ async def get_links(namespace: str | None = None, *, cluster_id: str | None = No
                     )
                 ),
             )
-            graf_link = direct_graf or ObservabilityLink(
+            graf_link = direct_graf
+            if graf_link is None:
+                graf_link = await _grafana_reference_link(cluster_id)
+            graf_link = graf_link or ObservabilityLink(
                 kind="grafana",
                 label="Grafana",
                 available=False,
@@ -1422,8 +1468,9 @@ async def get_links(namespace: str | None = None, *, cluster_id: str | None = No
                     access.error
                     if not access.reachable and access.error
                     else (
-                        "Grafana URL is not configured. Configure external monitoring URLs via Edit cluster "
-                        "on the Clusters page, or run the Orchestration administrator setup script in Observability."
+                        "Grafana URL is not configured and no Grafana Service reference is available. "
+                        "Configure external monitoring URLs via Edit cluster on the Clusters page, or run the "
+                        "Orchestration administrator setup script in Observability."
                     )
                 ),
             )
@@ -1433,9 +1480,17 @@ async def get_links(namespace: str | None = None, *, cluster_id: str | None = No
     result = await scoped.run(["kubectl", "get", "services", "-n", namespace, "-o", "json"])
     services = json.loads(result.stdout or "{}").get("items", []) if result.returncode == 0 else []
 
+    grafana_direct = direct_graf
+    if (
+        grafana_direct is None
+        and cluster_id is not None
+        and resolve_grafana_namespace(cluster_id, fallback=namespace) != namespace
+    ):
+        grafana_direct = await _grafana_reference_link(cluster_id)
+
     targets = (
         ("prometheus", lambda name: name.endswith("-prometheus"), "Prometheus", _PROMETHEUS_PORT, direct_prom),
-        ("grafana", lambda name: name.endswith("-grafana"), "Grafana", _GRAFANA_PORT, direct_graf),
+        ("grafana", lambda name: name.endswith("-grafana"), "Grafana", _GRAFANA_PORT, grafana_direct),
     )
     links: list[ObservabilityLink] = []
     for kind, predicate, label, default_port, direct_link in targets:
@@ -1898,17 +1953,21 @@ def render_grafana_script(
     Only Grafana is enabled (Prometheus, Alertmanager, the operator and the
     exporters are disabled), so the existing chart source/version and offline
     mirrors keep working. The Prometheus datasource URL is discovered from the
-    reused stack's Service by prometheus-operator labels at runtime. A
-    configured Grafana NodePort is applied through the chart's Service values.
+    reused stack's Service by prometheus-operator labels at runtime. The
+    standalone Service is always exposed as a NodePort so the edit identity can
+    reach it without port-forward RBAC; a configured port pins the nodePort, and
+    otherwise Kubernetes assigns one. An existing Grafana Deployment is reused
+    unchanged, so a pre-existing separate-namespace ClusterIP install keeps its
+    Service and readiness relies on the port-forward probe.
     """
     grafana_ns = validate_namespace(namespace)
     mon_ns = validate_namespace(monitoring_namespace)
     rel_name = validate_namespace(release)
     label = dashboard_label or "grafana_dashboard"
     graf_node_port = _validate_node_port(grafana_node_port, "grafana_node_port")
-    grafana_service_values = (
-        ["  service:", "    type: NodePort", f"    nodePort: {graf_node_port}"] if graf_node_port is not None else []
-    )
+    grafana_service_values = ["  service:", "    type: NodePort"]
+    if graf_node_port is not None:
+        grafana_service_values.append(f"    nodePort: {graf_node_port}")
     return (
         "\n".join(
             [

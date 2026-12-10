@@ -1221,10 +1221,31 @@ A Lens-installed standalone Grafana uses the same pinned
 `kube-prometheus-stack` chart with only its Grafana subchart enabled
 (Prometheus, Alertmanager, operator and exporters disabled), so the pinned chart
 and offline mirrors keep working; its datasource points at the discovered
-Prometheus Service. Reused stacks are never deleted: cluster deletion only
-uninstalls and removes Lens-created resources. A Lens-created separate namespace
-is deleted only under the namespace-deletion option and only when
-`createdByLens` is recorded.
+Prometheus Service. The standalone Grafana Service is always exposed as a
+NodePort: a configured `monitoring.grafanaNodePort` pins the port, otherwise
+Kubernetes assigns one. An existing Grafana Deployment is reused unchanged, so a
+pre-existing separate-namespace ClusterIP install keeps its Service and relies
+on the port-forward readiness probe. Reused stacks are never deleted: cluster
+deletion only uninstalls and removes Lens-created resources. A Lens-created
+separate namespace is deleted only under the namespace-deletion option and only
+when `createdByLens` is recorded.
+
+Grafana readiness probes the configured `grafanaUrl` first, then the recorded
+`monitoringServiceRefs.grafana` over a port-forward when the URL is unset or
+stale. Diagnostic codes are: `GRAFANA_SERVICE_REFERENCE` (no URL and probing not
+attempted), `GRAFANA_PORT_FORWARD_FORBIDDEN` (the edit identity may not open the
+tunnel), `GRAFANA_PORT_FORWARD_UNAVAILABLE` (the Service/pod is gone or the
+tunnel could not be opened for another reason), `GRAFANA_PORT_FORWARD_UNREACHABLE`
+(the tunnel opened but Grafana did not answer), `GRAFANA_PROBE_TIMEOUT` (the
+bounded probe did not finish), and `GRAFANA_UNREACHABLE` (the configured URL is
+unreachable and no Service reference is available). `GRAFANA_SERVICE_REFERENCE`
+and `GRAFANA_PORT_FORWARD_FORBIDDEN` report `unknown` and do **not** degrade the
+aggregate: the component is installed but Lens cannot positively prove its data
+path from this identity. `GRAFANA_PORT_FORWARD_UNAVAILABLE`,
+`GRAFANA_PORT_FORWARD_UNREACHABLE`, `GRAFANA_PROBE_TIMEOUT`, and
+`GRAFANA_UNREACHABLE` are negative evidence and degrade. An identity that cannot
+port-forward therefore sees `unknown`, not `degraded`. Failed probes are cached
+briefly (10 s) to keep the 5 s status poll from repeatedly spawning `kubectl`.
 
 #### Reusing a monitoring stack
 

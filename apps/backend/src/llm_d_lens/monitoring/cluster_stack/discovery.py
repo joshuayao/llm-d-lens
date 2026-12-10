@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -34,6 +35,13 @@ from .models import (
 )
 
 _RELEASE_NOT_FOUND = ("release: not found", "release not found")
+#: Health probes are cheap; a down target must not hold the status request.
+_GRAFANA_HEALTH_TIMEOUT_SECONDS = 2.0
+#: Bound the whole Service probe so a hung tunnel cannot hold /status.
+_GRAFANA_PROBE_TIMEOUT_SECONDS = 7.0
+#: Avoid spawning kubectl port-forward on every status poll after a failed probe.
+_GRAFANA_REF_NEGATIVE_TTL_SECONDS = 10.0
+_GRAFANA_REF_CACHE: dict[tuple[str, str, str, int, bool], tuple[float, ClusterStackComponent]] = {}
 
 
 def _json(result: CommandResult, default: Any) -> Any:
@@ -834,15 +842,197 @@ def _unknown_component(name: str, *, kind: Literal["workload", "configmap"] = "w
     return ClusterStackComponent(name=name, status="unknown", kind=kind, source="none")
 
 
+def invalidate_grafana_probe_cache(cluster_id: str | None = None) -> None:
+    """Drop cached Grafana Service probe outcomes for one cluster or all clusters."""
+    if cluster_id is None:
+        _GRAFANA_REF_CACHE.clear()
+        return
+    for key in [key for key in _GRAFANA_REF_CACHE if key[0] == cluster_id]:
+        _GRAFANA_REF_CACHE.pop(key, None)
+
+
+def _grafana_ref_cache_get(key: tuple[str, str, str, int, bool]) -> ClusterStackComponent | None:
+    entry = _GRAFANA_REF_CACHE.get(key)
+    if entry is None:
+        return None
+    component, expires_at = entry
+    if expires_at <= time.monotonic():
+        _GRAFANA_REF_CACHE.pop(key, None)
+        return None
+    return component.model_copy(deep=True)
+
+
+def _grafana_ref_cache_negative(key: tuple[str, str, str, int, bool], component: ClusterStackComponent) -> None:
+    if component.status == "ready":
+        _GRAFANA_REF_CACHE.pop(key, None)
+        return
+    _GRAFANA_REF_CACHE[key] = (component.model_copy(deep=True), time.monotonic() + _GRAFANA_REF_NEGATIVE_TTL_SECONDS)
+
+
+async def _probe_grafana_service_reference(
+    cluster_id: str,
+    *,
+    allow_port_forward: bool,
+) -> ClusterStackComponent | None:
+    """Probe a recorded Grafana Service, distinguishing forbidden from failed."""
+    from llm_d_lens.infrastructure.kubernetes import PortForwardError, ensure_port_forward  # noqa: PLC0415
+    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+        is_forbidden_error,
+        monitoring_service_reference,
+        redact_monitoring_error,
+    )
+
+    service_ref = monitoring_service_reference(cluster_id, "grafana")
+    if service_ref is None:
+        return None
+    namespace = str(service_ref["namespace"])
+    service = str(service_ref["service"])
+    port = int(service_ref.get("port") or 80)
+    target = f"{namespace}/{service}:{port}"
+    cache_key = (cluster_id, namespace, service, port, allow_port_forward)
+    cached = _grafana_ref_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    if not allow_port_forward:
+        component = ClusterStackComponent(
+            name="grafana",
+            status="unknown",
+            source="cluster",
+            diagnostics=[
+                ComponentDiagnostic(
+                    severity="info",
+                    code="GRAFANA_SERVICE_REFERENCE",
+                    message=(
+                        f"Grafana Service {target} is recorded, but no URL is configured and "
+                        "port-forward probing is unavailable in this mode."
+                    ),
+                )
+            ],
+        )
+        _grafana_ref_cache_negative(cache_key, component)
+        return component
+
+    async def probe() -> bool:
+        forward = await ensure_port_forward(namespace, service, port, cluster_id=cluster_id)
+        return await check_http_endpoint_reachable(
+            f"http://127.0.0.1:{forward.local_port}",
+            timeout=_GRAFANA_HEALTH_TIMEOUT_SECONDS,
+        )
+
+    try:
+        reachable = await asyncio.wait_for(probe(), timeout=_GRAFANA_PROBE_TIMEOUT_SECONDS)
+    except TimeoutError:
+        component = ClusterStackComponent(
+            name="grafana",
+            status="degraded",
+            ready=0,
+            desired=1,
+            source="cluster",
+            diagnostics=[
+                ComponentDiagnostic(
+                    severity="warning",
+                    code="GRAFANA_PROBE_TIMEOUT",
+                    message=f"Grafana Service {target} did not answer before the readiness probe timed out.",
+                )
+            ],
+        )
+        _grafana_ref_cache_negative(cache_key, component)
+        return component
+    except (PortForwardError, FileNotFoundError, OSError) as error:
+        message = redact_monitoring_error(str(error))
+        if is_forbidden_error(message):
+            component = ClusterStackComponent(
+                name="grafana",
+                status="unknown",
+                source="cluster",
+                diagnostics=[
+                    ComponentDiagnostic(
+                        severity="info",
+                        code="GRAFANA_PORT_FORWARD_FORBIDDEN",
+                        message=(
+                            f"Grafana Service {target} is recorded, but the edit identity may not open a port-forward: "
+                            f"{message}"
+                        ),
+                    )
+                ],
+            )
+        else:
+            component = ClusterStackComponent(
+                name="grafana",
+                status="degraded",
+                ready=0,
+                desired=1,
+                source="cluster",
+                diagnostics=[
+                    ComponentDiagnostic(
+                        severity="warning",
+                        code="GRAFANA_PORT_FORWARD_UNAVAILABLE",
+                        message=f"Grafana Service {target} could not be reached through a port-forward: {message}",
+                    )
+                ],
+            )
+        _grafana_ref_cache_negative(cache_key, component)
+        return component
+    if reachable:
+        _GRAFANA_REF_CACHE.pop(cache_key, None)
+        return ClusterStackComponent(
+            name="grafana",
+            status="ready",
+            ready=1,
+            desired=1,
+            source="cluster",
+            diagnostics=[
+                ComponentDiagnostic(
+                    severity="info",
+                    code="GRAFANA_SERVICE_PORT_FORWARD",
+                    message=f"Grafana Service {target} is reachable through a Lens port-forward.",
+                )
+            ],
+        )
+    component = ClusterStackComponent(
+        name="grafana",
+        status="degraded",
+        ready=0,
+        desired=1,
+        source="cluster",
+        diagnostics=[
+            ComponentDiagnostic(
+                severity="warning",
+                code="GRAFANA_PORT_FORWARD_UNREACHABLE",
+                message=f"Grafana Service {target} was found but did not answer through a Lens port-forward.",
+            )
+        ],
+    )
+    _grafana_ref_cache_negative(cache_key, component)
+    return component
+
+
 async def _probe_grafana_component(
     grafana_url: str | None,
     monitoring_mode: Literal["managed", "existing"] | None,
+    *,
+    cluster_id: str | None = None,
+    allow_port_forward: bool = False,
 ) -> ClusterStackComponent:
+    """Probe Grafana from a URL, then from its recorded Service.
+
+    ``ready`` requires positive evidence (URL answer or a successful probe over
+    a port-forward). A recorded Service that cannot be probed because the mode
+    forbids port-forwarding, or because RBAC denies it, is ``unknown`` and does
+    not degrade the aggregate. A probe that ran and failed (tunnel unavailable
+    or Grafana did not answer) is ``degraded``.
+    """
     cleaned = grafana_url.strip() if isinstance(grafana_url, str) else ""
     if cleaned:
         reachable = await check_http_endpoint_reachable(cleaned)
         if reachable:
             return ClusterStackComponent(name="grafana", status="ready", ready=1, desired=1, source="cluster")
+    if cluster_id:
+        component = await _probe_grafana_service_reference(cluster_id, allow_port_forward=allow_port_forward)
+        if component is not None:
+            return component
+    if cleaned:
         return ClusterStackComponent(
             name="grafana",
             status="degraded",
@@ -927,7 +1117,12 @@ async def discover_cluster_stack_via_http(
         use_cache=False,
     )
     if endpoint is None:
-        graf_comp = await _probe_grafana_component(graf_url, mon_mode)
+        graf_comp = await _probe_grafana_component(
+            graf_url,
+            mon_mode,
+            cluster_id=cluster_id,
+            allow_port_forward=allow_port_forward,
+        )
         prom_code = "PROMETHEUS_URL_INVALID" if prom_url else "PROMETHEUS_URL_UNSET"
         prom_msg = (
             "Configured Prometheus URL is invalid or blocked"
@@ -994,7 +1189,12 @@ async def discover_cluster_stack_via_http(
                     node_cpu_rows,
                     *accel_results,
                 ) = await asyncio.gather(
-                    _probe_grafana_component(graf_url, mon_mode),
+                    _probe_grafana_component(
+                        graf_url,
+                        mon_mode,
+                        cluster_id=cluster_id,
+                        allow_port_forward=allow_port_forward,
+                    ),
                     query_vector(client, "count(kube_node_info)"),
                     query_vector(client, "count(node_uname_info)"),
                     query_vector(client, "count(count by (instance) (node_cpu_seconds_total))"),
@@ -1097,7 +1297,19 @@ async def discover_cluster_stack_via_http(
                         ],
                     )
 
-                grafana_ok = graf_comp.status == "ready" or (mon_mode == "existing" and graf_url is None)
+                grafana_service_unknown = graf_comp.status == "unknown" and any(
+                    diagnostic.code
+                    in {
+                        "GRAFANA_SERVICE_REFERENCE",
+                        "GRAFANA_PORT_FORWARD_FORBIDDEN",
+                    }
+                    for diagnostic in graf_comp.diagnostics
+                )
+                grafana_ok = (
+                    graf_comp.status == "ready"
+                    or (mon_mode == "existing" and graf_url is None)
+                    or grafana_service_unknown
+                )
                 all_core_ok = grafana_ok and kube_state_comp.status == "ready" and node_exp_comp.status == "ready"
                 status = "ready" if all_core_ok else "degraded"
                 message = (
@@ -1131,7 +1343,12 @@ async def discover_cluster_stack_via_http(
                     grafana_node_port=graf_np,
                 )
 
-    graf_comp = await _probe_grafana_component(graf_url, mon_mode)
+    graf_comp = await _probe_grafana_component(
+        graf_url,
+        mon_mode,
+        cluster_id=cluster_id,
+        allow_port_forward=allow_port_forward,
+    )
     prom_comp = ClusterStackComponent(
         name="prometheus",
         status="degraded",

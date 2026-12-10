@@ -18,6 +18,15 @@ from llm_d_lens.monitoring.cluster_stack.models import ClusterStackInstallReques
 from llm_d_lens.monitoring.cluster_stack.service import validate_namespace
 
 
+@pytest.fixture(autouse=True)
+def _clear_grafana_probe_cache():
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+
+    stack_discovery.invalidate_grafana_probe_cache()
+    yield
+    stack_discovery.invalidate_grafana_probe_cache()
+
+
 def _result(argv: list[str], stdout: str = "", stderr: str = "", returncode: int = 0) -> CommandResult:
     return CommandResult(tuple(argv), returncode, stdout, stderr)
 
@@ -841,6 +850,60 @@ async def test_cluster_links_non_admin_reports_prometheus_port_forward(monkeypat
     assert links["prometheus"].available is True
     assert links["prometheus"].local_port == 18081
     assert links["prometheus"].namespace == "monitoring"
+
+
+@pytest.mark.asyncio
+async def test_cluster_links_non_admin_uses_the_recorded_grafana_service(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring import prometheus as prom_mod
+    from llm_d_lens.monitoring.cluster_stack import service as cluster_service
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    monkeypatch.setattr(cluster_service, "resolve_direct_monitoring_links", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(
+        cluster_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(
+                reachable=True,
+                access_mode="non_admin",
+                can_manage=False,
+            )
+        ),
+    )
+
+    async def fake_resolve(*_args, **_kwargs):
+        return prom_mod.PrometheusEndpoint(
+            base_url="http://127.0.0.1:18081",
+            source="port_forward",
+            namespace="monitoring",
+            local_port=18081,
+        )
+
+    monkeypatch.setattr(prom_mod, "resolve_prometheus_endpoint", fake_resolve)
+    monkeypatch.setattr(
+        cluster_service,
+        "monitoring_service_reference",
+        lambda _cid, kind: (
+            {"namespace": "grafana-b", "service": "lens-grafana", "port": 80} if kind == "grafana" else None
+        ),
+    )
+
+    async def fake_forward(namespace, service, port, **kwargs):
+        assert kwargs["address"] == "0.0.0.0"  # noqa: S104 - asserted browser link address
+        return SimpleNamespace(local_port=18082)
+
+    monkeypatch.setattr(cluster_service, "ensure_port_forward", fake_forward)
+
+    response = await cluster_service.get_links("monitoring", cluster_id="c-edit")
+    grafana = {link.kind: link for link in response.links}["grafana"]
+
+    assert grafana.available is True
+    assert grafana.namespace == "grafana-b"
+    assert grafana.service == "lens-grafana"
+    assert grafana.port == 80
+    assert grafana.local_port == 18082
 
 
 @pytest.mark.asyncio
@@ -1929,6 +1992,289 @@ async def test_discover_cluster_stack_non_admin_and_existing_grafana_optional(mo
     assert managed_status.status == "degraded"
     assert {c.name: c for c in managed_status.components}["grafana"].diagnostics[0].code == "GRAFANA_URL_UNSET"
     del prom_mod
+
+
+@pytest.mark.asyncio
+async def test_http_discovery_uses_a_grafana_service_reference_without_a_url(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+    from llm_d_lens.monitoring import service_links
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+    from llm_d_lens.monitoring.prometheus import PrometheusEndpoint
+
+    async def fake_resolve(_cid, *, allow_port_forward=False, use_cache=True):
+        del allow_port_forward, use_cache
+        return PrometheusEndpoint(
+            base_url="http://10.0.0.10:30900",
+            source="explicit_url",
+            namespace="llm-d-monitoring",
+        )
+
+    @asynccontextmanager
+    async def fake_client(*_args, **_kwargs):
+        yield object()
+
+    async def fake_query(*_args, **_kwargs):
+        return [{"value": [0, "2"]}]
+
+    async def fake_health(*_args, **_kwargs):
+        return True
+
+    forward_calls: list[tuple[str, str, int, str | None]] = []
+
+    async def fake_forward(namespace, service, port, *, cluster_id=None):
+        forward_calls.append((namespace, service, port, cluster_id))
+        return SimpleNamespace(local_port=43211)
+
+    monkeypatch.setattr(stack_discovery, "resolve_prometheus_endpoint", fake_resolve)
+    monkeypatch.setattr(stack_discovery, "create_prometheus_client", fake_client)
+    monkeypatch.setattr(stack_discovery, "query_vector", fake_query)
+    monkeypatch.setattr(stack_discovery, "check_prometheus_health", fake_health)
+    monkeypatch.setattr(stack_discovery.hardware_registry, "all_profiles", lambda: [])
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda _cid, kind: (
+            {"namespace": "grafana-b", "service": "lens-grafana", "port": 80} if kind == "grafana" else None
+        ),
+    )
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", fake_forward)
+
+    async def grafana_reachable(url, **_kwargs):
+        return url.startswith("http://127.0.0.1:")
+
+    monkeypatch.setattr(stack_discovery, "check_http_endpoint_reachable", grafana_reachable)
+
+    probed = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-ref",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert probed.status == "ready"
+    grafana = {component.name: component for component in probed.components}["grafana"]
+    assert grafana.status == "ready"
+    assert grafana.diagnostics[0].code == "GRAFANA_SERVICE_PORT_FORWARD"
+    assert forward_calls == [("grafana-b", "lens-grafana", 80, "c-grafana-ref")]
+
+    # Without port-forward permission the Service reference is still evidence of
+    # an install; report unknown (not missing) so the aggregate stays ready.
+    probed_without_forward = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-ref",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=False,
+    )
+    assert probed_without_forward.status == "ready"
+    grafana = {component.name: component for component in probed_without_forward.components}["grafana"]
+    assert grafana.status == "unknown"
+    assert grafana.diagnostics[0].code == "GRAFANA_SERVICE_REFERENCE"
+
+    # A stale URL must not hide a healthy recorded Service.
+    stale_url = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-ref",
+        settings={
+            "monitoring_mode": "managed",
+            "prometheus_url": "http://10.0.0.10:30900",
+            "grafana_url": "http://stale-grafana.example.test",
+        },
+        allow_port_forward=True,
+    )
+    assert stale_url.status == "ready"
+    grafana = {component.name: component for component in stale_url.components}["grafana"]
+    assert grafana.status == "ready"
+    assert grafana.diagnostics[0].code == "GRAFANA_SERVICE_PORT_FORWARD"
+
+
+@pytest.mark.asyncio
+async def test_http_discovery_grafana_service_probe_failures_are_accurate(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+    from llm_d_lens.monitoring import service_links
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+    from llm_d_lens.monitoring.prometheus import PrometheusEndpoint
+
+    async def fake_resolve(_cid, *, allow_port_forward=False, use_cache=True):
+        del allow_port_forward, use_cache
+        return PrometheusEndpoint(
+            base_url="http://10.0.0.10:30900",
+            source="explicit_url",
+            namespace="llm-d-monitoring",
+        )
+
+    @asynccontextmanager
+    async def fake_client(*_args, **_kwargs):
+        yield object()
+
+    async def fake_query(*_args, **_kwargs):
+        return [{"value": [0, "2"]}]
+
+    async def fake_health(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(stack_discovery, "resolve_prometheus_endpoint", fake_resolve)
+    monkeypatch.setattr(stack_discovery, "create_prometheus_client", fake_client)
+    monkeypatch.setattr(stack_discovery, "query_vector", fake_query)
+    monkeypatch.setattr(stack_discovery, "check_prometheus_health", fake_health)
+    monkeypatch.setattr(stack_discovery.hardware_registry, "all_profiles", lambda: [])
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda _cid, kind: (
+            {"namespace": "grafana-b", "service": "lens-grafana", "port": 80} if kind == "grafana" else None
+        ),
+    )
+
+    async def reachable(_url, **_kwargs):
+        return False
+
+    monkeypatch.setattr(stack_discovery, "check_http_endpoint_reachable", reachable)
+
+    async def fake_forward(*_args, **_kwargs):
+        return SimpleNamespace(local_port=43212)
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", fake_forward)
+    unreachable = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-unreachable",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert unreachable.status == "degraded"
+    grafana = {component.name: component for component in unreachable.components}["grafana"]
+    assert grafana.status == "degraded"
+    assert grafana.diagnostics[0].code == "GRAFANA_PORT_FORWARD_UNREACHABLE"
+
+    async def forbidden_forward(*_args, **_kwargs):
+        raise kubernetes_module.PortForwardError("Error from server (Forbidden): pods is forbidden")
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", forbidden_forward)
+    forbidden = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-forbidden",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert forbidden.status == "ready"
+    grafana = {component.name: component for component in forbidden.components}["grafana"]
+    assert grafana.status == "unknown"
+    assert grafana.diagnostics[0].code == "GRAFANA_PORT_FORWARD_FORBIDDEN"
+
+    async def unavailable_forward(*_args, **_kwargs):
+        raise kubernetes_module.PortForwardError("pods not found")
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", unavailable_forward)
+    unavailable = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-unavailable",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert unavailable.status == "degraded"
+    grafana = {component.name: component for component in unavailable.components}["grafana"]
+    assert grafana.status == "degraded"
+    assert grafana.diagnostics[0].code == "GRAFANA_PORT_FORWARD_UNAVAILABLE"
+
+    import asyncio
+
+    async def slow_forward(*_args, **_kwargs):
+        await asyncio.sleep(0.05)
+        return SimpleNamespace(local_port=43214)
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", slow_forward)
+    monkeypatch.setattr(stack_discovery, "_GRAFANA_PROBE_TIMEOUT_SECONDS", 0.01)
+    timed_out = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-timeout",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert timed_out.status == "degraded"
+    grafana = {component.name: component for component in timed_out.components}["grafana"]
+    assert grafana.status == "degraded"
+    assert grafana.diagnostics[0].code == "GRAFANA_PROBE_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_grafana_service_probe_negative_cache(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+    from llm_d_lens.monitoring import service_links
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+
+    forward_calls: list[tuple[str, str, int]] = []
+
+    async def fake_forward(namespace, service, port, **_kwargs):
+        forward_calls.append((namespace, service, port))
+        return SimpleNamespace(local_port=43213)
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", fake_forward)
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda _cid, kind: (
+            {"namespace": "grafana-b", "service": "lens-grafana", "port": 80} if kind == "grafana" else None
+        ),
+    )
+
+    reachable = {"value": False}
+
+    async def fake_reachable(_url, **_kwargs):
+        return reachable["value"]
+
+    monkeypatch.setattr(stack_discovery, "check_http_endpoint_reachable", fake_reachable)
+
+    first = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    second = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    assert first.status == second.status == "degraded"
+    assert len(forward_calls) == 1
+
+    cache_key = ("c-cache", "grafana-b", "lens-grafana", 80, True)
+    component, _expiry = stack_discovery._GRAFANA_REF_CACHE[cache_key]  # noqa: SLF001 - cache contract
+    stack_discovery._GRAFANA_REF_CACHE[cache_key] = (component, 0.0)  # noqa: SLF001 - force expiry
+    third = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    assert third.status == "degraded"
+    assert len(forward_calls) == 2
+
+    reachable["value"] = True
+    component, _expiry = stack_discovery._GRAFANA_REF_CACHE[cache_key]  # noqa: SLF001 - cache contract
+    stack_discovery._GRAFANA_REF_CACHE[cache_key] = (component, 0.0)  # noqa: SLF001 - force expiry
+    fourth = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    fifth = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    assert fourth.status == fifth.status == "ready"
+    # Success is never cached, so each poll re-probes a working tunnel.
+    assert len(forward_calls) == 4
 
 
 @pytest.mark.asyncio
@@ -4229,6 +4575,8 @@ def test_render_grafana_script_reuses_existing_or_installs_standalone():
     assert "prometheus:\n  enabled: false" in script
     assert "operated-prometheus=true" in script
     assert 'name=="web"' in script
+    assert "  service:\n    type: NodePort" in script
+    assert "    nodePort:" not in script
 
     with_port = stack_service.render_grafana_script(
         namespace="grafana",

@@ -1519,7 +1519,11 @@ def persist_monitoring_service_references(
     # A changed reference invalidates any endpoint cached from the previous
     # (possibly wrong) selection.
     from llm_d_lens.monitoring import prometheus as prom_mod  # noqa: PLC0415
+    from llm_d_lens.monitoring.cluster_stack.discovery import (  # noqa: PLC0415
+        invalidate_grafana_probe_cache,
+    )
 
+    invalidate_grafana_probe_cache(cluster_id)
     invalidate = getattr(prom_mod, "invalidate_prometheus_endpoint_cache", None)
     if callable(invalidate):
         invalidate(cluster_id)

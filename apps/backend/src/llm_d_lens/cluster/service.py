@@ -596,6 +596,11 @@ _RESTRICTED_CLUSTER_CACHE: dict[str, tuple[tuple[str, str], tuple[str, ...], flo
 
 def invalidate_monitoring_cache(cluster_id: str | None = None) -> None:
     """Clear cached monitoring stack and Prometheus port-forward state."""
+    from llm_d_lens.monitoring.cluster_stack.discovery import (  # noqa: PLC0415
+        invalidate_grafana_probe_cache,
+    )
+
+    invalidate_grafana_probe_cache(cluster_id)
     if cluster_id is None:
         _MONITORING_CACHE.clear()
         _PORT_CACHE.clear()

@@ -2677,31 +2677,58 @@ def _monitoring_verify_checks(
     monitoring_namespace: str,
     grafana_namespace: str,
 ) -> tuple[CheckRule, ...]:
-    """Checks ``monitoring.verify`` needs to resolve the Prometheus endpoint.
+    """Checks ``monitoring.verify`` needs to resolve Prometheus and Grafana.
 
     An explicit ``prometheusUrl`` is health-checked directly, so Lens touches no
-    namespace objects. Otherwise verify reads Services and opens a port-forward
-    to a ClusterIP Prometheus, which needs Service discovery plus pod
-    port-forward access in the monitoring namespace. A separate Grafana
-    namespace is read only to discover its Service.
+    Prometheus namespace objects. Otherwise verify reads Services and opens a
+    port-forward to a ClusterIP Prometheus, which needs Service discovery plus
+    pod port-forward access in the monitoring namespace. Grafana readiness may
+    tunnel when its URL is unset or stale: the Grafana namespace needs Service
+    discovery and port-forward access in that case even when it is the same
+    namespace as Prometheus and an explicit Prometheus URL is configured.
     """
     monitoring = plan.monitoring
-    if monitoring.prometheus_url:
-        return ()
-    checks: list[CheckRule] = [
-        *_ns_checks(("services", "pods"), api_group="", verbs=("get", "list"), namespace=monitoring_namespace),
-        CheckRule(
-            verb="create",
-            api_group="",
-            resource="pods",
-            subresource="portforward",
-            scope="namespace",
-            namespace=monitoring_namespace,
-        ),
-    ]
-    if grafana_namespace != monitoring_namespace:
-        checks.extend(_ns_checks(("services",), api_group="", verbs=("get", "list"), namespace=grafana_namespace))
-    return tuple(checks)
+    checks: list[CheckRule] = []
+    if not monitoring.prometheus_url:
+        checks.extend(
+            [
+                *_ns_checks(
+                    ("services", "pods"),
+                    api_group="",
+                    verbs=("get", "list"),
+                    namespace=monitoring_namespace,
+                ),
+                CheckRule(
+                    verb="create",
+                    api_group="",
+                    resource="pods",
+                    subresource="portforward",
+                    scope="namespace",
+                    namespace=monitoring_namespace,
+                ),
+            ]
+        )
+    if grafana_namespace != monitoring_namespace or not monitoring.grafana_url:
+        checks.extend(
+            [
+                *_ns_checks(
+                    ("services", "pods"),
+                    api_group="",
+                    verbs=("get", "list"),
+                    namespace=grafana_namespace,
+                ),
+                CheckRule(
+                    verb="create",
+                    api_group="",
+                    resource="pods",
+                    subresource="portforward",
+                    scope="namespace",
+                    namespace=grafana_namespace,
+                ),
+            ]
+        )
+    # The Prometheus and Grafana checks can overlap when both share a namespace.
+    return tuple(dict.fromkeys(checks))
 
 
 def _monitoring_dashboard_checks(

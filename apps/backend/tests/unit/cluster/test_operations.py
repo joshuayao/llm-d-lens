@@ -2509,12 +2509,16 @@ def test_monitoring_grafana_uses_its_own_namespace(monitoring):
 
 
 @pytest.mark.parametrize("prometheus_url", [None, "http://10.0.0.5:9090"])
-def test_monitoring_verify_grants_grafana_port_forward_in_its_own_namespace(prometheus_url):
+@pytest.mark.parametrize("grafana_url", [None, "http://10.0.0.6:3000"])
+@pytest.mark.parametrize("same_namespace", [True, False])
+def test_monitoring_verify_grants_readiness_probe_access(same_namespace, grafana_url, prometheus_url):
     monitoring = {
         "mode": "managed",
         "namespace": "prometheus-a",
-        "grafanaNamespace": "grafana-b",
+        "grafanaNamespace": "prometheus-a" if same_namespace else "grafana-b",
     }
+    if grafana_url is not None:
+        monitoring["grafanaUrl"] = grafana_url
     if prometheus_url is not None:
         monitoring["prometheusUrl"] = prometheus_url
     plan = _plan(monitoring=monitoring)
@@ -2524,11 +2528,22 @@ def test_monitoring_verify_grants_grafana_port_forward_in_its_own_namespace(prom
         (check.verb, check.api_group, check.resource, check.subresource, check.namespace)
         for check in verify.requirement.checks
     }
-    assert ("get", "", "pods", None, "grafana-b") in checks
-    assert ("list", "", "pods", None, "grafana-b") in checks
-    assert ("create", "", "pods", "portforward", "grafana-b") in checks
-    if prometheus_url is not None:
-        assert not any(namespace == "prometheus-a" for *_rest, namespace in checks)
+
+    def probe_triple(namespace):
+        return {
+            ("get", "", "services", None, namespace),
+            ("list", "", "services", None, namespace),
+            ("get", "", "pods", None, namespace),
+            ("list", "", "pods", None, namespace),
+            ("create", "", "pods", "portforward", namespace),
+        }
+
+    expected = set()
+    if prometheus_url is None:
+        expected |= probe_triple("prometheus-a")
+    if not same_namespace or grafana_url is None:
+        expected |= probe_triple("grafana-b" if not same_namespace else "prometheus-a")
+    assert checks == expected
 
 
 def test_monitoring_operator_rbac_grants_grafana_port_forward():

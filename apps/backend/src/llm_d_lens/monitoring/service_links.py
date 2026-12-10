@@ -826,6 +826,42 @@ def resolve_grafana_namespace(cluster_id: str | None, *, fallback: str) -> str:
     return default
 
 
+def monitoring_service_reference(
+    cluster_id: str | None,
+    kind: Literal["prometheus", "grafana"],
+) -> dict[str, Any] | None:
+    """Return a persisted Prometheus/Grafana Service reference, when valid.
+
+    The administrator marker records the Service coordinates so readiness can
+    probe a ClusterIP Grafana without assuming it shares the Prometheus
+    namespace.
+    """
+    if not cluster_id:
+        return None
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id)
+    except Exception:  # noqa: BLE001 - persistence is an optimisation, never a hard requirement
+        logger.debug("Could not read monitoring Service references for %s", cluster_id, exc_info=True)
+        return None
+    if not isinstance(stored, Mapping):
+        return None
+    refs = stored.get("monitoringServiceRefs")
+    if not isinstance(refs, Mapping):
+        return None
+    raw = refs.get(kind)
+    if not isinstance(raw, Mapping):
+        return None
+    namespace = str(raw.get("namespace") or "").strip()
+    service = str(raw.get("service") or "").strip()
+    if not _is_valid_dns1123_label(namespace) or not _is_valid_dns1123_label(service):
+        return None
+    raw_port = raw.get("port")
+    port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535 else None
+    return {"namespace": namespace, "service": service, "port": port}
+
+
 def sync_cluster_monitoring_namespace(
     cluster_id: str | None,
     namespace: str,

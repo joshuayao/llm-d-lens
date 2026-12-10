@@ -803,6 +803,66 @@ async def test_sync_cluster_monitoring_namespace_allow_overwrite_and_marker(monk
     assert len(updates) == 2
 
 
+def test_monitoring_cache_invalidation_clears_grafana_probe_cache(monkeypatch):
+    from llm_d_lens.cluster import service as cluster_service
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+
+    cache = stack_discovery._GRAFANA_REF_CACHE  # noqa: SLF001 - cache contract
+    cache.clear()
+    cache[("c1", "grafana-b", "lens-grafana", 80, True)] = (object(), 9999999999.0)  # type: ignore[assignment]
+    cache[("c2", "grafana-b", "lens-grafana", 80, True)] = (object(), 9999999999.0)  # type: ignore[assignment]
+
+    cluster_service.invalidate_monitoring_cache("c1")
+    assert ("c1", "grafana-b", "lens-grafana", 80, True) not in cache
+    assert ("c2", "grafana-b", "lens-grafana", 80, True) in cache
+
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.mutate_component_detections",
+        lambda _self, _cid, mutate: mutate({}),
+    )
+    monkeypatch.setattr(prometheus, "invalidate_prometheus_endpoint_cache", lambda _cid: None)
+    cluster_registry.persist_monitoring_service_references(
+        "c2",
+        grafana={"namespace": "grafana-b", "service": "lens-grafana", "port": 80},
+    )
+    assert not cache
+
+    cache[("c3", "grafana-b", "lens-grafana", 80, True)] = (object(), 9999999999.0)  # type: ignore[assignment]
+    cluster_service.invalidate_monitoring_cache(None)
+    assert not cache
+
+
+def test_monitoring_service_reference_validates_recorded_coordinates(monkeypatch):
+    from llm_d_lens.monitoring.service_links import monitoring_service_reference
+
+    stored = {
+        "monitoringServiceRefs": {
+            "grafana": {"namespace": "grafana-b", "service": "lens-grafana", "port": 80},
+        }
+    }
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: stored,
+    )
+
+    assert monitoring_service_reference("c-ref", "grafana") == {
+        "namespace": "grafana-b",
+        "service": "lens-grafana",
+        "port": 80,
+    }
+    assert monitoring_service_reference("c-ref", "prometheus") is None
+    assert monitoring_service_reference(None, "grafana") is None
+
+    stored["monitoringServiceRefs"]["grafana"] = {"namespace": "Bad_NS", "service": "lens-grafana", "port": 80}
+    assert monitoring_service_reference("c-ref", "grafana") is None
+    stored["monitoringServiceRefs"]["grafana"] = {"namespace": "grafana-b", "service": "lens-grafana", "port": "80"}
+    assert monitoring_service_reference("c-ref", "grafana") == {
+        "namespace": "grafana-b",
+        "service": "lens-grafana",
+        "port": None,
+    }
+
+
 def test_persist_monitoring_service_references_invalidates_endpoint_cache(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(prometheus, "invalidate_prometheus_endpoint_cache", lambda cluster_id: calls.append(cluster_id))
