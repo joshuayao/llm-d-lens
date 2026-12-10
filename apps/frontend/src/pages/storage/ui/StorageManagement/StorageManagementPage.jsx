@@ -15,6 +15,7 @@ import {
     deleteStorageVolume,
     getStorageResourceStatuses,
     listStorageVolumes,
+    performStorageModelScan,
 } from './storageManagementBackend';
 import { EmptyState } from '../../../../shared/ui/EmptyState';
 import { Button, RefreshButton } from '../../../../shared/ui/Button';
@@ -30,7 +31,6 @@ import { CreateStorageVolumeModal } from './CreateStorageVolumeModal';
 import { DeleteStorageVolumeModal } from './DeleteStorageVolumeModal';
 import { PermissionGate } from '../../../auth';
 import { PURPOSE_OPTIONS, STORAGE_KIND_OPTIONS, clusterOptions, kindLabel, purposeLabel, summarizeStatuses } from './storagePresentation';
-
 const SEARCH_DEBOUNCE_MS = 300;
 const DEFAULT_PAGE_SIZE = 10;
 const RESOURCE_STATUS_POLL_INTERVAL_MS = 5000;
@@ -70,6 +70,7 @@ export function StorageManagementPage({ initialClusterId = '', initialVolumeId =
     const pageSize = DEFAULT_PAGE_SIZE;
 
     const statusControllerRef = useRef(null);
+    const scanControllerRef = useRef(null);
     const focusedVolumeId = useRef('');
     const handledInitialAction = useRef(false);
     // Cluster choices come from the unfiltered list so narrowing by cluster
@@ -142,6 +143,8 @@ export function StorageManagementPage({ initialClusterId = '', initialVolumeId =
 
     useEffect(() => () => {
         statusControllerRef.current?.abort();
+        scanControllerRef.current?.abort();
+        scanControllerRef.current = null;
     }, []);
 
 
@@ -251,6 +254,27 @@ export function StorageManagementPage({ initialClusterId = '', initialVolumeId =
             setNotice('New nodes acknowledged');
         } finally {
             setMutatingId(null);
+        }
+    };
+
+    const handleScanModels = async (item) => {
+        scanControllerRef.current?.abort();
+        const controller = new AbortController();
+        scanControllerRef.current = controller;
+        setMutatingId(item.id);
+        try {
+            const notice = await performStorageModelScan(item, { signal: controller.signal });
+            if (!notice) return;
+            setNotice(notice);
+            await load({ quiet: true });
+        } catch (failure) {
+            if (failure?.name === 'AbortError') return;
+            setNotice(`Scan failed: ${failure?.message || 'request failed'}`);
+        } finally {
+            if (scanControllerRef.current === controller) {
+                scanControllerRef.current = null;
+                setMutatingId(null);
+            }
         }
     };
 
@@ -393,7 +417,7 @@ export function StorageManagementPage({ initialClusterId = '', initialVolumeId =
                         message={
                             hasFilters
                                 ? 'Adjust the search text, type or cluster filter to widen the results.'
-                                : 'Register a hostPath, NFS share or dynamic PVC that Deployments can mount as a model cache.'
+                                : 'Register a hostPath, NFS share or dynamic PVC that Deployments can mount as a model cache. Model scans look for weights under <path>/hub.'
                         }
                         action={
                             hasFilters ? (
@@ -415,6 +439,7 @@ export function StorageManagementPage({ initialClusterId = '', initialVolumeId =
                         mutatingId={mutatingId}
                         clusterNameById={clusterNameById}
                         onDelete={openDelete}
+                        onScan={handleScanModels}
                         selectedId={selectedResourceId}
                         onSelectRow={setSelectedResourceId}
                     />

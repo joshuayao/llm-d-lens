@@ -19,8 +19,9 @@ import os
 import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from llm_d_lens.infrastructure.kubernetes import list_resources, merge_tolerations, scoped_runner
 from llm_d_lens.infrastructure.process import CommandRunner
@@ -800,10 +801,47 @@ async def tail_logs(
 # of requiring the user to re-request each download from scratch.
 
 # The scan Job runs the shared downloader image, which a cold node may still
-# have to pull (observed ~1 min for `python:3.12-slim`), so this must tolerate
-# more than just the instant `ls`.
-_SCAN_TIMEOUT_SECONDS = 300
+# have to pull (a real cluster showed a 13m25s image-pull queue for
+# `python:3.12-slim`), so this must tolerate far more than just the instant
+# `ls`. Operators can raise/lower it with the env var below.
+_SCAN_TIMEOUT_ENV = "LENS_MODEL_CACHE_SCAN_TIMEOUT_SECONDS"
+_DEFAULT_SCAN_TIMEOUT_SECONDS = 900
 _SCAN_POLL_SECONDS = 2
+_SCAN_PENDING_LOG_INTERVAL_SECONDS = 30
+
+
+def _positive_environment(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _scan_timeout_seconds() -> float:
+    """How long to wait for a scan Job, overridable via ``_SCAN_TIMEOUT_ENV``."""
+    return float(_positive_environment(_SCAN_TIMEOUT_ENV, _DEFAULT_SCAN_TIMEOUT_SECONDS))
+
+
+# Kept as a module-level constant for callers that import the previous name.
+_SCAN_TIMEOUT_SECONDS = _scan_timeout_seconds()
+
+
+@dataclass(frozen=True)
+class NodeScanOutcome:
+    """Per-node result of a model-cache scan Job."""
+
+    node: str
+    status: Literal["ready", "timeout", "failed"]
+    message: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelScanResult:
+    """Model directories found on a volume plus the per-node scan outcomes."""
+
+    found: dict[str, list[str]]
+    nodes: tuple[NodeScanOutcome, ...] = ()
 
 
 def _scan_command() -> list[str]:
@@ -877,11 +915,113 @@ def _repo_id_from_scan_dirname(dirname: str) -> str | None:
     return f"{org}/{name}"
 
 
-async def _await_scan_job(job_name: str, *, volume: StorageVolume, cluster_id: str) -> str:
-    """Poll a scan Job until it succeeds/fails or ``_SCAN_TIMEOUT_SECONDS`` elapses."""
+async def _delete_scan_job(
+    job_name: str,
+    *,
+    volume: StorageVolume,
+    cluster_id: str,
+    wait: bool = False,
+) -> None:
+    """Best-effort removal of a scan Job.
+
+    ``wait=True`` waits for the deletion to finish so an immediate re-scan sees
+    no stale succeeded Job and runs a fresh one.
+    """
+    args = [
+        "kubectl",
+        "delete",
+        "job",
+        job_name,
+        "--namespace",
+        _pvc_namespace(volume),
+        "--ignore-not-found=true",
+    ]
+    if not wait:
+        args.append("--wait=false")
+    try:
+        await scoped_runner(cluster_id).run(args, timeout=30)
+    except Exception:  # noqa: BLE001 - cleanup must never mask the scan outcome
+        logger.info(
+            "event=model_cache_scan_job_cleanup_failed volume_id=%s job=%s",
+            volume.id,
+            job_name,
+            exc_info=True,
+        )
+
+
+async def _apply_scan_job(manifest: dict, *, volume: StorageVolume, cluster_id: str) -> None:
+    """Apply a scan Job, recreating it once if a leftover Job races the apply.
+
+    ``_apply_job`` deletes an existing Job with the same name first, but a
+    deletion that is still in flight can make the following apply fail with
+    ``AlreadyExists``. A re-scan must still work in that case.
+    """
+    try:
+        await _apply_job(manifest, cluster_id=cluster_id)
+        return
+    except ModelCacheJobError as error:
+        message = str(error).lower()
+        if "already exists" not in message and "alreadyexists" not in message:
+            raise
+    await _delete_scan_job(manifest["metadata"]["name"], volume=volume, cluster_id=cluster_id)
+    await _apply_job(manifest, cluster_id=cluster_id)
+
+
+async def _scan_pod_pending_hint(job_name: str, *, volume: StorageVolume, cluster_id: str) -> str | None:
+    """Describe why a scan Pod has not started yet (usually an image pull)."""
+    try:
+        pods = await list_resources(
+            "pods",
+            namespace=_pvc_namespace(volume),
+            selector=f"job-name={job_name}",
+            cluster_id=cluster_id,
+        )
+    except Exception:  # noqa: BLE001 - a missing pod hint must not fail the scan
+        return None
+    if not pods:
+        return "pod has not started yet"
+    for pod in pods:
+        status = pod.get("status") if isinstance(pod.get("status"), Mapping) else {}
+        phase = str(status.get("phase") or "")
+        if phase in {"Succeeded", "Running"}:
+            continue
+        if phase != "Pending":
+            continue
+        for container in status.get("containerStatuses") or []:
+            state = container.get("state") if isinstance(container, Mapping) else {}
+            waiting = state.get("waiting") if isinstance(state, Mapping) else {}
+            reason = str((waiting or {}).get("reason") or "")
+            if reason:
+                message = str((waiting or {}).get("message") or "")
+                suffix = f": {message[:200]}" if message else ""
+                return f"pod is Pending ({reason}){suffix}"
+        return "pod is Pending"
+    return None
+
+
+async def _find_scan_job(job_name: str, *, volume: StorageVolume, cluster_id: str) -> dict | None:
+    """Return the existing scan Job with ``job_name`` if Kubernetes still has it."""
+    found = await list_resources(
+        "jobs",
+        namespace=_pvc_namespace(volume),
+        selector=f"prism.ai/storage-volume-id={volume.id},prism.ai/model-cache-action=scan",
+        cluster_id=cluster_id,
+    )
+    return next((item for item in found if (item.get("metadata") or {}).get("name") == job_name), None)
+
+
+async def _await_scan_job(job_name: str, *, volume: StorageVolume, cluster_id: str) -> tuple[str, str | None]:
+    """Poll a scan Job until it succeeds or fails, or the configured timeout.
+
+    Returns ``(status, detail)`` where ``detail`` is the failure message or the
+    last observed Pending/image-pull reason on timeout.
+    """
     namespace = _pvc_namespace(volume)
+    timeout = _scan_timeout_seconds()
     elapsed = 0.0
-    while elapsed < _SCAN_TIMEOUT_SECONDS:
+    last_hint: str | None = None
+    last_hint_at = -_SCAN_PENDING_LOG_INTERVAL_SECONDS
+    while elapsed < timeout:
         found = await list_resources(
             "jobs",
             namespace=namespace,
@@ -890,31 +1030,235 @@ async def _await_scan_job(job_name: str, *, volume: StorageVolume, cluster_id: s
         )
         job = next((item for item in found if (item.get("metadata") or {}).get("name") == job_name), None)
         if job is not None:
-            status, _ = _job_status(job)
+            status, detail = _job_status(job)
             if status in ("ready", "failed"):
-                return status
+                return status, detail
+        if elapsed - last_hint_at >= _SCAN_PENDING_LOG_INTERVAL_SECONDS:
+            last_hint_at = elapsed
+            hint = await _scan_pod_pending_hint(job_name, volume=volume, cluster_id=cluster_id)
+            if hint is not None and hint != last_hint:
+                last_hint = hint
+                logger.info(
+                    "event=model_cache_scan_waiting volume_id=%s cluster_id=%s job=%s detail=%s",
+                    volume.id,
+                    cluster_id,
+                    job_name,
+                    hint,
+                )
         await asyncio.sleep(_SCAN_POLL_SECONDS)
         elapsed += _SCAN_POLL_SECONDS
-    return "timeout"
+    return "timeout", last_hint
 
 
-async def scan_existing_models(volume: StorageVolume, *, cluster_id: str) -> dict[str, list[str]]:
+async def _start_and_await_scan_job(
+    manifest: dict,
+    *,
+    job_name: str,
+    volume: StorageVolume,
+    cluster_id: str,
+) -> tuple[str, str | None]:
+    await _apply_scan_job(manifest, volume=volume, cluster_id=cluster_id)
+    return await _await_scan_job(job_name, volume=volume, cluster_id=cluster_id)
+
+
+async def _read_scan_logs(
+    runner: CommandRunner,
+    argv: list[str],
+) -> tuple[Any | None, Exception | None]:
+    try:
+        return await runner.run(argv, timeout=30), None
+    except (TimeoutError, FileNotFoundError, OSError) as error:
+        return None, error
+
+
+async def _scan_node(
+    volume: StorageVolume,
+    *,
+    cluster_id: str,
+    node: str,
+    node_key: str,
+    manifest: dict,
+    timeout: float,
+) -> tuple[list[str], NodeScanOutcome]:
+    """Scan one node, reusing a leftover Job and deleting it after a successful harvest."""
+    job_name = manifest["metadata"]["name"]
+    namespace = _pvc_namespace(volume)
+    logs_argv = ["kubectl", "logs", f"job/{job_name}", "--namespace", namespace, "--tail=-1"]
+
+    try:
+        existing = await _find_scan_job(job_name, volume=volume, cluster_id=cluster_id)
+        harvesting_existing = existing is not None and _job_status(existing)[0] == "ready"
+        if existing is not None and _job_status(existing)[0] == "failed":
+            # A failed leftover is retried from scratch.
+            await _delete_scan_job(job_name, volume=volume, cluster_id=cluster_id)
+            existing = None
+            harvesting_existing = False
+        if existing is None:
+            status, detail = await _start_and_await_scan_job(
+                manifest,
+                job_name=job_name,
+                volume=volume,
+                cluster_id=cluster_id,
+            )
+        elif harvesting_existing:
+            # A previous scan already succeeded (for example after a client
+            # timeout); harvest its logs instead of re-running the Job.
+            status, detail = "ready", None
+        else:
+            # Pending/Running: keep waiting on the existing Job instead of
+            # deleting it and starting over.
+            status, detail = await _await_scan_job(job_name, volume=volume, cluster_id=cluster_id)
+    except (ModelCacheJobError, TimeoutError, FileNotFoundError, OSError) as error:
+        logger.warning(
+            "event=model_cache_scan_job_failed volume_id=%s cluster_id=%s node=%s",
+            volume.id,
+            cluster_id,
+            node,
+            exc_info=True,
+        )
+        return [], NodeScanOutcome(
+            node=node_key,
+            status="failed",
+            message=(str(error) or "scan Job could not start")[:500],
+        )
+
+    if status == "timeout":
+        reason = detail or "Job did not finish"
+        logger.warning(
+            "event=model_cache_scan_timeout volume_id=%s cluster_id=%s node=%s timeout_seconds=%d reason=%s",
+            volume.id,
+            cluster_id,
+            node,
+            int(timeout),
+            reason,
+        )
+        return [], NodeScanOutcome(
+            node=node_key,
+            status="timeout",
+            message=f"timed out after {timeout:.0f}s; {reason}",
+        )
+    if status == "failed":
+        reason = detail or "scan Job failed"
+        logger.warning(
+            "event=model_cache_scan_job_failed volume_id=%s cluster_id=%s node=%s reason=%s",
+            volume.id,
+            cluster_id,
+            node,
+            reason,
+        )
+        return [], NodeScanOutcome(node=node_key, status="failed", message=reason)
+
+    runner = scoped_runner(cluster_id)
+    result, log_error = await _read_scan_logs(runner, logs_argv)
+
+    if (result is None or not result.ok) and harvesting_existing:
+        reason = (
+            (result.stderr or result.stdout) if result is not None else str(log_error)
+        ) or "could not read scan logs"
+        logger.warning(
+            "event=model_cache_scan_logs_evicted volume_id=%s cluster_id=%s node=%s reason=%s",
+            volume.id,
+            cluster_id,
+            node,
+            reason.strip()[:500],
+        )
+        # The succeeded Job's Pod/logs are gone; drop it and run a fresh scan.
+        await _delete_scan_job(job_name, volume=volume, cluster_id=cluster_id)
+        try:
+            status, detail = await _start_and_await_scan_job(
+                manifest,
+                job_name=job_name,
+                volume=volume,
+                cluster_id=cluster_id,
+            )
+        except (ModelCacheJobError, TimeoutError, FileNotFoundError, OSError) as error:
+            logger.warning(
+                "event=model_cache_scan_job_failed volume_id=%s cluster_id=%s node=%s",
+                volume.id,
+                cluster_id,
+                node,
+                exc_info=True,
+            )
+            return [], NodeScanOutcome(
+                node=node_key,
+                status="failed",
+                message=(str(error) or "scan Job could not start")[:500],
+            )
+        if status == "timeout":
+            reason = detail or "Job did not finish"
+            logger.warning(
+                "event=model_cache_scan_timeout volume_id=%s cluster_id=%s node=%s timeout_seconds=%d reason=%s",
+                volume.id,
+                cluster_id,
+                node,
+                int(timeout),
+                reason,
+            )
+            return [], NodeScanOutcome(
+                node=node_key,
+                status="timeout",
+                message=f"timed out after {timeout:.0f}s; {reason}",
+            )
+        if status == "failed":
+            reason = detail or "scan Job failed"
+            logger.warning(
+                "event=model_cache_scan_job_failed volume_id=%s cluster_id=%s node=%s reason=%s",
+                volume.id,
+                cluster_id,
+                node,
+                reason,
+            )
+            return [], NodeScanOutcome(node=node_key, status="failed", message=reason)
+        result, log_error = await _read_scan_logs(runner, logs_argv)
+
+    if result is None or not result.ok:
+        reason = (
+            (result.stderr or result.stdout) if result is not None else str(log_error)
+        ) or "could not read scan logs"
+        reason = reason.strip()[:500]
+        logger.warning(
+            "event=model_cache_scan_logs_failed volume_id=%s cluster_id=%s node=%s reason=%s",
+            volume.id,
+            cluster_id,
+            node,
+            reason,
+        )
+        return [], NodeScanOutcome(node=node_key, status="failed", message=reason)
+
+    # Successful harvest: delete the Job so a later scan does not re-read stale
+    # logs and miss weights added since.
+    await _delete_scan_job(job_name, volume=volume, cluster_id=cluster_id, wait=True)
+    repo_ids = [
+        repo_id
+        for line in result.stdout.splitlines()
+        if (repo_id := _repo_id_from_scan_dirname(line.strip())) is not None
+    ]
+    return repo_ids, NodeScanOutcome(node=node_key, status="ready")
+
+
+async def scan_existing_models(volume: StorageVolume, *, cluster_id: str) -> ModelScanResult:
     """Discover model directories already present on a volume's storage.
 
-    Returns ``{repo_id: [nodes that have it]}``. For ``local-disk`` volumes
-    the node list reflects which cluster nodes actually have the directory
-    (a partially-replicated hostPath, e.g. content only copied to some
-    hosts, is reported accurately so the existing node-drift/"Sync new
-    nodes" flow can complete it); for ``nfs``/``dynamic-pvc`` volumes the
-    node list is always ``["*"]`` since one shared copy is visible
-    everywhere. Best-effort: a node whose scan Job fails or times out is
-    treated as "nothing found there" rather than failing the whole scan,
-    since this is an auto-discovery convenience, not a correctness-critical
-    path -- the user can always fall back to requesting the download
-    manually if a model is missed.
+    Returns ``ModelScanResult``: ``found`` maps ``{repo_id: [nodes that have
+    it]}`` while ``nodes`` records each node's ``ready``/``timeout``/``failed``
+    outcome and a reason. For ``local-disk`` volumes the node list reflects
+    which cluster nodes actually have the directory (a partially-replicated
+    hostPath, e.g. content only copied to some hosts, is reported accurately
+    so the existing node-drift/"Sync new nodes" flow can complete it); for
+    ``nfs``/``dynamic-pvc`` volumes the node list is always ``["*"]`` since one
+    shared copy is visible everywhere.
+
+    Best-effort: a node whose scan Job fails or times out is reported as an
+    outcome (with a warning and a reason) rather than silently contributing
+    nothing, since this is an auto-discovery convenience, not a
+    correctness-critical path -- the user can always fall back to requesting
+    the download manually if a model is missed. A timed-out Job is left in
+    place (its TTL cleans it up) so a later scan can harvest or keep waiting on
+    it; a succeeded leftover is harvested from its logs, and a failed leftover
+    is deleted and recreated.
     """
     if not volume.pvc_name:
-        return {}
+        return ModelScanResult(found={}, nodes=())
     if volume.kind != StorageVolumeKind.LOCAL_DISK:
         nodes = [_ALL_NODES_KEY]
         discovered = await _best_effort_discover_nodes(cluster_id)
@@ -936,35 +1280,24 @@ async def scan_existing_models(volume: StorageVolume, *, cluster_id: str) -> dic
         else:
             nodes = [_ALL_NODES_KEY]
             tolerations_by_node = {_ALL_NODES_KEY: _common_static_tolerations(discovered)}
-    namespace = _pvc_namespace(volume)
+    timeout = _scan_timeout_seconds()
     found: dict[str, list[str]] = {}
+    outcomes: list[NodeScanOutcome] = []
     for node in nodes:
-        manifest = _scan_job_manifest(volume, node=node, tolerations=tolerations_by_node.get(node))
-        job_name = manifest["metadata"]["name"]
-        try:
-            await _apply_job(manifest, cluster_id=cluster_id)
-            status = await _await_scan_job(job_name, volume=volume, cluster_id=cluster_id)
-            if status != "ready":
-                continue
-            runner = scoped_runner(cluster_id)
-            # --tail=-1: a volume can hold many thousands of model directories;
-            # one line each, so read them all rather than silently dropping the
-            # ones past a fixed cap.
-            result = await runner.run(
-                ["kubectl", "logs", f"job/{job_name}", "--namespace", namespace, "--tail=-1"],
-                timeout=30,
-            )
-        except (ModelCacheJobError, TimeoutError, FileNotFoundError):
-            logger.exception("event=model_cache_scan_job_failed volume_id=%s node=%s", volume.id, node)
-            continue
-        if not result.ok:
-            continue
         node_key = "*" if node == _ALL_NODES_KEY else node
-        for line in result.stdout.splitlines():
-            repo_id = _repo_id_from_scan_dirname(line.strip())
-            if repo_id:
-                found.setdefault(repo_id, []).append(node_key)
-    return found
+        manifest = _scan_job_manifest(volume, node=node, tolerations=tolerations_by_node.get(node))
+        repo_ids, outcome = await _scan_node(
+            volume,
+            cluster_id=cluster_id,
+            node=node,
+            node_key=node_key,
+            manifest=manifest,
+            timeout=timeout,
+        )
+        outcomes.append(outcome)
+        for repo_id in repo_ids:
+            found.setdefault(repo_id, []).append(node_key)
+    return ModelScanResult(found=found, nodes=tuple(outcomes))
 
 
 #: Public rendering helpers for the operation catalog (same names/labels as the

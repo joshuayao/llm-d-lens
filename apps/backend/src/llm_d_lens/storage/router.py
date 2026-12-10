@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
@@ -64,6 +66,114 @@ router = APIRouter(prefix="/api/v1/storage", tags=["storage"])
 logger = logging.getLogger(__name__)
 _service = default_service()
 _DEFAULT_IMPORT_EXISTING_MODELS_FOR_VOLUME = import_existing_models_for_volume
+
+#: How long a finished scan result stays available on the status endpoint.
+_MODEL_SCAN_RESULT_TTL_SECONDS = 300
+
+
+@dataclass
+class _ModelScanState:
+    volume_id: str
+    status: str
+    imported: int = 0
+    nodes: list[dict] = field(default_factory=list)
+    reason: str | None = None
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    finished_at: datetime | None = None
+
+
+_model_scan_states: dict[str, _ModelScanState] = {}
+_model_scan_tasks: dict[str, asyncio.Task[None]] = {}
+
+
+def _scan_timestamp(value: datetime | None) -> str | None:
+    return value.isoformat().replace("+00:00", "Z") if value is not None else None
+
+
+def _scan_state_payload(state: _ModelScanState) -> dict:
+    return {
+        "volumeId": state.volume_id,
+        "status": state.status,
+        "imported": state.imported,
+        "nodes": state.nodes,
+        "reason": state.reason,
+        "startedAt": _scan_timestamp(state.started_at),
+        "finishedAt": _scan_timestamp(state.finished_at),
+    }
+
+
+def _expire_model_scan_states() -> None:
+    now = datetime.now(UTC)
+    for volume_id, state in list(_model_scan_states.items()):
+        finished = state.finished_at
+        if finished is not None and (now - finished).total_seconds() >= _MODEL_SCAN_RESULT_TTL_SECONDS:
+            _model_scan_states.pop(volume_id, None)
+
+
+def _record_model_scan_result(state: _ModelScanState, result: object) -> None:
+    if result is None:
+        state.status = "skipped"
+        state.reason = "unsupported"
+        return
+    if getattr(result, "skipped", False):
+        state.status = "skipped"
+        state.reason = getattr(result, "reason", None)
+        return
+    nodes = [
+        {
+            "node": str(getattr(node, "node", "")),
+            "status": str(getattr(node, "status", "failed")),
+            "message": getattr(node, "message", None),
+        }
+        for node in (getattr(result, "nodes", None) or ())
+    ]
+    state.imported = int(getattr(result, "imported", 0) or 0)
+    state.nodes = nodes
+    if not nodes or all(node["status"] == "ready" for node in nodes):
+        state.status = "completed"
+    elif any(node["status"] == "ready" for node in nodes):
+        state.status = "partial"
+    else:
+        state.status = "failed"
+
+
+async def _run_model_scan(volume: StorageVolume, state: _ModelScanState) -> None:
+    try:
+        result = await import_existing_models_for_volume(volume)
+        _record_model_scan_result(state, result)
+    except asyncio.CancelledError:
+        state.status = "failed"
+        state.reason = "cancelled"
+        raise
+    except Exception:
+        logger.exception("event=storage_volume_model_scan_failed volume_id=%s", volume.id)
+        state.status = "failed"
+        state.reason = "scan_failed"
+    finally:
+        state.finished_at = datetime.now(UTC)
+
+
+def _start_model_scan(volume: StorageVolume) -> _ModelScanState:
+    state = _ModelScanState(volume_id=volume.id, status="running")
+    _model_scan_states[volume.id] = state
+    task = asyncio.create_task(_run_model_scan(volume, state))
+    _model_scan_tasks[volume.id] = task
+
+    def completed(finished: asyncio.Task[None]) -> None:
+        if _model_scan_tasks.get(volume.id) is finished:
+            _model_scan_tasks.pop(volume.id, None)
+
+    task.add_done_callback(completed)
+    return state
+
+
+async def _cancel_model_scan(volume_id: str) -> None:
+    """Stop an in-flight scan and drop its state when the volume is deleted."""
+    task = _model_scan_tasks.pop(volume_id, None)
+    _model_scan_states.pop(volume_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def _visible_storage_cluster_ids(principal: Principal | None) -> set[str] | None:
@@ -572,12 +682,13 @@ async def acknowledge_volume_nodes(volume_id: str, request: Request = None) -> d
     "/volumes/{volume_id}/scan-models",
     status_code=202,
     summary=(
-        "Re-scan a Lens storage volume for model files already present on disk and auto-register Model Cache entries "
-        "for any that are found."
+        "Start a scan of a Lens storage volume for model files already present on disk and auto-register Model Cache "
+        "entries for any that are found."
     ),
     description=(
-        "Re-scan a Lens storage volume for model files already present on disk and auto-register Model Cache entries "
-        "for any that are found. Use this after copying model files onto the volume outside of Lens."
+        "Start a scan of a Lens storage volume for model files already present on disk and auto-register Model Cache "
+        "entries for any that are found. Returns the current scan state; poll "
+        "GET /volumes/{volume_id}/scan-models/status for progress and per-node outcomes."
     ),
     operation_id="scan_storage_volume_models",
 )
@@ -611,9 +722,34 @@ async def scan_volume_models(volume_id: str, request: Request = None) -> dict:
                     ),
                     "storage_scan_permission_denied",
                 )
+    _expire_model_scan_states()
+    existing = _model_scan_states.get(volume_id)
+    if existing is not None and existing.status == "running":
+        # A scan is already in flight for this volume; do not start a duplicate.
+        return _scan_state_payload(existing)
     logger.info("event=storage_volume_model_scan_requested volume_id=%s", volume_id)
-    asyncio.create_task(import_existing_models_for_volume(volume))
-    return {"status": "scanning"}
+    return _scan_state_payload(_start_model_scan(volume))
+
+
+@router.get(
+    "/volumes/{volume_id}/scan-models/status",
+    summary="Get the state and per-node outcomes of a storage volume model scan.",
+    description=(
+        "Get the state and per-node outcomes of a storage volume model scan. Finished results expire after a short "
+        "time; the endpoint returns 404 once the result is gone."
+    ),
+    operation_id="get_storage_volume_model_scan_status",
+)
+async def scan_volume_models_status(volume_id: str, request: Request = None) -> dict:
+    volume = _service.get(volume_id)
+    if volume is None:
+        raise HTTPException(status_code=404, detail=f"storage volume not found: {volume_id}")
+    _require_storage_cluster_access(current_principal(request), volume.cluster_id, "storage:volume:scan")
+    _expire_model_scan_states()
+    state = _model_scan_states.get(volume_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="no model scan result for this storage volume")
+    return _scan_state_payload(state)
 
 
 @router.post(
@@ -778,6 +914,7 @@ async def delete_volume(
     if current is None:
         raise HTTPException(status_code=404, detail=f"storage volume not found: {volume_id}")
     _require_storage_cluster_access(current_principal(request), current.cluster_id, "storage:volume:delete")
+    await _cancel_model_scan(volume_id)
     query_params = getattr(request, "query_params", None)
     if query_params is not None:
         unknown = sorted(set(query_params.keys()) - _DELETE_QUERY_PARAMS)

@@ -18,6 +18,7 @@ import re
 import shlex
 import time
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from aiohttp import ClientError
@@ -2907,20 +2908,34 @@ async def delete_model_cache_entries_for_volume(volume_id: str, *, keep_model_fi
     await delete_entries_for_volume(volume_id, keep_files=keep_model_files)
 
 
-async def import_existing_models_for_volume(volume: StorageVolume) -> None:
+@dataclass(frozen=True)
+class StorageModelScanResult:
+    """Outcome of a Storage volume model scan, including per-node detail."""
+
+    imported: int = 0
+    nodes: tuple[Any, ...] = ()
+    skipped: bool = False
+    reason: str | None = None
+
+
+async def import_existing_models_for_volume(volume: StorageVolume) -> StorageModelScanResult:
     """Auto-register Model Cache entries for model files already on a newly-ready volume.
 
     Lazy import mirrors ``list_model_cache_refs`` above. Best-effort: failures
     are logged and swallowed since this is a discovery convenience layered on
-    top of volume creation, not something that should fail it.
+    top of volume creation, not something that should fail it. Returns the
+    created-entry count and per-node scan outcomes so a manual re-scan can
+    report timeouts/failures instead of silently showing no models.
     """
     from llm_d_lens.model_cache import service as model_cache_service
 
-    import_fn = model_cache_service.import_existing_models
+    import_fn = getattr(model_cache_service, "import_existing_models_with_outcomes", None)
+    if import_fn is None:
+        import_fn = model_cache_service.import_existing_models
     bypass_ssar = (
         list_resources is not _DEFAULT_LIST_RESOURCES
         or getattr(import_fn, "__module__", "") != "llm_d_lens.model_cache.service"
-        or getattr(import_fn, "__name__", "") != "import_existing_models"
+        or getattr(import_fn, "__name__", "") not in {"import_existing_models_with_outcomes", "import_existing_models"}
     )
     if not bypass_ssar:
         try:
@@ -2931,26 +2946,32 @@ async def import_existing_models_for_volume(volume: StorageVolume) -> None:
                 volume.id,
                 volume.cluster_id,
             )
-            return
+            return StorageModelScanResult(skipped=True, reason="unauthorized")
         if not can_scan:
             logger.info(
                 "event=storage_volume_model_scan_skipped_permission volume_id=%s cluster_id=%s",
                 volume.id,
                 volume.cluster_id,
             )
-            return
+            return StorageModelScanResult(skipped=True, reason="permission_denied")
 
     try:
-        created = await import_fn(volume)
+        result = await import_fn(volume)
     except Exception:
         logger.exception("event=storage_volume_model_scan_failed volume_id=%s", volume.id)
-        return
-    if created:
+        return StorageModelScanResult(skipped=True, reason="scan_failed")
+    entries = getattr(result, "entries", None)
+    if entries is None:
+        # Backward compatibility with callers/mocks that still return a list.
+        entries = result if isinstance(result, list) else []
+    nodes = tuple(getattr(result, "nodes", ()) or ())
+    if entries:
         logger.info(
             "event=storage_volume_model_scan_imported volume_id=%s count=%d",
             volume.id,
-            len(created),
+            len(entries),
         )
+    return StorageModelScanResult(imported=len(entries), nodes=nodes)
 
 
 def _mark_planned_storage_deleted(volume: StorageVolume, *, store: StorageVolumeStore | None = None) -> None:

@@ -428,6 +428,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/acknowledge-nodes", "storage:volume:acknowledge"),
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/delete-preflight", "storage:volume:delete"),
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/scan-models", "storage:volume:scan"),
+    RoutePermission("GET", "/api/v1/storage/volumes/{volume_id}/scan-models/status", "storage:volume:scan"),
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/verify-delete", "storage:volume:delete"),
     # --- system ---
     RoutePermission("GET", "/api/v1/system/database", "system:database:read"),

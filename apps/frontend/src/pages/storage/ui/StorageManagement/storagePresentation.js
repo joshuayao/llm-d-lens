@@ -20,6 +20,31 @@ export function purposeLabel(purpose) {
     return PURPOSE_LABELS[purpose] || purpose || '—';
 }
 
+// Turns a scan-models response into one concise line for the page notice.
+// Nodes are per volume: local-disk volumes can time out on one host while the
+// others succeed, and "*" stands for the shared NFS/dynamic-PVC scan.
+export function modelScanNotice(result, volumeName) {
+    if (result?.status === 'skipped') {
+        const denied = result.reason === 'permission_denied' || result.reason === 'unauthorized';
+        return denied ? 'Scan skipped; check cluster permissions' : 'Scan could not run';
+    }
+    if (result?.status === 'expired') return 'Scan result expired; refresh to see models';
+    const imported = Number(result?.imported) || 0;
+    const nodes = Array.isArray(result?.nodes) ? result.nodes : [];
+    const failed = nodes.find((node) => node && node.status && node.status !== 'ready');
+    if (failed) {
+        const node = failed.node && failed.node !== '*' ? failed.node : volumeName || 'this volume';
+        const verb = failed.status === 'timeout' ? 'timed out' : 'failed';
+        const failedText = `scan ${verb} on ${node}`;
+        return imported > 0
+            ? `Imported ${imported} model${imported === 1 ? '' : 's'}; ${failedText}`
+            : `Scan ${verb} on ${node}`;
+    }
+    if (imported > 0) return `Imported ${imported} model${imported === 1 ? '' : 's'}`;
+    if (result?.status === 'failed') return 'Scan failed';
+    return 'Scan finished; no new models found';
+}
+
 const STATUS_TONES = {
     ready: 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200',
     pending: 'border-amber-400/30 bg-amber-400/10 text-amber-200',

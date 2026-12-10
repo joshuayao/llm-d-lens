@@ -373,9 +373,9 @@ Acknowledge newly added nodes for a `local-disk` storage volume after you have r
   </TabItem>
 </Tabs>
 
-### Scan a volume for existing models
+### Start a model scan for a volume
 
-Re-scan a ready Lens storage volume for model files that already exist on disk, then auto-register Model Cache entries for any discovered models. The import work runs in the background.
+Start a scan of a ready Lens storage volume for model files under `<path>/hub/models--*`, then auto-register Model Cache entries for any discovered models. The request returns immediately; poll the status endpoint for progress and per-node outcomes. A second request while a scan is already running returns the same running state instead of starting another scan. Finished results are kept in memory for five minutes.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -385,11 +385,17 @@ Re-scan a ready Lens storage volume for model files that already exist on disk, 
 
     - `volume_id` (`string`, path): ready storage volume id.
 
-    Response: immediate acknowledgement that the scan has started. Returns a `409` `storage_volume_not_ready` problem if the volume's `status` is not `ready`.
+    Response: `202 Accepted` with the current scan state (`running` when a scan was started or is already in flight). Returns a `409` `storage_volume_not_ready` problem if the volume's `status` is not `ready`, and `403` `storage_scan_permission_denied` when the kubeconfig cannot run scan Jobs.
 
     ```json
     {
-      "status": "scanning"
+      "volumeId": "storage-3e9a0f52",
+      "status": "running",
+      "imported": 0,
+      "nodes": [],
+      "reason": null,
+      "startedAt": "2026-01-01T10:00:00Z",
+      "finishedAt": null
     }
     ```
   </TabItem>
@@ -404,7 +410,64 @@ Re-scan a ready Lens storage volume for model files that already exist on disk, 
         volume = service.get("storage-3e9a0f52")
         if volume is None:
             raise RuntimeError("storage volume not found")
-        await import_existing_models_for_volume(volume)
+        result = await import_existing_models_for_volume(volume)
+        print(result.imported, result.nodes)
+
+    asyncio.run(main())
+    ```
+  </TabItem>
+</Tabs>
+
+### Get model-scan status
+
+Poll a running scan for its final state and per-node outcomes. The scan Jobs wait up to `LENS_MODEL_CACHE_SCAN_TIMEOUT_SECONDS` (default 900 seconds). `status` becomes `completed` when every node finished, `partial` when some node scans timed out or failed, `failed` when none succeeded, and `skipped` when the scan could not run. Each node entry reports `node`, `status` (`ready`, `timeout`, or `failed`) and an optional `message`. The endpoint returns `404` once the finished result expires.
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/storage/volumes/{volume_id}/scan-models/status`**
+
+    Request: no request body.
+
+    - `volume_id` (`string`, path): storage volume id.
+
+    Response: `200 OK` with the scan state.
+
+    ```json
+    {
+      "volumeId": "storage-3e9a0f52",
+      "status": "partial",
+      "imported": 1,
+      "nodes": [
+        {
+          "node": "skyocean",
+          "status": "timeout",
+          "message": "timed out after 900s; pod is Pending (ImagePullBackOff)"
+        },
+        {
+          "node": "worker-2",
+          "status": "ready",
+          "message": null
+        }
+      ],
+      "reason": null,
+      "startedAt": "2026-01-01T10:00:00Z",
+      "finishedAt": "2026-01-01T10:15:00Z"
+    }
+    ```
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.storage.service import default_service, import_existing_models_for_volume
+
+    async def main() -> None:
+        service = default_service()
+        volume = service.get("storage-3e9a0f52")
+        if volume is None:
+            raise RuntimeError("storage volume not found")
+        result = await import_existing_models_for_volume(volume)
+        print(result.imported, result.nodes)
 
     asyncio.run(main())
     ```

@@ -1,5 +1,6 @@
 """Tests for Model Cache Job manifest building and orchestration."""
 
+import logging
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -731,6 +732,7 @@ async def test_scan_existing_models_shared_volume_returns_repo_ids_with_wildcard
     volume = _nfs_volume()
 
     apply_calls = []
+    list_calls = 0
 
     async def fake_apply_job(manifest, *, cluster_id):
         apply_calls.append(manifest["metadata"]["name"])
@@ -738,6 +740,11 @@ async def test_scan_existing_models_shared_volume_returns_repo_ids_with_wildcard
     monkeypatch.setattr(jobs_module, "_apply_job", fake_apply_job)
 
     async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        nonlocal list_calls
+        list_calls += 1
+        if list_calls == 1:
+            # First lookup: no Job exists yet, so the scan creates one.
+            return []
         job_name = jobs_module._scan_job_name(volume, node=jobs_module._ALL_NODES_KEY)
         return [{"metadata": {"name": job_name}, "status": {"succeeded": 1}}]
 
@@ -746,9 +753,10 @@ async def test_scan_existing_models_shared_volume_returns_repo_ids_with_wildcard
     runner = FakeRunner(ok=True, stdout="models--org--model-a\nmodels--org--model-b\nnot-a-model-dir\n")
     monkeypatch.setattr(jobs_module, "scoped_runner", lambda cluster_id: runner)
 
-    found = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+    result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
 
-    assert found == {"org/model-a": ["*"], "org/model-b": ["*"]}
+    assert result.found == {"org/model-a": ["*"], "org/model-b": ["*"]}
+    assert [outcome.status for outcome in result.nodes] == ["ready"]
     assert len(apply_calls) == 1
 
 
@@ -794,9 +802,10 @@ async def test_scan_existing_models_local_disk_reports_only_nodes_that_have_it(m
 
     monkeypatch.setattr(jobs_module, "scoped_runner", lambda cluster_id: _PerNodeRunner())
 
-    found = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+    result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
 
-    assert found == {"org/model": ["node-a"]}
+    assert result.found == {"org/model": ["node-a"]}
+    assert [(outcome.node, outcome.status) for outcome in result.nodes] == [("node-a", "ready"), ("node-b", "ready")]
 
 
 @pytest.mark.asyncio
@@ -815,16 +824,281 @@ async def test_scan_existing_models_ignores_a_node_whose_scan_job_fails(monkeypa
 
     monkeypatch.setattr(jobs_module, "_apply_job", fake_apply_job)
 
-    found = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+    async def no_jobs(*_args, **_kwargs):
+        return []
 
-    assert found == {}
+    monkeypatch.setattr(jobs_module, "list_resources", no_jobs)
+
+    result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+
+    assert result.found == {}
+    assert [(outcome.node, outcome.status) for outcome in result.nodes] == [("node-a", "failed")]
 
 
 @pytest.mark.asyncio
 async def test_scan_existing_models_returns_empty_when_no_pvc(monkeypatch):
     volume = _local_disk_volume(pvcName=None)
-    found = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
-    assert found == {}
+    result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+    assert result.found == {}
+
+
+def test_scan_timeout_defaults_to_fifteen_minutes_and_is_configurable(monkeypatch):
+    assert jobs_module._DEFAULT_SCAN_TIMEOUT_SECONDS == 900
+
+    monkeypatch.setenv("LENS_MODEL_CACHE_SCAN_TIMEOUT_SECONDS", "42")
+    assert jobs_module._scan_timeout_seconds() == 42
+
+    monkeypatch.setenv("LENS_MODEL_CACHE_SCAN_TIMEOUT_SECONDS", "not-a-number")
+    assert jobs_module._scan_timeout_seconds() == 900
+
+
+@pytest.mark.asyncio
+async def test_scan_timeout_records_outcome_warns_and_keeps_the_job(monkeypatch, caplog):
+    """A cold image pull must not fail silently; the Job is kept for the next scan."""
+    volume = _nfs_volume()
+
+    async def no_nodes(_cluster_id):
+        return []
+
+    async def no_apply(_manifest, *, cluster_id):
+        return None
+
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        del cluster_id, kwargs
+        if resource == "jobs":
+            return []
+        if resource == "pods":
+            return [
+                {
+                    "status": {
+                        "phase": "Pending",
+                        "containerStatuses": [
+                            {
+                                "state": {
+                                    "waiting": {
+                                        "reason": "ImagePullBackOff",
+                                        "message": "Back-off pulling image python:3.12-slim",
+                                    }
+                                }
+                            }
+                        ],
+                    }
+                }
+            ]
+        return []
+
+    runner = FakeRunner(ok=True)
+    monkeypatch.setattr(jobs_module, "discover_nodes", no_nodes)
+    monkeypatch.setattr(jobs_module, "_apply_job", no_apply)
+    monkeypatch.setattr(jobs_module, "list_resources", fake_list_resources)
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(jobs_module, "_scan_timeout_seconds", lambda: 0.001)
+    monkeypatch.setattr(jobs_module, "_SCAN_POLL_SECONDS", 0.001)
+
+    with caplog.at_level(logging.WARNING, logger="llm_d_lens.model_cache.jobs"):
+        result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+
+    assert result.found == {}
+    assert [(outcome.node, outcome.status) for outcome in result.nodes] == [("*", "timeout")]
+    outcome = result.nodes[0]
+    assert outcome.message is not None
+    assert "timed out" in outcome.message
+    assert "ImagePullBackOff" in outcome.message
+    assert any(
+        "model_cache_scan_timeout" in record.getMessage() and record.levelno == logging.WARNING
+        for record in caplog.records
+    )
+    # Timeout must leave the Job in place so the next scan can harvest/wait on it.
+    assert not any(argv[:3] == ["kubectl", "delete", "job"] for argv in runner.calls)
+
+
+@pytest.mark.asyncio
+async def test_scan_rescan_recreates_a_leftover_job_after_already_exists(monkeypatch):
+    """A leftover Job from a previous scan must not block a re-scan."""
+    volume = _nfs_volume()
+    applied: list[str] = []
+
+    async def flaky_apply(manifest, *, cluster_id):
+        del cluster_id
+        applied.append(manifest["metadata"]["name"])
+        if len(applied) == 1:
+            raise ModelCacheJobError('jobs.batch "model-cache-scan" already exists')
+
+    async def no_existing(*_args, **_kwargs):
+        return None
+
+    async def ready_immediately(*_args, **_kwargs):
+        return "ready", None
+
+    runner = FakeRunner(ok=True, stdout="models--org--model\n")
+    monkeypatch.setattr(jobs_module, "_apply_job", flaky_apply)
+    monkeypatch.setattr(jobs_module, "_find_scan_job", no_existing)
+    monkeypatch.setattr(jobs_module, "_await_scan_job", ready_immediately)
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(jobs_module, "discover_nodes", lambda _cluster_id: _async_value([]))
+
+    result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+
+    assert applied == [
+        jobs_module._scan_job_name(volume, node=jobs_module._ALL_NODES_KEY),
+        jobs_module._scan_job_name(volume, node=jobs_module._ALL_NODES_KEY),
+    ]
+    assert result.found == {"org/model": ["*"]}
+    assert any(argv[:3] == ["kubectl", "delete", "job"] for argv in runner.calls)
+
+
+async def _async_value(value):
+    return value
+
+
+@pytest.mark.asyncio
+async def test_scan_harvests_a_leftover_succeeded_scan_job(monkeypatch):
+    """A succeeded Job left by an earlier scan is read again instead of recreated."""
+    volume = _nfs_volume()
+    job_name = jobs_module._scan_job_name(volume, node=jobs_module._ALL_NODES_KEY)
+
+    async def existing_job(*_args, **_kwargs):
+        return {"metadata": {"name": job_name}, "status": {"succeeded": 1}}
+
+    async def fail_apply(*_args, **_kwargs):
+        raise AssertionError("a succeeded leftover Job must not be recreated")
+
+    runner = FakeRunner(ok=True, stdout="models--org--model\n")
+    monkeypatch.setattr(jobs_module, "_find_scan_job", existing_job)
+    monkeypatch.setattr(jobs_module, "_apply_job", fail_apply)
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(jobs_module, "discover_nodes", lambda _cluster_id: _async_value([]))
+
+    result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+
+    assert result.found == {"org/model": ["*"]}
+    assert [(outcome.node, outcome.status) for outcome in result.nodes] == [("*", "ready")]
+    assert any(argv[:2] == ["kubectl", "logs"] for argv in runner.calls)
+    deletes = [argv for argv in runner.calls if argv[:3] == ["kubectl", "delete", "job"]]
+    assert len(deletes) == 1
+    # Harvest waits for deletion so an immediate re-scan does not see the stale Job.
+    assert "--wait=false" not in deletes[0]
+
+
+@pytest.mark.asyncio
+async def test_rescan_after_harvest_runs_a_fresh_job_and_sees_new_models(monkeypatch):
+    volume = _nfs_volume()
+    job_name = jobs_module._scan_job_name(volume, node=jobs_module._ALL_NODES_KEY)
+    job_exists = {"value": False}
+    logs = {"value": ""}
+    deleted = []
+
+    async def find_job(*_args, **_kwargs):
+        return {"metadata": {"name": job_name}, "status": {"succeeded": 1}} if job_exists["value"] else None
+
+    async def apply_job(manifest, **_kwargs):
+        job_exists["value"] = True
+        logs["value"] = "models--org--second\n" if deleted else "models--org--first\n"
+
+    async def delete_job(_name, **kwargs):
+        deleted.append(kwargs.get("wait"))
+        job_exists["value"] = False
+
+    async def ready_immediately(*_args, **_kwargs):
+        return "ready", None
+
+    class _LogsRunner:
+        async def run(self, argv, **kwargs):
+            if argv[:2] == ["kubectl", "logs"]:
+                return FakeResult(0, stdout=logs["value"])
+            return FakeResult(0)
+
+    monkeypatch.setattr(jobs_module, "_find_scan_job", find_job)
+    monkeypatch.setattr(jobs_module, "_apply_job", apply_job)
+    monkeypatch.setattr(jobs_module, "_delete_scan_job", delete_job)
+    monkeypatch.setattr(jobs_module, "_await_scan_job", ready_immediately)
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda _cluster_id: _LogsRunner())
+    monkeypatch.setattr(jobs_module, "discover_nodes", lambda _cluster_id: _async_value([]))
+
+    first = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+    second = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+
+    assert first.found == {"org/first": ["*"]}
+    assert second.found == {"org/second": ["*"]}
+    assert deleted == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_leftover_succeeded_job_with_evicted_logs_triggers_a_fresh_scan(monkeypatch):
+    volume = _nfs_volume()
+    job_name = jobs_module._scan_job_name(volume, node=jobs_module._ALL_NODES_KEY)
+    applied = []
+    deleted = []
+
+    async def existing_job(*_args, **_kwargs):
+        return {"metadata": {"name": job_name}, "status": {"succeeded": 1}}
+
+    async def apply_job(manifest, **_kwargs):
+        applied.append(manifest["metadata"]["name"])
+
+    async def delete_job(name, **_kwargs):
+        deleted.append(name)
+
+    async def ready_immediately(*_args, **_kwargs):
+        return "ready", None
+
+    class _EvictedLogsRunner:
+        def __init__(self):
+            self.log_calls = 0
+
+        async def run(self, argv, **kwargs):
+            if argv[:2] == ["kubectl", "logs"]:
+                self.log_calls += 1
+                if self.log_calls == 1:
+                    return FakeResult(1, stderr="pods not found")
+                return FakeResult(0, stdout="models--org--fresh\n")
+            return FakeResult(0)
+
+    runner = _EvictedLogsRunner()
+    monkeypatch.setattr(jobs_module, "_find_scan_job", existing_job)
+    monkeypatch.setattr(jobs_module, "_apply_job", apply_job)
+    monkeypatch.setattr(jobs_module, "_delete_scan_job", delete_job)
+    monkeypatch.setattr(jobs_module, "_await_scan_job", ready_immediately)
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(jobs_module, "discover_nodes", lambda _cluster_id: _async_value([]))
+
+    result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+
+    assert result.found == {"org/fresh": ["*"]}
+    assert [(outcome.node, outcome.status) for outcome in result.nodes] == [("*", "ready")]
+    assert applied == [job_name]
+    assert deleted == [job_name, job_name]
+
+
+@pytest.mark.asyncio
+async def test_scan_waits_on_a_leftover_running_job_without_recreating(monkeypatch):
+    """A leftover Pending/Running Job is awaited, not deleted and recreated."""
+    volume = _nfs_volume()
+    job_name = jobs_module._scan_job_name(volume, node=jobs_module._ALL_NODES_KEY)
+    waited: list[str] = []
+
+    async def existing_job(*_args, **_kwargs):
+        return {"metadata": {"name": job_name}, "status": {}}
+
+    async def fail_apply(*_args, **_kwargs):
+        raise AssertionError("a running leftover Job must not be recreated")
+
+    async def wait_for_existing(name, **_kwargs):
+        waited.append(name)
+        return "ready", None
+
+    runner = FakeRunner(ok=True, stdout="models--org--model\n")
+    monkeypatch.setattr(jobs_module, "_find_scan_job", existing_job)
+    monkeypatch.setattr(jobs_module, "_apply_job", fail_apply)
+    monkeypatch.setattr(jobs_module, "_await_scan_job", wait_for_existing)
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(jobs_module, "discover_nodes", lambda _cluster_id: _async_value([]))
+
+    result = await jobs_module.scan_existing_models(volume, cluster_id="cluster-1")
+
+    assert waited == [job_name]
+    assert result.found == {"org/model": ["*"]}
+    assert [(outcome.node, outcome.status) for outcome in result.nodes] == [("*", "ready")]
 
 
 @pytest.mark.asyncio
@@ -934,9 +1208,9 @@ async def test_jobs_target_aligned_local_disk_and_nfs_namespace_and_set_plan_has
     await jobs_module.tail_logs(entry, volume=nfs_vol, node="*", action="download")
     await delete_jobs_for_volume(nfs_vol, cluster_id="cluster-1")
     await jobs_module.delete_jobs_for_entry(entry, volume=nfs_vol)
-    found = await jobs_module.scan_existing_models(local_vol, cluster_id="cluster-1")
+    result = await jobs_module.scan_existing_models(local_vol, cluster_id="cluster-1")
 
-    assert found == {"org/model": ["worker-1"]}
+    assert result.found == {"org/model": ["worker-1"]}
     assert list_namespaces and all(ns == "lens-edit" for ns in list_namespaces)
     assert any(
         argv[:3] == ["kubectl", "delete", "job"] and argv[argv.index("--namespace") + 1] == "lens-edit"
@@ -1095,7 +1369,13 @@ async def test_shared_volume_download_delete_scan_attach_common_static_toleratio
     await start_download(entry, volume=nfs_vol)
     await start_delete(entry, volume=nfs_vol)
 
+    scan_lookups = 0
+
     async def fake_list_resources(*args, **kwargs):
+        nonlocal scan_lookups
+        scan_lookups += 1
+        if scan_lookups == 1:
+            return []
         return [{"metadata": {"name": f"model-cache-scan-{nfs_vol.id}"}, "status": {"succeeded": 1}}]
 
     monkeypatch.setattr(jobs_module, "list_resources", fake_list_resources)

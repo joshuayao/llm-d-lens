@@ -373,9 +373,9 @@ import TabItem from '@theme/TabItem';
   </TabItem>
 </Tabs>
 
-### 扫描卷中已有的模型
+### 启动扫描卷中已有的模型
 
-重新扫描一个已就绪的 Lens 存储卷，查找磁盘上已经存在的模型文件，然后为任何已发现的模型自动注册 Model Cache 条目。导入工作在后台运行。
+扫描一个已就绪的 Lens 存储卷，查找 `<path>/hub/models--*` 下的模型文件，然后为任何已发现的模型自动注册 Model Cache 条目。请求会立即返回；请轮询状态端点获取进度和每个节点的结果。如果已有扫描正在运行，再次请求会返回相同的运行状态，而不会启动重复扫描。完成后的结果会在内存中保留五分钟。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -385,11 +385,17 @@ import TabItem from '@theme/TabItem';
 
     - `volume_id`（`string`，path）：已就绪的存储卷 id。
 
-    响应：立即确认扫描已经开始。如果该卷的 `status` 不是 `ready`，则返回 `409` `storage_volume_not_ready` 问题。
+    响应：`202 Accepted`，返回当前扫描状态（启动扫描或已有扫描在运行时为 `running`）。如果该卷的 `status` 不是 `ready`，返回 `409` `storage_volume_not_ready` 问题；如果 kubeconfig 无法运行扫描 Job，返回 `403` `storage_scan_permission_denied`。
 
     ```json
     {
-      "status": "scanning"
+      "volumeId": "storage-3e9a0f52",
+      "status": "running",
+      "imported": 0,
+      "nodes": [],
+      "reason": null,
+      "startedAt": "2026-01-01T10:00:00Z",
+      "finishedAt": null
     }
     ```
   </TabItem>
@@ -404,7 +410,64 @@ import TabItem from '@theme/TabItem';
         volume = service.get("storage-3e9a0f52")
         if volume is None:
             raise RuntimeError("storage volume not found")
-        await import_existing_models_for_volume(volume)
+        result = await import_existing_models_for_volume(volume)
+        print(result.imported, result.nodes)
+
+    asyncio.run(main())
+    ```
+  </TabItem>
+</Tabs>
+
+### 获取模型扫描状态
+
+轮询正在运行的扫描，获取最终状态与每个节点的结果。扫描 Job 最长等待 `LENS_MODEL_CACHE_SCAN_TIMEOUT_SECONDS`（默认 900 秒）。`status` 在所有节点完成时为 `completed`，部分节点超时或失败时为 `partial`，全部失败时为 `failed`，扫描无法运行时为 `skipped`。每个节点条目包含 `node`、`status`（`ready`、`timeout` 或 `failed`）以及可选的 `message`。完成后的结果过期后，端点返回 `404`。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/storage/volumes/{volume_id}/scan-models/status`**
+
+    请求：无请求体。
+
+    - `volume_id`（`string`，path）：存储卷 id。
+
+    响应：`200 OK`，返回扫描状态。
+
+    ```json
+    {
+      "volumeId": "storage-3e9a0f52",
+      "status": "partial",
+      "imported": 1,
+      "nodes": [
+        {
+          "node": "skyocean",
+          "status": "timeout",
+          "message": "timed out after 900s; pod is Pending (ImagePullBackOff)"
+        },
+        {
+          "node": "worker-2",
+          "status": "ready",
+          "message": null
+        }
+      ],
+      "reason": null,
+      "startedAt": "2026-01-01T10:00:00Z",
+      "finishedAt": "2026-01-01T10:15:00Z"
+    }
+    ```
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.storage.service import default_service, import_existing_models_for_volume
+
+    async def main() -> None:
+        service = default_service()
+        volume = service.get("storage-3e9a0f52")
+        if volume is None:
+            raise RuntimeError("storage volume not found")
+        result = await import_existing_models_for_volume(volume)
+        print(result.imported, result.nodes)
 
     asyncio.run(main())
     ```

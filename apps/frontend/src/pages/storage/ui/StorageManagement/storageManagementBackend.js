@@ -8,6 +8,7 @@ import {
     requestJson,
     requestJsonWithMeta,
 } from '../../../../shared/api/httpClient';
+import { modelScanNotice } from './storagePresentation';
 
 export async function listStorageVolumes({ clusterId, kind, status, purpose, query, signal } = {}) {
     const params = new URLSearchParams();
@@ -76,6 +77,85 @@ export async function acknowledgeStorageVolumeNodes(volumeId) {
         method: 'POST',
     });
     return payload;
+}
+
+// Starts a ready model-cache volume scan for `hub/models--*` directories. The
+// request returns 202 with the current scan state; poll the status endpoint for
+// the final per-node outcomes.
+export async function scanStorageVolumeModels(volumeId, { signal } = {}) {
+    return requestJson(`/api/v1/storage/volumes/${encodeURIComponent(volumeId)}/scan-models`, {
+        method: 'POST',
+        signal,
+    });
+}
+
+export async function getStorageVolumeModelScanStatus(volumeId, { signal } = {}) {
+    return requestJson(`/api/v1/storage/volumes/${encodeURIComponent(volumeId)}/scan-models/status`, { signal });
+}
+
+export const MODEL_SCAN_POLL_MS = 2000;
+export const MODEL_SCAN_MAX_FAILURES = 5;
+
+// Polls a running scan until it reaches a terminal state. Follows the same
+// bounded-retry shape as clusterPermissionBackend.waitForOperationProgress:
+// 4xx (except an expired 404) stops immediately, transient failures back off
+// and give up after MODEL_SCAN_MAX_FAILURES.
+export async function waitForStorageModelScan(
+    volumeId,
+    initial,
+    {
+        poll,
+        signal,
+        sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        isActive = () => !signal?.aborted,
+        onProgress = () => {},
+    } = {},
+) {
+    const pollStatus = poll || (() => getStorageVolumeModelScanStatus(volumeId, { signal }));
+    let state = initial;
+    let failures = 0;
+    while (isActive() && state?.status === 'running') {
+        await sleep(MODEL_SCAN_POLL_MS);
+        if (!isActive()) return null;
+        try {
+            state = await pollStatus();
+            failures = 0;
+        } catch (error) {
+            if (error?.name === 'AbortError' || !isActive()) return null;
+            const status = Number(error?.status);
+            if (Number.isFinite(status) && status >= 400 && status < 500) {
+                // A 404 means the short-lived result expired; stop quietly.
+                if (status === 404) return { ...(state || {}), status: 'expired' };
+                throw error;
+            }
+            failures += 1;
+            if (failures >= MODEL_SCAN_MAX_FAILURES) {
+                const failure = new Error('Lost contact while waiting for the model scan.');
+                failure.cause = error;
+                throw failure;
+            }
+            await sleep(MODEL_SCAN_POLL_MS * failures);
+            if (!isActive()) return null;
+            continue;
+        }
+        if (!isActive()) return null;
+        onProgress(state);
+    }
+    return state;
+}
+
+// Starts a scan, waits for it, and turns the result into one concise notice.
+// Exposed separately so the page handler stays small and testable.
+export async function performStorageModelScan(
+    item,
+    { start = scanStorageVolumeModels, wait = waitForStorageModelScan, signal, onProgress = () => {} } = {},
+) {
+    const initial = await start(item.id, { signal });
+    const final = initial?.status === 'running'
+        ? await wait(item.id, initial, { signal, isActive: () => !signal?.aborted, onProgress })
+        : initial;
+    if (!final) return null;
+    return modelScanNotice(final, item.name);
 }
 
 export async function listStorageClasses({ clusterId, signal } = {}) {

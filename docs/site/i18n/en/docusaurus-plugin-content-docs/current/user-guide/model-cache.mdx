@@ -25,6 +25,10 @@ PVC namespace (such as `lens-system-283db094`) using the bootstrapped
 `lens-storage-operator` permissions without further **Orchestration administrator**
 intervention.
 
+To rescan after copying weights onto a volume out-of-band, use **Scan for models**
+on the volume's Storage row. Lens looks for model directories under
+`<path>/hub/models--*`.
+
 ## Download a model the volume already has
 
 If the storage volume you picked already holds that model and revision, Lens does not

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import dataclass
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -81,6 +82,14 @@ def _cluster_token_source(cluster_id: str) -> TokenSource:
     if namespace and name:
         return TokenSource(mode=TokenSourceMode.EXISTING_SECRET, namespace=namespace, name=name)
     return TokenSource(mode=TokenSourceMode.NONE)
+
+
+@dataclass(frozen=True)
+class ModelCacheImportResult:
+    """Entries created by a volume scan plus the per-node scan outcomes."""
+
+    entries: list[ModelCacheEntry]
+    nodes: tuple[jobs.NodeScanOutcome, ...] = ()
 
 
 class ModelCacheNotFoundError(Exception):
@@ -767,7 +776,7 @@ class ModelCacheService:
                 await self.provision_delete(remaining.id)
                 await self._wait_until_removed(remaining.id)
 
-    async def import_existing_models(self, volume: StorageVolume) -> list[ModelCacheEntry]:
+    async def import_existing_models_with_outcomes(self, volume: StorageVolume) -> ModelCacheImportResult:
         """Auto-register Model Cache entries for model files already present on a volume.
 
         Called once a Storage volume becomes ``ready`` (and can be re-run any
@@ -787,10 +796,12 @@ class ModelCacheService:
         imported entries default to ``revision="main"``.
         """
         if not _volume_and_cluster_are_live(volume):
-            return []
-        found = await jobs.scan_existing_models(volume, cluster_id=volume.cluster_id)
+            return ModelCacheImportResult(entries=[], nodes=())
+        scan = await jobs.scan_existing_models(volume, cluster_id=volume.cluster_id)
+        found = scan.found if isinstance(scan, jobs.ModelScanResult) else scan
+        nodes = scan.nodes if isinstance(scan, jobs.ModelScanResult) else ()
         if not _volume_and_cluster_are_live(volume):
-            return []
+            return ModelCacheImportResult(entries=[], nodes=nodes)
         created: list[ModelCacheEntry] = []
         for repo_id, nodes_with_it in found.items():
             if not _volume_and_cluster_are_live(volume):
@@ -814,7 +825,12 @@ class ModelCacheService:
                 origin=ModelCacheOrigin.IMPORTED,
             )
             created.append(self._store.create(entry))
-        return created
+        return ModelCacheImportResult(entries=created, nodes=nodes)
+
+    async def import_existing_models(self, volume: StorageVolume) -> list[ModelCacheEntry]:
+        """Backward-compatible wrapper returning only the created entries."""
+        result = await self.import_existing_models_with_outcomes(volume)
+        return result.entries
 
     async def get_logs(self, entry_id: str, *, node: str | None = None) -> str:
         """Return the tail of the most relevant Job's logs for an entry.
@@ -860,3 +876,8 @@ def file_cleanup_targets(volume: StorageVolume) -> dict[str, list[str]]:
 async def import_existing_models(volume: StorageVolume) -> list[ModelCacheEntry]:
     """Module-level convenience wrapper used by ``storage.router`` after a volume becomes ready."""
     return await default_service().import_existing_models(volume)
+
+
+async def import_existing_models_with_outcomes(volume: StorageVolume) -> ModelCacheImportResult:
+    """Module-level wrapper returning created entries and per-node scan outcomes."""
+    return await default_service().import_existing_models_with_outcomes(volume)

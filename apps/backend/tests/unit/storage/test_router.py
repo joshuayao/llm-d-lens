@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +39,17 @@ def service(tmp_path, monkeypatch):
     svc = StorageVolumeService(store)
     monkeypatch.setattr(storage_router, "_service", svc)
     return svc
+
+
+@pytest.fixture(autouse=True)
+def _clear_model_scan_state():
+    storage_router._model_scan_states.clear()
+    storage_router._model_scan_tasks.clear()
+    yield
+    for task in list(storage_router._model_scan_tasks.values()):
+        task.cancel()
+    storage_router._model_scan_states.clear()
+    storage_router._model_scan_tasks.clear()
 
 
 def _volume(**overrides) -> StorageVolume:
@@ -629,11 +641,146 @@ async def test_day2_storage_mutations_allow_a_visible_volume_cluster(service, mo
 
     acknowledged = await storage_router.acknowledge_volume_nodes(volume.id, request)
     scanned = await storage_router.scan_volume_models(volume.id, request)
+    await asyncio.gather(*storage_router._model_scan_tasks.values())
+    scan_status = await storage_router.scan_volume_models_status(volume.id, request)
     deleted = await storage_router.delete_volume(volume.id, request)
 
     assert acknowledged["id"] == volume.id
-    assert scanned == {"status": "scanning"}
+    assert scanned["status"] == "running"
+    assert scan_status["status"] == "skipped"
     assert deleted["id"] == volume.id
+
+
+@pytest.mark.asyncio
+async def test_scan_volume_models_returns_imported_and_per_node_outcomes(service, monkeypatch):
+    from llm_d_lens.model_cache.jobs import NodeScanOutcome
+
+    volume = _volume(purposes=["model-cache"])
+    service._store.create(volume)
+
+    async def scan(_volume):
+        return storage_service.StorageModelScanResult(
+            imported=2,
+            nodes=(
+                NodeScanOutcome(node="node-a", status="ready"),
+                NodeScanOutcome(
+                    node="node-b",
+                    status="timeout",
+                    message="timed out after 900s; pod is Pending (ImagePullBackOff)",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(storage_router, "import_existing_models_for_volume", scan)
+    request = _request_for_cluster("cluster-1")
+
+    started = await storage_router.scan_volume_models(volume.id, request)
+    assert started["status"] == "running"
+    assert started["startedAt"]
+    assert started["finishedAt"] is None
+
+    await asyncio.gather(*storage_router._model_scan_tasks.values())
+    result = await storage_router.scan_volume_models_status(volume.id, request)
+
+    assert result["status"] == "partial"
+    assert result["imported"] == 2
+    assert result["startedAt"] == started["startedAt"]
+    assert result["finishedAt"]
+    assert result["nodes"] == [
+        {"node": "node-a", "status": "ready", "message": None},
+        {
+            "node": "node-b",
+            "status": "timeout",
+            "message": "timed out after 900s; pod is Pending (ImagePullBackOff)",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scan_volume_models_second_request_returns_the_running_state(service, monkeypatch):
+    volume = _volume(purposes=["model-cache"])
+    service._store.create(volume)
+    request = _request_for_cluster("cluster-1")
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_scan(_volume):
+        started.set()
+        await release.wait()
+        return storage_service.StorageModelScanResult(imported=1)
+
+    monkeypatch.setattr(storage_router, "import_existing_models_for_volume", slow_scan)
+
+    first = await storage_router.scan_volume_models(volume.id, request)
+    await started.wait()
+    second = await storage_router.scan_volume_models(volume.id, request)
+
+    assert first["status"] == "running"
+    assert second["status"] == "running"
+    assert second["startedAt"] == first["startedAt"]
+    assert len(storage_router._model_scan_tasks) == 1
+
+    release.set()
+    await asyncio.gather(*storage_router._model_scan_tasks.values())
+    final = await storage_router.scan_volume_models_status(volume.id, request)
+    assert final["status"] == "completed"
+    assert final["imported"] == 1
+
+
+@pytest.mark.asyncio
+async def test_scan_volume_models_status_expires_after_the_ttl(service, monkeypatch):
+    volume = _volume(purposes=["model-cache"])
+    service._store.create(volume)
+    request = _request_for_cluster("cluster-1")
+
+    async def quick_scan(_volume):
+        return storage_service.StorageModelScanResult(imported=1)
+
+    monkeypatch.setattr(storage_router, "import_existing_models_for_volume", quick_scan)
+    await storage_router.scan_volume_models(volume.id, request)
+    await asyncio.gather(*storage_router._model_scan_tasks.values())
+
+    assert (await storage_router.scan_volume_models_status(volume.id, request))["status"] == "completed"
+
+    state = storage_router._model_scan_states[volume.id]
+    state.finished_at = datetime.now(UTC) - timedelta(seconds=storage_router._MODEL_SCAN_RESULT_TTL_SECONDS + 1)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await storage_router.scan_volume_models_status(volume.id, request)
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_cancels_running_scan_and_clears_status(service, monkeypatch):
+    volume = _volume(purposes=["model-cache"])
+    service._store.create(volume)
+    request = _request_for_cluster("cluster-1")
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_scan(_volume):
+        started.set()
+        await release.wait()
+        return storage_service.StorageModelScanResult(imported=1)
+
+    async def noop_finish(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(storage_router, "import_existing_models_for_volume", slow_scan)
+    monkeypatch.setattr(storage_router, "_finish_delete", noop_finish)
+
+    await storage_router.scan_volume_models(volume.id, request)
+    await started.wait()
+    task = storage_router._model_scan_tasks[volume.id]
+
+    await storage_router.delete_volume(volume.id, request)
+
+    assert task.cancelled() or task.done()
+    assert volume.id not in storage_router._model_scan_tasks
+    assert volume.id not in storage_router._model_scan_states
+    with pytest.raises(HTTPException) as exc_info:
+        await storage_router.scan_volume_models_status(volume.id, request)
+    assert exc_info.value.status_code == 404
 
 
 @pytest.mark.asyncio

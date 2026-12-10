@@ -135,6 +135,10 @@ status for that namespace instead of blanking every volume.
 
 Use [Model cache](/user-guide/model-cache) when you need to manage downloaded model weights themselves. That page covers cache entries and download logs, while **Storage** manages the underlying reusable volumes.
 
+### Scan for models
+
+When a ready volume has the **Model cache** purpose, its row shows a **Scan for models** action if you have `storage:volume:scan`. It starts the scan Jobs in the background and shows progress; when it finishes, the notice reports how many Model Cache entries were imported, or which node timed out. Lens looks for weights under `<path>/hub/models--*`.
+
 ## Permissions
 
 Storage actions are cluster-scoped like the rest of Lens: maintainers can manage volumes only on clusters they are bound to, while admins can manage volumes on every cluster.
