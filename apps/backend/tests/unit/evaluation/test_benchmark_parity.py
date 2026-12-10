@@ -159,7 +159,7 @@ async def test_workflow_details_mark_pool_deployment_namespaces(monkeypatch):
             namespace="lens-deploy-07",
             status=DeploymentStatus.READY,
             monitoring_setup=None,
-            diagnostics=None,
+            diagnostics=SimpleNamespace(value={"namespace_pool": {"released": True}}),
             endpoint=None,
             provenance={},
         ),
@@ -206,9 +206,9 @@ async def test_workflow_details_mark_pool_deployment_namespaces(monkeypatch):
     details = await router.get_workflow_run_details("workflow")
 
     deployment_cases = details["cases"][0]["deployment_cases"]
-    assert [(item["namespace"], item["namespace_pool"]) for item in deployment_cases] == [
-        ("lens-deploy-07", True),
-        ("llmd-qwen-custom", False),
+    assert [(item["namespace"], item["namespace_pool"], item["namespace_released"]) for item in deployment_cases] == [
+        ("lens-deploy-07", True, True),
+        ("llmd-qwen-custom", False, None),
     ]
 
 

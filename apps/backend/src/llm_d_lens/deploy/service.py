@@ -145,6 +145,41 @@ async def _release_pool_namespace(
         return f"Namespace {execution.namespace} could not be returned to the pool: {error}"
 
 
+def _record_namespace_pool_release(
+    execution: DeploymentExecution | None,
+    *,
+    namespace: str | None,
+    warning: str | None,
+) -> None:
+    """Record whether a failed deployment returned its pool namespace to the pool.
+
+    Best-effort like ``_release_pool_namespace``: a bookkeeping failure must not
+    mask the create/kill/clean outcome, so the marker is simply omitted on error.
+    """
+    try:
+        if execution is None or not namespace:
+            return
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace, pool_managed  # noqa: PLC0415
+
+        if not is_pool_namespace(namespace):
+            return
+        cluster_id = str((execution.provenance or {}).get("cluster_server_id") or "").strip()
+        if not cluster_id or not pool_managed(cluster_id):
+            return
+        diagnostics = execution.diagnostics
+        if diagnostics is None:
+            return
+        value = dict(diagnostics.value or {})
+        value["namespace_pool"] = {
+            "namespace": namespace,
+            "released": warning is None,
+            **({"warning": warning} if warning else {}),
+        }
+        diagnostics.value = value
+    except Exception:  # noqa: BLE001 - release bookkeeping must not fail the operation
+        logger.debug("Could not record pool namespace release for %s", namespace, exc_info=True)
+
+
 def _initial_metadata(request: DeploymentCreateRequest) -> DeploymentMetadata:
     return DeploymentMetadata(description=str(request.provenance.get("description") or "").strip())
 
@@ -891,6 +926,7 @@ class GuideAdapterDeploymentService:
                 # Readiness failed after resources existed: cleanup already ran above, so the
                 # namespace claim must not stay occupied and non-expiring.
                 warning = await _release_pool_namespace(execution, cleaned_up=bool((cleanup or {}).get("cleaned_up")))
+                _record_namespace_pool_release(execution, namespace=namespace, warning=warning)
                 if warning:
                     execution.diagnostics.value["cleanup"] = {
                         **(cleanup or {}),
@@ -938,7 +974,9 @@ class GuideAdapterDeploymentService:
                 # namespace once cleanup has run so a failed deployment never keeps an
                 # occupied, non-expiring Lease; when cleanup was incomplete the namespace
                 # is marked unavailable instead of reusable. Cancellation also releases.
-                await _release_pool_namespace(failed, cleaned_up=bool(cleanup and cleanup.get("cleaned_up")))
+                warning = await _release_pool_namespace(failed, cleaned_up=bool(cleanup and cleanup.get("cleaned_up")))
+                _record_namespace_pool_release(failed, namespace=namespace, warning=warning)
+                failed = self._store(failed)
             if isinstance(error, asyncio.CancelledError):
                 raise DeploymentCreationCancelled(failed) from error
             return failed
@@ -1005,6 +1043,7 @@ class GuideAdapterDeploymentService:
                 "updated_at": datetime.now(UTC),
             }
         )
+        _record_namespace_pool_release(updated, namespace=execution.namespace, warning=warning)
         self._provider_executions.pop(execution.execution_id, None)
         return self._store(updated)
 
@@ -1057,6 +1096,40 @@ class GuideAdapterDeploymentService:
     async def clean(
         self, execution: DeploymentExecution, *, preserve_rendered_overlay: bool = False
     ) -> DeploymentExecution:
+        from llm_d_lens.deploy.executions import (  # noqa: PLC0415
+            _recorded_namespace_release,
+            _stop_execution_port_forward,
+        )
+
+        if _recorded_namespace_release(execution) is True:
+            # The failed deployment already returned this pool namespace to the
+            # pool; another claim may own it now, so never read or clean it again.
+            self._provider_executions.pop(execution.execution_id, None)
+            await _stop_execution_port_forward(execution)
+            existing_diagnostics = execution.diagnostics
+            existing_value = (
+                existing_diagnostics.value
+                if existing_diagnostics is not None and isinstance(existing_diagnostics.value, dict)
+                else {}
+            )
+            return self._store(
+                execution.model_copy(
+                    update={
+                        "status": DeploymentStatus.CLEANED,
+                        "diagnostics": VersionedPayload(
+                            schema_version="deploy-diagnostics.v1",
+                            value={
+                                **existing_value,
+                                "cleanup": {
+                                    "cleaned_up": True,
+                                    "reason": "namespace_pool_already_released",
+                                },
+                            },
+                        ),
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+            )
         provider_state = self._provider_executions.get(execution.execution_id)
         if provider_state is None and not self._has_provider_context(execution):
             # The execution failed before any cluster resource was created, so
@@ -1096,12 +1169,15 @@ class GuideAdapterDeploymentService:
         except BaseException:
             # Release the namespace Lease even when resource cleanup fails (the
             # namespace is then marked unavailable until it is empty again).
-            await _release_pool_namespace(execution, cleaned_up=False)
+            warning = await _release_pool_namespace(execution, cleaned_up=False)
+            _record_namespace_pool_release(execution, namespace=execution.namespace, warning=warning)
+            try:
+                self._store(execution.model_copy())
+            except Exception:  # noqa: BLE001 - bookkeeping must not mask the original error
+                logger.debug("Could not persist pool release marker for %s", execution.execution_id, exc_info=True)
             raise
         # Resources were cleaned (even if only partially): the old local tunnel
         # must not survive a later record-deletion failure.
-        from llm_d_lens.deploy.executions import _stop_execution_port_forward  # noqa: PLC0415
-
         await _stop_execution_port_forward(execution)
         cluster_id = str((execution.provenance or {}).get("cluster_server_id") or "") or None
         pool_namespace = False
@@ -1294,18 +1370,18 @@ class GuideAdapterDeploymentService:
         cleanup["rendered_overlay_removed"] = overlay_removed
         status = DeploymentStatus.CLEANED if cleanup.get("cleaned_up", False) else execution.status
         self._provider_executions.pop(execution.execution_id, None)
-        return self._store(
-            execution.model_copy(
-                update={
-                    "status": status,
-                    "diagnostics": VersionedPayload(
-                        schema_version="deploy-diagnostics.v1",
-                        value={"snapshot": diagnostics, "cleanup": cleanup},
-                    ),
-                    "updated_at": datetime.now(UTC),
-                }
-            )
+        updated = execution.model_copy(
+            update={
+                "status": status,
+                "diagnostics": VersionedPayload(
+                    schema_version="deploy-diagnostics.v1",
+                    value={"snapshot": diagnostics, "cleanup": cleanup},
+                ),
+                "updated_at": datetime.now(UTC),
+            }
         )
+        _record_namespace_pool_release(updated, namespace=execution.namespace, warning=pool_warning)
+        return self._store(updated)
 
     async def get(self, execution_id: str) -> DeploymentExecution:
         try:
@@ -1400,6 +1476,18 @@ class GuideAdapterDeploymentService:
                 status = DeploymentStatus.DEPLOYING
         elif execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
             status = DeploymentStatus.FAILED
+        value: dict[str, Any] = {"snapshot": diagnostics, "readiness": readiness.reasons}
+        previous_diagnostics = execution.diagnostics
+        if (
+            status == DeploymentStatus.FAILED
+            and previous_diagnostics is not None
+            and isinstance(previous_diagnostics.value, dict)
+        ):
+            namespace_pool = previous_diagnostics.value.get("namespace_pool")
+            if isinstance(namespace_pool, dict):
+                # The release marker describes the record, not the last snapshot:
+                # a readiness refresh must not make a released pool claim look owned.
+                value["namespace_pool"] = namespace_pool
         return self._store(
             execution.model_copy(
                 update={
@@ -1407,7 +1495,7 @@ class GuideAdapterDeploymentService:
                     "endpoint": endpoint,
                     "diagnostics": VersionedPayload(
                         schema_version="deploy-diagnostics.v1",
-                        value={"snapshot": diagnostics, "readiness": readiness.reasons},
+                        value=value,
                     ),
                     "updated_at": datetime.now(UTC),
                 }

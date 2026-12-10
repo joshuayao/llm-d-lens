@@ -236,8 +236,18 @@ export function DeleteDeploymentModal({
 
             {poolNamespace ? (
                 <p className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5 text-[11px] leading-relaxed text-slate-400">
-                    Namespace <span className="font-mono text-slate-300">{deployment.namespace || '—'}</span>{' '}
-                    returns to the deployment pool.
+                    {deployment.namespace_released === true ? (
+                        <>
+                            Namespace <span className="font-mono text-slate-300">{deployment.namespace || '—'}</span>{' '}
+                            was already cleaned up and returned to the deployment pool. Deleting removes
+                            only the Lens record; no cluster resources are touched.
+                        </>
+                    ) : (
+                        <>
+                            Namespace <span className="font-mono text-slate-300">{deployment.namespace || '—'}</span>{' '}
+                            returns to the deployment pool.
+                        </>
+                    )}
                 </p>
             ) : (
                 <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">

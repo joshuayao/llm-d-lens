@@ -261,7 +261,14 @@ export function DeploymentDetailsModal({ deployment, clusterNameById = {}, onClo
                 <SectionCard icon={Server} title="Cluster & Environment">
                     <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <Fact label="Cluster" value={clusterNameById[deployment.cluster_id] || deployment.cluster_id} />
-                        <Fact label="Namespace" value={deployment.namespace} mono copyable />
+                        <div className="min-w-0">
+                            <Fact label="Namespace" value={deployment.namespace} mono copyable />
+                            {deployment.namespace_pool === true && deployment.namespace_released === true && (
+                                <span className="mt-1 inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                                    Returned to the deployment pool
+                                </span>
+                            )}
+                        </div>
                         <Fact label="Cluster Session ID" value={deployment.cluster_session_id} mono copyable />
                         <Fact label="Storage Type" value={deployment.storage_type} />
                         <Fact label="Storage Reference" value={storageDetail} mono />

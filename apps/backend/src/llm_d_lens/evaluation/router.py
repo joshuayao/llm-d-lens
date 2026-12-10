@@ -10437,6 +10437,7 @@ async def get_workflow_run(workflow_id: str, request: Request = None) -> dict:
     response_model_exclude_unset=True,
 )
 async def get_workflow_run_details(workflow_id: str, request: Request = None) -> dict:
+    from llm_d_lens.deploy.executions import _recorded_namespace_release
     from llm_d_lens.deploy.namespace_pool import is_pool_namespace
 
     try:
@@ -10508,6 +10509,7 @@ async def get_workflow_run_details(workflow_id: str, request: Request = None) ->
                             "execution_id": case.execution_id,
                             "namespace": execution.namespace if execution else None,
                             "namespace_pool": bool(execution and is_pool_namespace(execution.namespace)),
+                            "namespace_released": _recorded_namespace_release(execution),
                             "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
                             "execution_status": execution.status if execution else None,
                             "monitoring_setup": execution.monitoring_setup if execution else None,
@@ -10553,6 +10555,7 @@ async def get_workflow_run_details(workflow_id: str, request: Request = None) ->
                     "execution_id": case.execution_id,
                     "namespace": execution.namespace if execution else None,
                     "namespace_pool": bool(execution and is_pool_namespace(execution.namespace)),
+                    "namespace_released": _recorded_namespace_release(execution),
                     "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
                     "execution_status": execution.status if execution else None,
                     "monitoring_setup": execution.monitoring_setup if execution else None,

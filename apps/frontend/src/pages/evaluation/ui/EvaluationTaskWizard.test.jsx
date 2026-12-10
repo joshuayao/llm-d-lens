@@ -1215,6 +1215,38 @@ test('deployment delete confirmation names the pool namespace return', () => {
     );
 });
 
+test('deployment delete confirmation marks an already released pool namespace', () => {
+    assert.equal(
+        deploymentDeleteConfirmation({
+            id: 'dep-case-4',
+            namespace: 'lens-deploy-09',
+            namespace_pool: true,
+            namespace_released: true,
+        }),
+        'Delete deployment dep-case-4? Namespace lens-deploy-09 was already returned to the deployment pool; this removes only the Lens record.',
+    );
+    for (const released of [false, null]) {
+        assert.equal(
+            deploymentDeleteConfirmation({
+                id: 'dep-case-5',
+                namespace: 'lens-deploy-10',
+                namespace_pool: true,
+                namespace_released: released,
+            }),
+            'Delete deployment dep-case-5? Namespace lens-deploy-10 returns to the deployment pool.',
+        );
+    }
+    assert.equal(
+        deploymentDeleteConfirmation({
+            id: 'dep-case-6',
+            namespace: 'llmd-qwen-custom',
+            namespace_pool: false,
+            namespace_released: true,
+        }),
+        'Delete deployment dep-case-6 and its Kubernetes namespace? This cannot be undone.',
+    );
+});
+
 test('OptimizationEvaluationDetails surfaces post-verify retryEvaluationWorkflow failure in page alert', async (t) => {
     let retryAttempts = 0;
     await withWizardDom(

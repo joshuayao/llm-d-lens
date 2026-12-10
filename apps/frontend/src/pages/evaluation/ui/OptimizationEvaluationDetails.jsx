@@ -344,9 +344,12 @@ function resolveGuideType(details) {
 // eslint-disable-next-line react-refresh/only-export-components
 export function deploymentDeleteConfirmation(item) {
     const namespace = item?.namespace || "";
-    return Boolean(item?.namespace_pool) && namespace
-        ? `Delete deployment ${item.id}? Namespace ${namespace} returns to the deployment pool.`
-        : `Delete deployment ${item.id} and its Kubernetes namespace? This cannot be undone.`;
+    if (!item?.namespace_pool || !namespace) {
+        return `Delete deployment ${item.id} and its Kubernetes namespace? This cannot be undone.`;
+    }
+    return item?.namespace_released === true
+        ? `Delete deployment ${item.id}? Namespace ${namespace} was already returned to the deployment pool; this removes only the Lens record.`
+        : `Delete deployment ${item.id}? Namespace ${namespace} returns to the deployment pool.`;
 }
 
 export default function OptimizationEvaluationDetails({ onNavigate }) {

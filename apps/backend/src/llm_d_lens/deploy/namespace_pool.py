@@ -58,6 +58,12 @@ TOTAL_WARNING_THRESHOLD = 100
 DEFAULT_LEASE_DURATION_SECONDS = 1800
 DEFAULT_LOW_WATERMARK = 3
 LEASE_NAME = "lens-namespace-claim"
+#: Detail returned when the kubeconfig cannot read the pool claim Lease; callers must fail closed.
+LEASE_UNREADABLE_DETAIL = "The kubeconfig cannot read the pool claim Lease."
+#: Detail returned when a live Lease belongs to another Lens claim.
+NAMESPACE_HELD_BY_OTHER_DETAIL = "The pool namespace is held by another Lens claim."
+#: Prefix of the detail returned when another non-terminal execution references the namespace.
+NAMESPACE_STILL_REFERENCED_PREFIX = "The pool namespace is still referenced by "
 CLAIM_STATE_ANNOTATION = "lens.llm-d.ai/claim-state"
 POOL_NAMESPACE_LABEL = "lens.llm-d.ai/deployment-pool"
 CLAIM_LOCKED = "locked"
@@ -722,16 +728,16 @@ async def pool_namespace_owned_by(
     try:
         lease = await read_lease(active, namespace)
     except _ForbiddenError:
-        return False, "The kubeconfig cannot read the pool claim Lease."
+        return False, LEASE_UNREADABLE_DETAIL
     except NamespacePoolError as error:
         return False, str(error)
     if lease is not None and (lease.occupied or not lease.expired()):
         if draft_id and lease.holder == holder_identity(cluster_id, draft_id):
             return True, ""
-        return False, "The pool namespace is held by another Lens claim."
+        return False, NAMESPACE_HELD_BY_OTHER_DETAIL
     other = deployment_reference(cluster_id, namespace, exclude_execution_id=execution_id)
     if other is not None:
-        return False, f"The pool namespace is still referenced by {other}."
+        return False, f"{NAMESPACE_STILL_REFERENCED_PREFIX}{other}."
     return True, ""
 
 
@@ -1740,7 +1746,7 @@ async def _create_or_hold_guard_lease(runner: Any, namespace: str, holder: str) 
             return lease, None
         # Never return the winner's LeaseView: callers must fail closed without
         # cleaning or deleting another deployment's Lease.
-        return None, "The pool namespace is held by another Lens claim."
+        return None, NAMESPACE_HELD_BY_OTHER_DETAIL
     lease = await read_lease(runner, namespace)
     if lease is None:
         return None, "Could not hold the claim Lease for cleanup."
@@ -1771,7 +1777,7 @@ async def _guard_claim_for_cleanup(
     if locked_only and lease.occupied:
         return lease, False, "The namespace is occupied by a submitted deployment; delete the deployment instead."
     if not _lease_owned_by(lease, cluster_id, draft_id):
-        return lease, False, "The pool namespace is held by another Lens claim."
+        return lease, False, NAMESPACE_HELD_BY_OTHER_DETAIL
     if not await _update_lease(runner, namespace, lease):
         # A concurrent heartbeat may have renewed it: re-read and only continue
         # when this claim still holds the Lease.
@@ -1784,7 +1790,7 @@ async def _guard_claim_for_cleanup(
         if locked_only and lease.occupied:
             return lease, False, "The namespace is occupied by a submitted deployment; delete the deployment instead."
         if not _lease_owned_by(lease, cluster_id, draft_id):
-            return lease, False, "The pool namespace is held by another Lens claim."
+            return lease, False, NAMESPACE_HELD_BY_OTHER_DETAIL
         return lease, True, None
     lease = await read_lease(runner, namespace)
     if lease is None:
@@ -1795,7 +1801,7 @@ async def _guard_claim_for_cleanup(
     if locked_only and lease.occupied:
         return lease, False, "The namespace is occupied by a submitted deployment; delete the deployment instead."
     if not _lease_owned_by(lease, cluster_id, draft_id):
-        return lease, False, "The pool namespace is held by another Lens claim."
+        return lease, False, NAMESPACE_HELD_BY_OTHER_DETAIL
     return lease, True, None
 
 
@@ -2213,7 +2219,7 @@ async def release_claim(
             "released": False,
             "claimId": draft_id,
             "namespace": entry.namespace,
-            "detail": reason or "The pool namespace is held by another Lens claim.",
+            "detail": reason or NAMESPACE_HELD_BY_OTHER_DETAIL,
         }
     released = False
     taken_over = False

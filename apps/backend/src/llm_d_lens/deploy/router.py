@@ -1556,7 +1556,8 @@ async def patch_execution_runtime_config(
     description=(
         "Delete a deployment execution record and optionally clean up its Kubernetes namespace. "
         "Deployments in a pool namespace always have their workloads cleaned and their claim Lease "
-        "released while the namespace is kept. Use this for definitive deployment teardown and record removal."
+        "released while the namespace is kept. A pool deployment whose namespace was already returned "
+        "to the pool is deleted record-only. Use this for definitive deployment teardown and record removal."
     ),
     operation_id="delete_deployment_execution",
 )
