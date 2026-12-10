@@ -2608,6 +2608,12 @@ def _assert_only_known_cluster_scope_fallbacks(forbidden: list[dict]) -> None:
             return "--all-namespaces" in argv or "-A" in argv  # monitoring discovery fallback
         if argv[:2] == ["kubectl", "get"] and "statefulsets,deployments" in argv[2]:
             return "--all-namespaces" in argv or "-A" in argv  # monitoring discovery fallback
+        if argv[:2] == ["kubectl", "get"] and argv[2] in {
+            "validatingwebhookconfigurations",
+            "mutatingwebhookconfigurations",
+        }:
+            # Optional stale-Istio-webhook probe; unreadable means say nothing.
+            return True
         if argv[:2] == ["kubectl", "get"] and argv[2] == "configmap" and "lens-admin-handoff-" in words:
             # Legacy handoff marker probe; the admin verification ConfigMap is
             # still read in the handoff namespaces.

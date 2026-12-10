@@ -435,6 +435,112 @@ def test_failed_admin_record_operation_states_are_ignored():
     }
 
 
+class _WebhookRunner(FakeRunner):
+    def __init__(self, objects=None, *, forbidden=(), helm=None, stale_namespace=False):
+        super().__init__(objects, forbidden=forbidden, helm=helm)
+        self.stale_namespace = stale_namespace
+
+    async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
+        argv = list(argv)
+        if self.stale_namespace and argv[:2] == ["kubectl", "get"]:
+            target = argv[2] if len(argv) > 2 else ""
+            if target == "namespace" and len(argv) > 3 and argv[3] == "istio-system":
+                return CommandResult(
+                    tuple(argv), 1, "", 'Error from server (NotFound): namespaces "istio-system" not found'
+                )
+            if target == "serviceaccount" and "--namespace" in argv:
+                namespace = argv[argv.index("--namespace") + 1]
+                if namespace == "istio-system":
+                    return CommandResult(
+                        tuple(argv), 1, "", 'Error from server (NotFound): serviceaccounts "default" not found'
+                    )
+        return await super().run(argv, timeout=timeout, input=input)
+
+
+def _webhook_config(kind: str, config: str, webhook: str, namespace: str, service: str) -> dict:
+    return {
+        "metadata": {"name": config},
+        "webhooks": [
+            {
+                "name": webhook,
+                "clientConfig": {"service": {"namespace": namespace, "name": service}},
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_stale_istio_webhooks_are_an_admin_visible_problem():
+    objects = _istio_gatewayclass_objects(
+        [_deploy("istiod", "istio-system", version="1.29.10", labels={"app": "istiod"})]
+    )
+    objects["validatingwebhookconfigurations"] = {
+        "items": [
+            _webhook_config(
+                "validating",
+                "istiod-default-validator",
+                "validation.istio.io",
+                "istio-system",
+                "istiod",
+            )
+        ]
+    }
+    objects["mutatingwebhookconfigurations"] = {
+        "items": [
+            _webhook_config(
+                "mutating",
+                "istio-sidecar-injector",
+                "rev.namespace.sidecar-injector.istio.io",
+                "istio-system",
+                "istiod",
+            )
+        ]
+    }
+    result = (await detection.detect_components(_WebhookRunner(objects, stale_namespace=True), _plan()))[
+        "gateway:istio"
+    ]
+    assert result.state == detection.COMPONENT_STATE_VERSION_UNKNOWN
+    assert "istiod-default-validator" in (result.detail or "")
+    assert "istio-sidecar-injector" in (result.detail or "")
+    assert "kubectl delete validatingwebhookconfiguration istiod-default-validator" in (result.detail or "")
+    assert "LENS_ALLOW_STALE_ISTIO_WEBHOOKS=1" in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_live_istio_webhooks_are_reused():
+    objects = _istio_gatewayclass_objects(
+        [_deploy("istiod", "istio-system", version="1.29.10", labels={"app": "istiod"})]
+    )
+    objects["validatingwebhookconfigurations"] = {
+        "items": [
+            _webhook_config("validating", "istiod-default-validator", "validation.istio.io", "istio-system", "istiod")
+        ]
+    }
+    objects["mutatingwebhookconfigurations"] = {"items": []}
+    objects["services"] = {"items": [{"metadata": {"name": "istiod", "namespace": "istio-system"}}]}
+    result = (await detection.detect_components(_WebhookRunner(objects), _plan()))["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert "Stale Istio webhook" not in (result.detail or "")
+
+
+@pytest.mark.asyncio
+async def test_unreadable_istio_webhooks_do_not_change_detection():
+    objects = _istio_gatewayclass_objects(
+        [_deploy("istiod", "istio-system", version="1.29.10", labels={"app": "istiod"})]
+    )
+    result = (
+        await detection.detect_components(
+            FakeRunner(
+                objects,
+                forbidden={"validatingwebhookconfigurations", "mutatingwebhookconfigurations"},
+            ),
+            _plan(),
+        )
+    )["gateway:istio"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert "Stale Istio webhook" not in (result.detail or "")
+
+
 def test_failed_admin_record_is_not_merged_as_success_evidence():
     spec = detection._gateway_specs(_plan(gateway={"provider": "istio", "name": "lens-inference-gateway"}))[0]
     verified = detection.ComponentDetection(

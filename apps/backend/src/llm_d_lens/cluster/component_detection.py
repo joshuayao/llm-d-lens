@@ -575,6 +575,8 @@ class _Inventory:
     prometheuses: list[Mapping[str, Any]] | None = None
     servicemonitors: list[Mapping[str, Any]] | None = None
     releases: list[Mapping[str, Any]] | None = None
+    validating_webhooks: list[Mapping[str, Any]] | None = None
+    mutating_webhooks: list[Mapping[str, Any]] | None = None
     api_groups: set[str] | None = None
     unreadable: set[str] = field(default_factory=set)
     #: Namespace-scoped reads, keyed by ``(kind, namespace)``. Lens-owned
@@ -640,6 +642,22 @@ class _Inventory:
                 "services", ["kubectl", "get", "services", "--all-namespaces", "-o", "json"]
             )
         return self.services
+
+    async def load_validating_webhooks(self):
+        if self.validating_webhooks is None:
+            self.validating_webhooks = await self._load(
+                "validatingwebhooks",
+                ["kubectl", "get", "validatingwebhookconfigurations", "-o", "json"],
+            )
+        return self.validating_webhooks
+
+    async def load_mutating_webhooks(self):
+        if self.mutating_webhooks is None:
+            self.mutating_webhooks = await self._load(
+                "mutatingwebhooks",
+                ["kubectl", "get", "mutatingwebhookconfigurations", "-o", "json"],
+            )
+        return self.mutating_webhooks
 
     async def load_endpoints(self):
         if self.endpoints is None:
@@ -1821,7 +1839,78 @@ def _gateway_class_without_control_plane(spec: DetectionSpec, class_name: str, n
     )
 
 
+def _stale_istio_webhook_detail(entries: Sequence[tuple[str, str, str, str]]) -> str:
+    summaries = ", ".join(f"{kind} {config} -> {target} ({reason})" for kind, config, target, reason in entries)
+    commands: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for kind, config, _target, _reason in entries:
+        if (kind, config) in seen:
+            continue
+        seen.add((kind, config))
+        commands.append(f"kubectl delete {kind} {config}")
+    return (
+        "Stale Istio webhook configurations target missing objects and would reject the administrator apply: "
+        f"{summaries}. Verify they are stale, then delete them: {'; '.join(commands)}. "
+        "Re-run with LENS_ALLOW_STALE_ISTIO_WEBHOOKS=1 to skip this check after verifying."
+    )
+
+
+async def _stale_istio_webhook_entries(
+    inventory: _Inventory, spec: DetectionSpec
+) -> list[tuple[str, str, str, str]] | None:
+    """Return stale Istio webhook targets, or ``None`` when they are unreadable."""
+    validating = await inventory.load_validating_webhooks()
+    mutating = await inventory.load_mutating_webhooks()
+    if validating is None or mutating is None:
+        return None
+    entries: list[tuple[str, str, str, str]] = []
+    for kind, configs in (
+        ("validatingwebhookconfiguration", validating),
+        ("mutatingwebhookconfiguration", mutating),
+    ):
+        for config in configs:
+            metadata = config.get("metadata") or {}
+            config_name = str(metadata.get("name") or "")
+            webhooks = config.get("webhooks") or []
+            if "istio" not in config_name.lower() and not any(
+                "istio" in str(webhook.get("name") or "").lower() for webhook in webhooks
+            ):
+                continue
+            for webhook in webhooks:
+                service = (webhook.get("clientConfig") or {}).get("service") or {}
+                namespace = str(service.get("namespace") or "")
+                name = str(service.get("name") or "")
+                if not namespace or not name:
+                    continue
+                if namespace == spec.namespace and name == "istiod":
+                    # The Lens install owns this target; it will exist after install.
+                    continue
+                namespace_exists = await inventory.namespace_exists(namespace)
+                if namespace_exists is None:
+                    continue
+                if namespace_exists is False:
+                    entries.append((kind, config_name, f"{namespace}/{name}", f"namespace {namespace} not found"))
+                    continue
+                services = await inventory.load_services_in(namespace)
+                if services is None:
+                    continue
+                if not any(str((item.get("metadata") or {}).get("name") or "") == name for item in services):
+                    entries.append((kind, config_name, f"{namespace}/{name}", f"service {namespace}/{name} not found"))
+    return entries
+
+
 async def _detect_gatewayclass(inventory: _Inventory, spec: DetectionSpec) -> ComponentDetection:
+    if spec.key == "gateway:istio":
+        stale = await _stale_istio_webhook_entries(inventory, spec)
+        if stale:
+            return ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=COMPONENT_STATE_VERSION_UNKNOWN,
+                namespace=spec.namespace,
+                required_version=spec.required_version,
+                detail=_stale_istio_webhook_detail(stale),
+            )
     gatewayclasses = await inventory.load_gatewayclasses()
     if gatewayclasses is None:
         if spec.object_name:

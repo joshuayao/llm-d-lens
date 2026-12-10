@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -1720,6 +1721,112 @@ def render_helm_pending_recovery_function() -> list[str]:
         "  return 0",
         "}",
     ]
+
+
+#: go-template row for one webhook that targets a Service. A webhook that only
+#: configures ``clientConfig.url`` has no ``.clientConfig.service``; the guards
+#: below drop it instead of printing ``<no value>`` or failing the whole listing.
+ISTIO_WEBHOOK_ROW_TEMPLATE = (
+    "{{if .clientConfig}}{{if .clientConfig.service}}"
+    "{{$c}}|{{.name}}|{{.clientConfig.service.namespace}}|{{.clientConfig.service.name}}"
+    '{{"\\n"}}{{end}}{{end}}'
+)
+ISTIO_WEBHOOK_TEMPLATE = (
+    "{{range .items}}{{$c := .metadata.name}}{{range .webhooks}}" + ISTIO_WEBHOOK_ROW_TEMPLATE + "{{end}}{{end}}"
+)
+
+
+def render_istio_webhook_preflight_function() -> list[str]:
+    """Return bash lines for the stale Istio webhook preflight.
+
+    The preflight lists Validating/MutatingWebhookConfigurations, keeps the
+    entries whose config or webhook name mentions Istio, and reports only the
+    ones whose target namespace or Service is genuinely ``NotFound``. Any other
+    lookup failure (for example 403) warns and continues, so an unreadable
+    optional check never blocks the administrator apply. The template skips
+    URL-only webhooks, which have no Service to verify.
+
+    Both the cluster administrator script and the model-service ``gateway_repair``
+    handoff render this same function.
+    """
+    body = r"""lens_istio_webhook_targets() {
+  local kind="$1" entries="$2" cfg wh ns svc cfg_lower wh_lower reason
+  local ns_err="" svc_err="" ns_rc=0 svc_rc=0
+  while IFS='|' read -r cfg wh ns svc; do
+    [[ -n "$cfg" && -n "$wh" ]] || continue
+    case "$ns" in ""|'<no value>') continue ;; esac
+    case "$svc" in ""|'<no value>') continue ;; esac
+    ns_rc=0
+    svc_rc=0
+    cfg_lower="$(printf '%s' "$cfg" | tr '[:upper:]' '[:lower:]')"
+    wh_lower="$(printf '%s' "$wh" | tr '[:upper:]' '[:lower:]')"
+    case "$cfg_lower$wh_lower" in *istio*) ;; *) continue ;; esac
+    if [[ "$ns" == "$LENS_INSTALL_NAMESPACE" && "$svc" == "$LENS_ISTIOD_SERVICE" ]]; then
+      continue
+    fi
+    ns_err="$(kubectl get namespace "$ns" 2>&1 >/dev/null)" || ns_rc=$?
+    if (( ns_rc != 0 )); then
+      case "$ns_err" in
+        *NotFound*|*"not found"*)
+          reason="namespace $ns not found" ;;
+        *)
+          printf 'warning: could not read namespace %s (%s); skipping the stale webhook check for %s\n' \
+            "$ns" "$ns_err" "$cfg" >&2
+          continue ;;
+      esac
+    else
+      svc_err="$(kubectl get service "$svc" -n "$ns" 2>&1 >/dev/null)" || svc_rc=$?
+      if (( svc_rc != 0 )); then
+        case "$svc_err" in
+          *NotFound*|*"not found"*)
+            reason="service $ns/$svc not found" ;;
+          *)
+            printf 'warning: could not read service %s/%s (%s); skipping the stale webhook check for %s\n' \
+              "$ns" "$svc" "$svc_err" "$cfg" >&2
+            continue ;;
+        esac
+      else
+        continue
+      fi
+    fi
+    printf '%s|%s|%s/%s|%s\n' "$kind" "$cfg" "$ns" "$svc" "$reason"
+  done <<< "$entries"
+}
+
+lens_check_stale_istio_webhooks() {
+  local allow="${LENS_ALLOW_STALE_ISTIO_WEBHOOKS:-0}"
+  local template=__LENS_ISTIO_WEBHOOK_TEMPLATE__
+  local validating="" mutating="" validating_rc=0 mutating_rc=0 stale="" seen="" kind cfg target reason
+  if [[ "$allow" == "1" ]]; then return 0; fi
+  validating="$(kubectl get validatingwebhookconfigurations -o go-template="$template" 2>/dev/null)" || validating_rc=$?
+  mutating="$(kubectl get mutatingwebhookconfigurations -o go-template="$template" 2>/dev/null)" || mutating_rc=$?
+  if (( validating_rc != 0 )); then
+    printf 'warning: could not list ValidatingWebhookConfigurations; skipping the stale Istio webhook preflight\n' >&2
+  else
+    stale="$(lens_istio_webhook_targets validatingwebhookconfiguration "$validating")"
+  fi
+  if (( mutating_rc != 0 )); then
+    printf 'warning: could not list MutatingWebhookConfigurations; skipping the stale Istio webhook preflight\n' >&2
+  else
+    stale="${stale}${stale:+$'\n'}$(lens_istio_webhook_targets mutatingwebhookconfiguration "$mutating")"
+  fi
+  [[ -n "$stale" ]] || return 0
+  printf 'Stale Istio webhook configurations target missing objects and would reject the administrator apply:\n' >&2
+  while IFS='|' read -r kind cfg target reason; do
+    [[ -n "$kind" ]] || continue
+    printf '  %s %s -> %s (%s)\n' "$kind" "$cfg" "$target" "$reason" >&2
+  done <<< "$stale"
+  printf 'Verify they are stale, then delete them:\n' >&2
+  while IFS='|' read -r kind cfg target reason; do
+    [[ -n "$kind" ]] || continue
+    if [[ "$seen" == *"|$kind|$cfg|"* ]]; then continue; fi
+    seen="${seen}|$kind|$cfg|"
+    printf '  kubectl delete %s %s\n' "$kind" "$cfg" >&2
+  done <<< "$stale"
+  printf 'Re-run with LENS_ALLOW_STALE_ISTIO_WEBHOOKS=1 to skip this check after verifying.\n' >&2
+  exit 1
+}"""
+    return body.replace("__LENS_ISTIO_WEBHOOK_TEMPLATE__", shlex.quote(ISTIO_WEBHOOK_TEMPLATE)).splitlines()
 
 
 async def namespace_exists(namespace: str, *, cluster_id: str | None = None) -> bool:

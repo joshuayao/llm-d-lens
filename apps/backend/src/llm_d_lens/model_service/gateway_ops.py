@@ -63,6 +63,7 @@ from llm_d_lens.infrastructure.kubernetes import (
     merge_tolerations,
     recover_pending_helm_release,
     render_helm_pending_recovery_function,
+    render_istio_webhook_preflight_function,
     render_node_schedulability_preflight_function,
     scoped_runner,
     stop_port_forward_for,
@@ -4762,6 +4763,7 @@ class GatewayOpsService:
         gw_name: str = DEFAULT_GATEWAY_NAME,
         gw_provider: str = DEFAULT_PROVIDER,
         rbac_lines: Sequence[str] = (),
+        lens_namespace: str = "",
     ) -> str:
         """Render a self-contained, idempotent pure bash+kubectl+helm Orchestration administrator script."""
         cluster_label = _sanitize_k8s_label_value(cluster_id)
@@ -4786,6 +4788,8 @@ class GatewayOpsService:
             f"GATEWAY_PROVIDER={shlex.quote(gw_provider)}",
             f"MARKER_NAMESPACE={shlex.quote(marker_namespace)}",
             f"MARKER_NAME={shlex.quote(marker_name)}",
+            f"LENS_INSTALL_NAMESPACE={shlex.quote(lens_namespace)}",
+            "LENS_ISTIOD_SERVICE='istiod'",
             f"DESIRED_HASH={shlex.quote(desired_hash)}",
             f"DESIRED_HASH16={shlex.quote(desired_hash16)}",
             f"MODE={shlex.quote(mode)}",
@@ -5036,6 +5040,10 @@ class GatewayOpsService:
             *render_helm_pending_recovery_function(),
             "",
         ]
+        needs_istio_webhook_preflight = mode in ("gateway_repair", "all") and gw_provider == "istio"
+        if needs_istio_webhook_preflight:
+            lines.extend(render_istio_webhook_preflight_function())
+            lines.append("")
         if epp_targets:
             jsonpath_args = "'{.spec.template.spec.containers[*].args}'"
             jsonpath_rows = '\'{range .spec.template.spec.containers[*]}{.name}{"\\t"}{.args[*]}{"\\n"}{end}\''
@@ -5106,6 +5114,10 @@ class GatewayOpsService:
                     "",
                 ]
             )
+
+        if needs_istio_webhook_preflight:
+            lines.append("lens_check_stale_istio_webhooks")
+            lines.append("")
 
         # 1. Stale/deleted resources cleanup (idempotent)
         for item in delete_items:
@@ -5941,6 +5953,7 @@ class GatewayOpsService:
             gw_name=gw_name,
             gw_provider=gw_provider,
             rbac_lines=rbac_lines,
+            lens_namespace=str(getattr(cluster, "lens_namespace", None) or ""),
         )
         raw_state = saved_state or {}
         verified_hash = raw_state.get("verifiedHash")

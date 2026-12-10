@@ -1957,6 +1957,7 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
         '  echo "Error from server (NotFound): gatewayclasses.gateway.networking.k8s.io not found" >&2\n'
         "  exit 1\n"
         "fi\n"
+        'if [[ "$1" == "get" && "$2" == "endpoints" ]]; then printf \'10.0.0.1 \'; fi\n'
         'if [[ "$1" == "apply" ]]; then\n'
         '  prev=""\n'
         '  for arg in "$@"; do\n'
@@ -2782,6 +2783,7 @@ def _setup_isolated_bin(bindir: Path, *, exclude: set[str] | frozenset[str] = fr
         "mv",
         "printf",
         "rm",
+        "sleep",
         "tar",
         "uname",
         "wget",
@@ -2802,6 +2804,7 @@ def _install_fake_kubectl(bindir: Path) -> None:
     kubectl.write_text(
         "#!/usr/bin/env bash\n"
         "set -e\n"
+        'if [[ "$1" == "get" && "$2" == "endpoints" ]]; then printf \'10.0.0.1 \'; exit 0; fi\n'
         'if [[ "$1" == "apply" ]]; then\n'
         '  file=""; prev=""\n'
         '  for arg in "$@"; do if [[ "$prev" == "-f" ]]; then file="$arg"; fi; prev="$arg"; done\n'
@@ -4621,6 +4624,8 @@ case "$1" in
           *controllerName*) printf 'istio.io/gateway-controller' ;;
         esac ;;
       deployments|deployments,statefulsets,daemonsets|services) exit 0 ;;
+      endpoints) printf '10.0.0.1 '; exit 0 ;;
+      validatingwebhookconfiguration) exit 0 ;;
     esac ;;
 esac
 exit 0
@@ -4746,3 +4751,360 @@ def test_failed_run_does_not_overwrite_the_admin_verification_record(tmp_path):
 
     assert "lens-admin-verification" in complete_log
     assert "lens-admin-verification" not in failed_log
+
+
+def _run_istio_admin_script(tmp_path, monkeypatch, *, webhook_mode: str, ready: bool = True):
+    from llm_d_lens.infrastructure.network import hostinfo
+    from llm_d_lens.versions import gateway_provider_version
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3003)
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": LENS_NAMESPACE,
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    generated = _render(
+        plan,
+        ["gateway.provider.0", "gateway.authz"],
+        completed_operation_ids=("gateway.namespace", "gateway.crds", "gateway.manifests"),
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl_log = tmp_path / "kubectl.log"
+    istioctl_log = tmp_path / "istioctl.log"
+
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+printf '%s\n' "$*" >> "$KUBECTL_LOG"
+case "$1" in
+  get)
+    case "$2" in
+      validatingwebhookconfigurations|mutatingwebhookconfigurations)
+        if [[ "$WEBHOOK_MODE" == "forbidden" ]]; then
+          echo "Error from server (Forbidden): forbidden" >&2
+          exit 1
+        fi
+        case "$2:$WEBHOOK_MODE" in
+          *:url)
+            # A URL-only webhook has no clientConfig.service. The real template
+            # emits a row only inside the service guard; an unguarded template
+            # would print <no value> here and make the script abort.
+            case "$*" in
+              *'{{if .clientConfig}}'*) ;;
+              *) printf 'istio-url-validator|url.example|<no value>|<no value>\n' ;;
+            esac
+            exit 0 ;;
+          validatingwebhookconfigurations:stale)
+            printf 'istiod-default-validator|validation.istio.io|istio-system|istiod\n' ;;
+          validatingwebhookconfigurations:live)
+            printf 'istiod-default-validator|validation.istio.io|istio-system|istiod\n' ;;
+          validatingwebhookconfigurations:namespace-forbidden|validatingwebhookconfigurations:service-forbidden)
+            printf 'istiod-default-validator|validation.istio.io|istio-system|istiod\n' ;;
+          mutatingwebhookconfigurations:namespace-forbidden|mutatingwebhookconfigurations:service-forbidden)
+            printf 'istio-sidecar-injector|rev.namespace.sidecar-injector.istio.io|istio-system|istiod\n' ;;
+          validatingwebhookconfigurations:own)
+            printf 'istiod-default-validator|validation.istio.io|lens-system-0123456789abcdef|istiod\n' ;;
+          mutatingwebhookconfigurations:stale)
+            printf 'istio-sidecar-injector|rev.namespace.sidecar-injector.istio.io|istio-system|istiod\n' ;;
+          mutatingwebhookconfigurations:live)
+            printf 'istio-sidecar-injector|rev.namespace.sidecar-injector.istio.io|istio-system|istiod\n' ;;
+        esac
+        exit 0 ;;
+      namespace)
+        if [[ "$WEBHOOK_MODE" == "stale" && "$3" == "istio-system" ]]; then
+          echo "Error from server (NotFound): namespaces not found" >&2
+          exit 1
+        fi
+        if [[ "$WEBHOOK_MODE" == "namespace-forbidden" && "$3" == "istio-system" ]]; then
+          echo "Error from server (Forbidden): namespaces \"istio-system\" is forbidden" >&2
+          exit 1
+        fi
+        printf 'namespace/%s\n' "$3" ;;
+      service)
+        if [[ "$WEBHOOK_MODE" == "stale" ]]; then
+          echo "Error from server (NotFound): services not found" >&2
+          exit 1
+        fi
+        if [[ "$WEBHOOK_MODE" == "service-forbidden" && "$3" == "istiod" ]]; then
+          echo "Error from server (Forbidden): services \"istiod\" is forbidden" >&2
+          exit 1
+        fi
+        exit 0 ;;
+      serviceaccount)
+        if [[ "$WEBHOOK_MODE" == "stale" ]]; then
+          echo "Error from server (NotFound): serviceaccounts not found" >&2
+          exit 1
+        fi
+        printf 'serviceaccount/default\n' ;;
+      gatewayclasses) printf 'istio.io/gateway-controller|istio\n' ;;
+      gatewayclass)
+        case "$*" in
+          *Accepted*) printf 'True' ;;
+          *controllerName*) printf 'istio.io/gateway-controller' ;;
+        esac ;;
+      gateway) printf 'gateway-uid' ;;
+      endpoints)
+        if [[ "$READY" == "1" ]]; then printf '10.0.0.1 '; fi ;;
+      validatingwebhookconfiguration)
+        if [[ "$READY" != "1" ]]; then
+          echo "Error from server (NotFound): validatingwebhookconfigurations not found" >&2
+          exit 1
+        fi ;;
+      *) exit 0 ;;
+    esac ;;
+  apply)
+    if [[ "$*" == *"-f -"* ]]; then
+      applied="$(cat)"
+      case "$applied" in
+        *"kind: EnvoyFilter"*|*"kind: DestinationRule"*) printf 'ISTIO_APPLY\n' >> "$KUBECTL_LOG" ;;
+      esac
+    fi
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    istioctl = bindir / "istioctl"
+    istioctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == version ]]; then printf \'%s\\n\' "' + gateway_provider_version("istio") + '"; exit 0; fi\n'
+        f"printf '%s\\n' \"$*\" >> {str(istioctl_log)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    istioctl.chmod(0o755)
+
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(kubectl_log),
+        "WEBHOOK_MODE": webhook_mode,
+        "READY": "1" if ready else "0",
+        "LENS_ISTIOD_READY_TIMEOUT_SECONDS": "1",
+        "LENS_CACHE_DIR": str(tmp_path / "cache"),
+        "LENS_COMPONENT_GATEWAY_ISTIO": "absent",
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+    return result, kubectl_log, istioctl_log
+
+
+def test_istio_stale_webhooks_stop_the_admin_script_before_apply(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="stale")
+
+    assert result.returncode != 0
+    assert "istiod-default-validator" in result.stderr
+    assert "istio-sidecar-injector" in result.stderr
+    assert "kubectl delete validatingwebhookconfiguration istiod-default-validator" in result.stderr
+    assert "kubectl delete mutatingwebhookconfiguration istio-sidecar-injector" in result.stderr
+    assert "LENS_ALLOW_STALE_ISTIO_WEBHOOKS=1" in result.stderr
+    assert not istioctl_log.exists() or "install" not in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" not in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_stale_webhook_override_proceeds(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="stale")
+    assert result.returncode != 0
+
+    # Re-run with the explicit override.
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": LENS_NAMESPACE,
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    generated = _render(
+        plan,
+        ["gateway.provider.0", "gateway.authz"],
+        completed_operation_ids=("gateway.namespace", "gateway.crds", "gateway.manifests"),
+    )
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    bindir = tmp_path / "bin"
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(kubectl_log),
+        "WEBHOOK_MODE": "stale",
+        "READY": "1",
+        "LENS_ISTIOD_READY_TIMEOUT_SECONDS": "1",
+        "LENS_CACHE_DIR": str(tmp_path / "cache"),
+        "LENS_COMPONENT_GATEWAY_ISTIO": "absent",
+        "LENS_ALLOW_STALE_ISTIO_WEBHOOKS": "1",
+    }
+    overridden = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+
+    assert overridden.returncode == 0, overridden.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_live_webhooks_proceed(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="live")
+    assert result.returncode == 0, result.stderr
+    assert "Stale Istio webhook" not in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_own_webhook_target_proceeds(tmp_path, monkeypatch):
+    result, _kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="own")
+    assert result.returncode == 0, result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+
+
+def test_istio_webhook_listing_forbidden_warns_and_proceeds(tmp_path, monkeypatch):
+    result, _kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="forbidden")
+    assert result.returncode == 0, result.stderr
+    assert "warning: could not list ValidatingWebhookConfigurations" in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+
+
+def test_istio_readiness_timeout_is_a_clear_error(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="live", ready=False)
+    assert result.returncode != 0
+    assert "Istio did not become ready in namespace" in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" not in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_url_only_webhook_is_skipped_by_the_preflight(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="url")
+
+    assert result.returncode == 0, result.stderr
+    assert "Stale Istio webhook" not in result.stderr
+    assert "<no value>" not in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_webhook_namespace_forbidden_warns_and_proceeds(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(
+        tmp_path, monkeypatch, webhook_mode="namespace-forbidden"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "could not read namespace istio-system" in result.stderr
+    assert "Stale Istio webhook" not in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_webhook_service_forbidden_warns_and_proceeds(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="service-forbidden")
+
+    assert result.returncode == 0, result.stderr
+    assert "could not read service istio-system/istiod" in result.stderr
+    assert "Stale Istio webhook" not in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_webhook_template_skips_url_only_webhooks_with_kubectl():
+    import shutil
+
+    import yaml
+
+    if shutil.which("kubectl") is None:
+        pytest.skip("kubectl is not available to evaluate the go-template")
+
+    from llm_d_lens.infrastructure.kubernetes import ISTIO_WEBHOOK_ROW_TEMPLATE
+
+    template = "{{$c := .metadata.name}}{{range .webhooks}}" + ISTIO_WEBHOOK_ROW_TEMPLATE + "{{end}}"
+
+    def render(webhook: dict) -> subprocess.CompletedProcess:
+        document = {
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "istiod-default-validator"},
+            "webhooks": [webhook],
+        }
+        return subprocess.run(
+            [
+                "kubectl",
+                "create",
+                "-f",
+                "-",
+                "--dry-run=client",
+                "--validate=false",
+                "-o",
+                f"go-template={template}",
+            ],
+            input=yaml.safe_dump(document),
+            text=True,
+            capture_output=True,
+        )
+
+    url_only = render(
+        {
+            "name": "url.example",
+            "clientConfig": {"url": "https://example.com/validate"},
+            "sideEffects": "None",
+            "admissionReviewVersions": ["v1"],
+        }
+    )
+    assert url_only.returncode == 0, url_only.stderr
+    assert url_only.stdout == ""
+
+    service_target = render(
+        {
+            "name": "validation.istio.io",
+            "clientConfig": {"service": {"namespace": "istio-system", "name": "istiod"}},
+            "sideEffects": "None",
+            "admissionReviewVersions": ["v1"],
+        }
+    )
+    assert service_target.returncode == 0, service_target.stderr
+    assert "istiod-default-validator|validation.istio.io|istio-system|istiod" in service_target.stdout
+
+
+def test_gateway_repair_handoff_reuses_the_stale_webhook_preflight():
+    from llm_d_lens.infrastructure.kubernetes import render_istio_webhook_preflight_function
+    from llm_d_lens.model_service.gateway_ops import GatewayOpsService
+
+    preflight = "\n".join(render_istio_webhook_preflight_function())
+
+    def render(mode: str) -> str:
+        return GatewayOpsService._build_handoff_script(
+            cluster_id=CLUSTER_ID,
+            gw_ns=LENS_NAMESPACE,
+            mode=mode,
+            desired_hash="d" * 64,
+            marker_namespace="lens-edit",
+            marker_name="lens-ms-handoff-" + "d" * 16,
+            apply_docs=[
+                {
+                    "apiVersion": "networking.istio.io/v1alpha3",
+                    "kind": "EnvoyFilter",
+                    "metadata": {"name": "lens-authz", "namespace": LENS_NAMESPACE},
+                    "spec": {},
+                }
+            ],
+            delete_items=[],
+            epp_targets=[],
+            ipp_release=None,
+            gw_name="lens-gw",
+            gw_provider="istio",
+            lens_namespace=LENS_NAMESPACE,
+        )
+
+    for mode in ("gateway_repair", "all"):
+        script = render(mode)
+        assert preflight in script
+        assert f"LENS_INSTALL_NAMESPACE={LENS_NAMESPACE}" in script
+        assert script.index("lens_check_stale_istio_webhooks") < script.index("kubectl apply -f - <<")
+        assert subprocess.run(["bash", "-n", "-"], input=script, text=True, capture_output=True).returncode == 0
+
+    routes = render("routes")
+    assert "lens_check_stale_istio_webhooks" not in routes
+    assert "lens_istio_webhook_targets" not in routes
