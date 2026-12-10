@@ -4071,6 +4071,7 @@ async def test_non_admin_bind_invalidates_stale_cache_patches_epp_online_and_ver
         gateway_public_url="http://10.0.0.50:30080/v1",
         gateway_port=30080,
         hf_token_secret_namespace="lens-edit",  # noqa: S106 - namespace fixture
+        lens_namespace="lens-system-e66f4591",
     )
     monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: kubeconfig)
     monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
@@ -4193,7 +4194,7 @@ async def test_non_admin_bind_invalidates_stale_cache_patches_epp_online_and_ver
     handoff = ops.handoff_from_operation(reconcile_op)
     assert handoff is not None
     assert handoff["reconcileStatus"] == "admin_handoff_required"
-    assert handoff["markerNamespace"] == "lens-edit"
+    assert handoff["markerNamespace"] == "lens-system-e66f4591"
     # boot_ns IS permitted, so EPP plaintext patch ran online and is omitted from admin script.
     assert "patch_epp_transport" not in handoff["adminScript"]
     assert len(epp_patches) == 1
@@ -5684,6 +5685,145 @@ def test_handoff_script_mode_scoped_prune_and_gateway_discovery_syntax():
     assert 'svc_ns="$GATEWAY_NAMESPACE"' in envoy_script
     assert "gateway.envoyproxy.io/owning-gateway-name=$GATEWAY_NAME" in envoy_script
     assert 'kubectl get service "$svc_name" -n "$svc_ns"' in envoy_script
+
+
+def test_handoff_script_refuses_wrong_cluster_and_unusable_marker_namespace(tmp_path):
+    import os
+    import subprocess
+
+    script = GatewayOpsService._build_handoff_script(
+        cluster_id="e66f4591",
+        gw_ns="lens-gateway-e66f4591",
+        mode="routes",
+        desired_hash="c" * 64,
+        marker_namespace="lens-access",
+        marker_name="lens-ms-handoff-" + "c" * 16,
+        apply_docs=[],
+        delete_items=[],
+        epp_targets=[],
+        ipp_release=None,
+        gw_name="lens-inference-gateway",
+        gw_provider="istio",
+        expected_api_server="https://10.0.0.9:6443",
+        cluster_name="sprocean-min",
+    )
+    assert "EXPECTED_API_SERVER=https://10.0.0.9:6443" in script
+    assert "CLUSTER_NAME=sprocean-min" in script
+    subprocess.run(["bash", "-n", "-"], input=script, text=True, check=True)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    kubectl = fake_bin / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1 $2" == "config view" ]]; then printf %s "$FAKE_SERVER"; exit 0; fi\n'
+        'if [[ "$1 $2" == "get namespace" ]]; then\n'
+        '  if [[ -n "$FAKE_NS_ERROR" ]]; then echo "$FAKE_NS_ERROR" >&2; exit 1; fi\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+
+    wrong_cluster = subprocess.run(
+        ["bash"],
+        input=script,
+        text=True,
+        capture_output=True,
+        env={**env, "FAKE_SERVER": "https://10.0.0.10:6443", "FAKE_NS_ERROR": ""},
+    )
+    assert wrong_cluster.returncode == 1
+    assert "belongs to Lens cluster sprocean-min (e66f4591, https://10.0.0.9:6443)" in wrong_cluster.stderr
+    assert "10.0.0.10:6443" in wrong_cluster.stderr
+    assert "nothing was changed" in wrong_cluster.stderr
+
+    missing_namespace = subprocess.run(
+        ["bash"],
+        input=script,
+        text=True,
+        capture_output=True,
+        env={
+            **env,
+            "FAKE_SERVER": "https://10.0.0.9:6443",
+            "FAKE_NS_ERROR": 'Error from server (NotFound): namespaces "lens-access" not found',
+        },
+    )
+    assert missing_namespace.returncode == 1
+    assert "marker namespace lens-access is unusable" in missing_namespace.stderr
+
+
+def test_handoff_script_ignores_kubectl_warnings_before_the_marker_preflight(tmp_path):
+    import os
+    import subprocess
+
+    script = GatewayOpsService._build_handoff_script(
+        cluster_id="e66f4591",
+        gw_ns="lens-gateway-e66f4591",
+        mode="routes",
+        desired_hash="d" * 64,
+        marker_namespace="lens-access",
+        marker_name="lens-ms-handoff-" + "d" * 16,
+        apply_docs=[],
+        delete_items=[],
+        epp_targets=[],
+        ipp_release=None,
+        gw_name="lens-inference-gateway",
+        gw_provider="istio",
+        expected_api_server="https://10.0.0.9:6443",
+        cluster_name="sprocean-min",
+    )
+    subprocess.run(["bash", "-n", "-"], input=script, text=True, check=True)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    kubectl = fake_bin / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1 $2" == "config view" ]]; then printf %s "$FAKE_SERVER"; exit 0; fi\n'
+        'if [[ "$1 $2" == "get namespace" ]]; then\n'
+        '  echo "Warning: client version 1.35.0 is newer than server 1.31.0" >&2\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash"],
+        input=script,
+        text=True,
+        capture_output=True,
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "FAKE_SERVER": "https://10.0.0.9:6443",
+        },
+    )
+
+    # A successful lookup that only warns (for example client/server skew) must
+    # not be mistaken for an unusable marker namespace.
+    assert "is unusable" not in result.stderr
+    assert result.returncode == 0, result.stderr
+
+
+def test_deprecated_identity_namespaces_are_never_used_for_handoff_markers(monkeypatch):
+    cluster = SimpleNamespace(
+        lens_namespace="lens-system-cluster-a",
+        hf_token_secret_namespace="lens-edit",  # noqa: S106 - namespace fixture
+    )
+    monkeypatch.setattr(gateway_ops_module, "cluster_kubeconfig_namespace", lambda _cid: "lens-access")
+    service = GatewayOpsService()
+
+    # Old identity namespaces are skipped even when a caller/saved state still names them.
+    assert service._resolve_marker_namespace("cluster-a", cluster, explicit="lens-edit") == "lens-system-cluster-a"
+    assert service._resolve_marker_namespace("cluster-a", cluster, explicit="lens-access") == "lens-system-cluster-a"
+    assert service._resolve_marker_namespace("cluster-a", cluster) == "lens-system-cluster-a"
+
+    # An explicit non-deprecated namespace is still honored.
+    assert service._resolve_marker_namespace("cluster-a", cluster, explicit="lens-observability") == (
+        "lens-observability"
+    )
 
 
 def test_handoff_script_is_bash32_safe_in_every_mode_plain_and_heredoc_wrapped():

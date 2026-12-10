@@ -42,6 +42,7 @@ from llm_d_lens.cluster.registry import (
     gateway_uid_for_cluster,
     get_cluster,
     kubeconfig_server_host,
+    kubeconfig_server_identity,
     legacy_authz_cluster_ids,
     read_kubeconfig,
     record_gateway_uid,
@@ -133,6 +134,11 @@ OnLog = Callable[[str], Awaitable[None]]
 
 DEFAULT_GATEWAY_NAMESPACE = "lens-gateway"
 DEFAULT_GATEWAY_NAME = "lens-inference-gateway"
+#: Pre-unified-Lens identity namespaces. Handoff markers must never be written
+#: there again (they are leftovers of the old per-cluster identity layout and
+#: are expected to be removed); every Lens component now lives in the cluster's
+#: unified ``lens_namespace``, which is also where the marker is written.
+DEPRECATED_HANDOFF_NAMESPACES = frozenset({"lens-edit", "lens-access"})
 #: IPP Deployment/Service name installed per Gateway.
 DEFAULT_IPP_NAME = "lens-ipp"
 #: IPP gRPC (ext_proc) port the gateway connects to.
@@ -4192,8 +4198,11 @@ class GatewayOpsService:
         extra_candidates: Sequence[str | None] = (),
     ) -> str:
         if explicit is not None:
-            return _validate_dns1123_label(explicit.strip(), "markerNamespace")
+            validated = _validate_dns1123_label(explicit.strip(), "markerNamespace")
+            if validated not in DEPRECATED_HANDOFF_NAMESPACES:
+                return validated
         candidates: list[str | None] = [
+            getattr(cluster, "lens_namespace", None),
             cluster_kubeconfig_namespace(cluster_id),
             getattr(cluster, "hf_token_secret_namespace", None),
         ]
@@ -4205,7 +4214,12 @@ class GatewayOpsService:
             if not isinstance(candidate, str):
                 continue
             cleaned = candidate.strip()
-            if cleaned and len(cleaned) <= 63 and _DNS1123_LABEL_RE.fullmatch(cleaned):
+            if (
+                cleaned
+                and len(cleaned) <= 63
+                and _DNS1123_LABEL_RE.fullmatch(cleaned)
+                and cleaned not in DEPRECATED_HANDOFF_NAMESPACES
+            ):
                 return cleaned
         return "default"
 
@@ -4764,6 +4778,8 @@ class GatewayOpsService:
         gw_provider: str = DEFAULT_PROVIDER,
         rbac_lines: Sequence[str] = (),
         lens_namespace: str = "",
+        expected_api_server: str | None = None,
+        cluster_name: str = "",
     ) -> str:
         """Render a self-contained, idempotent pure bash+kubectl+helm Orchestration administrator script."""
         cluster_label = _sanitize_k8s_label_value(cluster_id)
@@ -4774,6 +4790,13 @@ class GatewayOpsService:
             if str(((doc.get("metadata") or {}).get("annotations") or {}).get(AUTHZ_DOC_ANNOTATION) or "") == "true"
         ]
         manifest_docs = [doc for doc in apply_docs if doc not in authz_docs]
+        expected_api_host = ""
+        if expected_api_server:
+            parsed_server = urlsplit(expected_api_server)
+            candidate_host = (parsed_server.hostname or "").lower()
+            # IPv6 literals are skipped: the portable bash comparison below is IPv4/hostname only.
+            if candidate_host and ":" not in candidate_host:
+                expected_api_host = candidate_host
         lines: list[str] = [
             "#!/usr/bin/env bash",
             "set -euo pipefail",
@@ -4782,6 +4805,7 @@ class GatewayOpsService:
             'TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lens-ms-admin.XXXXXX")"',
             'chmod 700 "$TMP_DIR"',
             f"CLUSTER_ID={shlex.quote(cluster_id)}",
+            f"CLUSTER_NAME={shlex.quote(cluster_name or cluster_id)}",
             f"CLUSTER_LABEL={shlex.quote(cluster_label)}",
             f"GATEWAY_NAMESPACE={shlex.quote(gw_ns)}",
             f"GATEWAY_NAME={shlex.quote(gw_name)}",
@@ -4800,6 +4824,36 @@ class GatewayOpsService:
             "MARKER_WRITTEN=0",
             "MARKER_WRITING=0",
             "",
+            *(
+                [
+                    "# Refuse to touch a different Kubernetes API server: this script carries",
+                    "# destructive route/configmap cleanup for one Lens cluster only.",
+                    f"EXPECTED_API_SERVER={shlex.quote(expected_api_server)}",
+                    f"EXPECTED_API_HOST={shlex.quote(expected_api_host)}",
+                    'CURRENT_API_SERVER="$(kubectl config view --minify -o jsonpath='
+                    "'{.clusters[0].cluster.server}' 2>/dev/null || true)\"",
+                    'CURRENT_API_HOST="${CURRENT_API_SERVER#*://}"',
+                    'CURRENT_API_HOST="${CURRENT_API_HOST%%/*}"',
+                    'CURRENT_API_HOST="${CURRENT_API_HOST%%:*}"',
+                    "CURRENT_API_HOST=\"$(printf '%s' \"$CURRENT_API_HOST\" | tr '[:upper:]' '[:lower:]')\"",
+                    'if [[ -n "$CURRENT_API_HOST" && "$CURRENT_API_HOST" != "$EXPECTED_API_HOST" ]]; then',
+                    '  echo "error: this script belongs to Lens cluster $CLUSTER_NAME '
+                    '($CLUSTER_ID, $EXPECTED_API_SERVER), but kubectl points at $CURRENT_API_SERVER." >&2',
+                    '  echo "       Switch KUBECONFIG/current context to the target cluster and rerun; '
+                    'nothing was changed." >&2',
+                    "  exit 1",
+                    "fi",
+                    'if ! MARKER_NS_ERROR="$(kubectl get namespace "$MARKER_NAMESPACE" -o name 2>&1 >/dev/null)"; then',
+                    '  echo "error: marker namespace $MARKER_NAMESPACE is unusable on $CURRENT_API_SERVER: '
+                    '$MARKER_NS_ERROR" >&2',
+                    '  echo "       Lens verifies this handoff by reading a ConfigMap there; nothing was changed." >&2',
+                    "  exit 1",
+                    "fi",
+                    "",
+                ]
+                if expected_api_host
+                else []
+            ),
             "append_done() {",
             '  if [[ -n "$DONE_OPS" ]]; then DONE_OPS="$DONE_OPS,$1"; else DONE_OPS="$1"; fi',
             "}",
@@ -5954,6 +6008,8 @@ class GatewayOpsService:
             gw_provider=gw_provider,
             rbac_lines=rbac_lines,
             lens_namespace=str(getattr(cluster, "lens_namespace", None) or ""),
+            expected_api_server=kubeconfig_server_identity(read_kubeconfig(safe_cluster_id)),
+            cluster_name=str(getattr(cluster, "name", "") or ""),
         )
         raw_state = saved_state or {}
         verified_hash = raw_state.get("verifiedHash")
