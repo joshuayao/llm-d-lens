@@ -363,6 +363,18 @@ def provider_supports(provider: str, capability: str) -> bool:
 # ---------------------------------------------------------------------------
 
 BOOTSTRAP_MARKER_NAME = "lens-deployment-bootstrap"
+#: Version of the namespace-level bootstrap contract. Bump it when the marker's
+#: structural guarantees change; older markers then ask for a re-run instead of
+#: being silently trusted.
+BOOTSTRAP_CONTRACT_VERSION = "2"
+
+
+def pool_bootstrap_digest(namespace: str) -> str:
+    """Stable, pool-level digest: namespace + contract version, never the cluster or deployment."""
+    payload = {"contract": BOOTSTRAP_CONTRACT_VERSION, "namespace": namespace}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 DEPLOY_ROLE_NAME = "lens-deployment-operator"
 
 #: Objects cluster-wide controllers inject into every namespace. Their presence
@@ -1168,7 +1180,10 @@ def _metrics_auth_pair(
         if (
             not isinstance(subject, Mapping)
             or subject.get("kind") != "ServiceAccount"
-            or subject.get("namespace") != namespace
+            or not isinstance(subject.get("name"), str)
+            or not subject["name"].strip()
+            or not isinstance(subject.get("namespace"), str)
+            or not subject["namespace"].strip()
         ):
             return None
     return rules, role_doc, binding_doc
@@ -1206,7 +1221,14 @@ def _canonical_metrics_auth_objects(role_doc: Mapping, binding_doc: Mapping, nam
     canonical_binding = dict(binding_doc)
     canonical_binding["metadata"] = {**(binding_doc.get("metadata") or {}), "name": binding_name}
     canonical_binding["roleRef"] = {**(binding_doc.get("roleRef") or {}), "name": _STABLE_EPP_METRICS_AUTH_ROLE}
-    subjects = [dict(subject) for subject in binding_doc.get("subjects") or () if isinstance(subject, Mapping)]
+    subjects: list[dict[str, Any]] = []
+    for subject in binding_doc.get("subjects") or ():
+        if not isinstance(subject, Mapping):
+            continue
+        copied = dict(subject)
+        if copied.get("kind") == "ServiceAccount":
+            copied["namespace"] = namespace
+        subjects.append(copied)
     group = f"system:serviceaccounts:{namespace}"
     if not any(item.get("kind") == "Group" and item.get("name") == group for item in subjects):
         subjects.append({"kind": "Group", "apiGroup": "rbac.authorization.k8s.io", "name": group})
@@ -1288,6 +1310,13 @@ async def _metrics_reader_available(runner: Any, cache: list[bool | None] | None
     if cache is not None:
         cache.append(available)
     return available
+
+
+def _render_manifest_for_target(manifest: str | None, namespace: str) -> str | None:
+    """Bind the source-plan namespace placeholder so preflight matches what the deploy applies."""
+    if manifest is None:
+        return None
+    return manifest.replace("__PRISM_NAMESPACE__", namespace)
 
 
 def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
@@ -1770,6 +1799,8 @@ async def read_bootstrap_marker(
     marker_namespace = data.get("namespace")
     marker_status = data.get("status") if isinstance(data.get("status"), str) else ""
     bootstrap_digest = data.get("bootstrapDigest") if isinstance(data.get("bootstrapDigest"), str) else None
+    bootstrap_contract = data.get("bootstrapContract") if isinstance(data.get("bootstrapContract"), str) else None
+    pool_digest = data.get("poolBootstrapDigest") if isinstance(data.get("poolBootstrapDigest"), str) else None
     epp_auth_delegator = data.get("eppAuthDelegator") if isinstance(data.get("eppAuthDelegator"), str) else None
     epp_subject_scope = data.get("eppSubjectScope") if isinstance(data.get("eppSubjectScope"), str) else None
     prepared_request = data.get("preparedRequest") if isinstance(data.get("preparedRequest"), str) else None
@@ -1797,6 +1828,11 @@ async def read_bootstrap_marker(
         not isinstance(marker_namespace, str) or (bool(marker_namespace) and marker_namespace != namespace)
     )
     if cluster_mismatch or namespace_mismatch:
+        stale_reason = (
+            f"The bootstrap marker belongs to namespace {marker_namespace}, not {namespace}."
+            if namespace_mismatch
+            else f"The bootstrap marker belongs to cluster {marker_cluster}, not {cluster_id}."
+        )
         return {
             "namespace": namespace,
             "name": BOOTSTRAP_MARKER_NAME,
@@ -1804,6 +1840,7 @@ async def read_bootstrap_marker(
             "status": "stale",
             "verified": False,
             "bootstrapDigest": bootstrap_digest,
+            "staleReason": stale_reason,
         }
     present = marker_status == "completed"
     return {
@@ -1814,6 +1851,8 @@ async def read_bootstrap_marker(
         "verified": present,
         "clusterId": marker_cluster if isinstance(marker_cluster, str) else None,
         "bootstrapDigest": bootstrap_digest,
+        "bootstrapContract": bootstrap_contract,
+        "poolBootstrapDigest": pool_digest,
         "eppAuthDelegator": epp_auth_delegator,
         "clusterRbac": cluster_rbac,
         "managedNamespaceLabels": data.get("managedNamespaceLabels") or "{}",
@@ -2099,6 +2138,16 @@ def bootstrap_marker_authorizes(
 
         if not is_pool_namespace(namespace):
             return False
+    contract = marker.get("bootstrapContract")
+    if isinstance(contract, str) and contract and contract != BOOTSTRAP_CONTRACT_VERSION:
+        return False
+    marker_pool_digest = marker.get("poolBootstrapDigest")
+    if (
+        isinstance(marker_pool_digest, str)
+        and marker_pool_digest
+        and marker_pool_digest != pool_bootstrap_digest(namespace)
+    ):
+        return False
     expected_subject = (subject or "").strip()
     if expected_subject and not require_epp:
         # The marker's subject proves the requester's own RBAC. EPP auth
@@ -2438,7 +2487,7 @@ async def _check_multi_target_deployment_permissions(
     prepared_specs: list[dict[str, Any]] = []
     for clean_key, target, namespace in resolved_targets:
         labels = validate_namespace_labels(target.namespace_labels)
-        manifest_hints = _parse_manifest_hints(target.manifest)
+        manifest_hints = _parse_manifest_hints(_render_manifest_for_target(target.manifest, namespace))
         uses_storage = bool(target.uses_storage or target.storage_volume_id or manifest_hints["uses_storage"])
         uses_lws = bool(target.uses_lws or manifest_hints["uses_lws"])
         uses_router = bool(target.uses_router or manifest_hints["uses_router"])
@@ -2655,7 +2704,7 @@ async def check_deployment_permissions(
     namespace = resolve_target_namespace(request)
     _ensure_namespace_not_owned(namespace, cluster_id=cluster_id)
     labels = validate_namespace_labels(request.namespace_labels)
-    manifest_hints = _parse_manifest_hints(request.manifest)
+    manifest_hints = _parse_manifest_hints(_render_manifest_for_target(request.manifest, namespace))
     uses_storage = bool(request.uses_storage or request.storage_volume_id or manifest_hints["uses_storage"])
     uses_lws = bool(request.uses_lws or manifest_hints["uses_lws"])
     uses_router = bool(request.uses_router or manifest_hints["uses_router"])
@@ -3034,6 +3083,8 @@ def _build_target_bootstrap_spec(
     return {
         "namespace": validated_ns,
         "bootstrapDigest": bootstrap_digest,
+        "bootstrapContract": BOOTSTRAP_CONTRACT_VERSION,
+        "poolBootstrapDigest": pool_bootstrap_digest(validated_ns),
         "validatedSas": validated_sas,
         "policyLabels": policy_labels,
         "previousLabels": validate_namespace_labels(previous_labels),
@@ -3216,6 +3267,9 @@ def _append_target_bootstrap_commands(
             f"TARGET_NAMESPACE={shlex.quote(validated_ns)}",
             f"BOOTSTRAP_DIGEST={shlex.quote(bootstrap_digest)}",
             f"BOOTSTRAP_DIGEST16={shlex.quote(bootstrap_digest[:16])}",
+            f"BOOTSTRAP_CONTRACT={shlex.quote(str(spec.get('bootstrapContract') or BOOTSTRAP_CONTRACT_VERSION))}",
+            "POOL_BOOTSTRAP_DIGEST="
+            f"{shlex.quote(str(spec.get('poolBootstrapDigest') or pool_bootstrap_digest(validated_ns)))}",
             f"EPP_AUTH_DELEGATOR={shlex.quote('applied' if uses_router else 'not_required')}",
             f"EPP_SUBJECT_SCOPE={shlex.quote('namespace_serviceaccounts' if uses_router else 'none')}",
             f"EPP_SERVICE_ACCOUNTS={shlex.quote(','.join(validated_sas))}",
@@ -3300,6 +3354,8 @@ def _append_target_bootstrap_commands(
             '  --from-literal="clusterId=$CLUSTER_ID" \\',
             '  --from-literal="namespace=$TARGET_NAMESPACE" \\',
             '  --from-literal="bootstrapDigest=$BOOTSTRAP_DIGEST" \\',
+            '  --from-literal="bootstrapContract=$BOOTSTRAP_CONTRACT" \\',
+            '  --from-literal="poolBootstrapDigest=$POOL_BOOTSTRAP_DIGEST" \\',
             '  --from-literal="subjectKind=$SUBJECT_KIND" \\',
             '  --from-literal="subjectName=$SUBJECT_NAME" \\',
             f"  --from-literal={shlex.quote('managedNamespaceLabels=' + json.dumps(labels, sort_keys=True))} \\",
@@ -3863,16 +3919,50 @@ def _evaluate_bootstrap_target_verification(
     extra_warnings: list[str] = []
 
     stale_marker = marker.get("status") == "stale"
-    if expected_digest is not None and marker.get("present"):
-        observed_digest = marker.get("bootstrapDigest")
-        if not isinstance(observed_digest, str) or observed_digest != expected_digest:
+    stale_reason = marker.get("staleReason") if isinstance(marker.get("staleReason"), str) else None
+    if marker.get("present"):
+        contract = marker.get("bootstrapContract")
+        pool_digest = marker.get("poolBootstrapDigest")
+        if isinstance(contract, str) and contract and contract != BOOTSTRAP_CONTRACT_VERSION:
             stale_marker = True
-            marker["status"] = "stale"
-            marker["verified"] = False
-            extra_warnings.append(
-                f"The cluster's bootstrap marker digest for {namespace} does not match the current deployment "
-                "specification; re-generate and run the latest Orchestration administrator bootstrap script."
+            stale_reason = (
+                f"The bootstrap marker for {namespace} was written by contract {contract}, "
+                f"but this Lens requires contract {BOOTSTRAP_CONTRACT_VERSION}."
             )
+        elif isinstance(pool_digest, str) and pool_digest and pool_digest != pool_bootstrap_digest(namespace):
+            stale_marker = True
+            stale_reason = f"The bootstrap marker for {namespace} does not match the current pool contract."
+        elif not pool_digest and not contract:
+            # Legacy marker written before the pool-level contract. Its full
+            # digest is per-cluster/deployment and must not decide staleness;
+            # judge the structural facts instead.
+            uses_router = bool(t_report.get("usesRouter"))
+            epp_applied = marker.get("eppAuthDelegator") == "applied"
+            epp_scope = marker.get("eppSubjectScope")
+            requested_sas = {str(item) for item in t_report.get("eppServiceAccounts") or () if str(item)}
+            recorded_sas = {str(item) for item in marker.get("eppServiceAccounts") or () if str(item)}
+            if uses_router and not epp_applied:
+                stale_marker = True
+                stale_reason = (
+                    f"The bootstrap marker for {namespace} does not record the EPP system:auth-delegator grant."
+                )
+            elif (
+                uses_router
+                and epp_applied
+                and epp_scope != "namespace_serviceaccounts"
+                and requested_sas
+                and not requested_sas <= recorded_sas
+            ):
+                stale_marker = True
+                stale_reason = (
+                    f"The bootstrap marker for {namespace} does not cover the EPP ServiceAccount(s) "
+                    f"{', '.join(sorted(requested_sas))}."
+                )
+    if stale_marker:
+        marker["status"] = "stale"
+        marker["verified"] = False
+        if stale_reason:
+            marker["staleReason"] = stale_reason
 
     marker_ok = True
     if expected_digest is not None:
@@ -3984,8 +4074,16 @@ async def _verify_multi_target_deployment_bootstrap(
         )
     elif any(item["status"] == "stale" for item in target_results):
         status = "stale"
-        stale_namespaces = ", ".join(item["namespace"] for item in target_results if item["status"] == "stale")
-        message = f"Bootstrap marker for namespace {stale_namespaces} is stale."
+        stale = [item for item in target_results if item["status"] == "stale"]
+        stale_namespaces = ", ".join(item["namespace"] for item in stale)
+        reasons = " ".join(
+            str(
+                (item.get("marker") or {}).get("staleReason")
+                or f"Bootstrap marker for namespace {item['namespace']} is stale."
+            )
+            for item in stale
+        )
+        message = f"{reasons} Re-run the pool bootstrap script for {stale_namespaces} to refresh the marker."
     elif any(item["verified"] for item in target_results):
         status = "partial"
         verified_count = sum(1 for item in target_results if item["verified"])
@@ -4059,15 +4157,7 @@ async def verify_deployment_bootstrap(
         report,
         expected_digest=cleaned_expected,
     )
-    warnings = list(report["warnings"])
-    for warning in extra_warnings:
-        if "does not match the current deployment specification" in warning:
-            warnings.append(
-                "The cluster's bootstrap marker digest does not match the current deployment specification; "
-                "re-generate and run the latest Orchestration administrator bootstrap script."
-            )
-        else:
-            warnings.append(warning)
+    warnings = [*report["warnings"], *extra_warnings]
 
     if verified:
         record_verified_namespace(
@@ -4080,7 +4170,8 @@ async def verify_deployment_bootstrap(
         )
         message = f"Deployment namespace {report['namespace']} is verified and ready."
     elif status == "stale":
-        message = f"Bootstrap marker for namespace {report['namespace']} is stale."
+        base = marker.get("staleReason") or f"Bootstrap marker for namespace {report['namespace']} is stale."
+        message = f"{base} Re-run the pool bootstrap script for {report['namespace']} to refresh the marker."
     else:
         message = (
             f"Namespace {report['namespace']} still requires Orchestration administrator bootstrap before deployment."
