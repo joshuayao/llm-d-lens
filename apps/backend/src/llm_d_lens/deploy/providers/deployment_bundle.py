@@ -653,7 +653,11 @@ async def resolve_helm_rbac_mode(
         return False
 
     marker = await capabilities.read_bootstrap_marker(clean_cluster_id or "", namespace, runner=active_runner)
-    if marker.get("present") is True and marker.get("eppAuthDelegator") == "applied":
+    cluster_rbac_applied = isinstance(marker.get("clusterRbac"), str) and marker.get("clusterRbac") not in {
+        "",
+        "not_required",
+    }
+    if marker.get("present") is True and (marker.get("eppAuthDelegator") == "applied" or cluster_rbac_applied):
         return True
     raise RuntimeError(
         f"Namespace {namespace} lacks cluster-scoped RBAC permissions (clusterroles/clusterrolebindings) "

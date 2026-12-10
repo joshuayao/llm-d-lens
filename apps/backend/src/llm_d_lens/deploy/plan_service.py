@@ -158,6 +158,21 @@ class DeploymentPlanService:
             }
         )
         retry = DeploymentCase.model_validate(retry.model_dump(exclude_none=True))
+        # A retry must not reuse the consumed claim id. Keep the previous target
+        # namespace and pin it with the exact policy; the worker re-locks it if
+        # it is still free and fails cleanly if another holder took it.
+        retry_request = retry.create_request.model_copy(deep=True)
+        retry_request.provenance.pop("namespace_claim_id", None)
+        target_namespace = retry_request.provenance.get("target_namespace")
+        if isinstance(target_namespace, str) and target_namespace.strip():
+            policy_value = dict(retry_request.deployment_policy.value or {})
+            namespace_policy = dict(policy_value.get("namespace_policy") or {})
+            namespace_policy["exact"] = target_namespace
+            policy_value["namespace_policy"] = namespace_policy
+            retry_request = retry_request.model_copy(
+                update={"deployment_policy": retry_request.deployment_policy.model_copy(update={"value": policy_value})}
+            )
+        retry = retry.model_copy(update={"create_request": retry_request})
         run.cases.append(retry)
         run.status = DeploymentRunStatus.QUEUED
         run.finished_at = None

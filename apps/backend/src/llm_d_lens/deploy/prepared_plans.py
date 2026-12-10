@@ -340,14 +340,22 @@ def restart_request(run, case_id):
         raise ValueError("Only stopped or failed deployment cases can be prepared for restart")
     if run.provenance.get("evaluation_id"):
         raise ValueError("Retry this deployment through its owning Evaluation workflow")
+    case_provenance = getattr(getattr(case, "create_request", None), "provenance", None) or {}
+    target_namespace = case_provenance.get("target_namespace") or run.provenance.get("target_namespace")
+    provenance = {
+        **{key: value for key, value in run.provenance.items() if not key.startswith("_prepared")},
+        "retry_of": {"run_id": run.id, "case_id": case.id},
+    }
+    # The previous attempt consumed its claim. Reuse the verified target via
+    # the exact policy so the new plan re-locks it; never replay the stale id.
+    provenance.pop("namespace_claim_id", None)
+    if isinstance(target_namespace, str) and target_namespace.strip():
+        provenance["target_namespace"] = target_namespace
     return DeploymentRunCreateRequest(
         configurations=[run.source_configurations[case.source_configuration_ordinal].model_copy(deep=True)],
         failure_policy=run.failure_policy,
         runtime_binding=run.provenance.get("runtime_binding"),
-        provenance={
-            **{key: value for key, value in run.provenance.items() if not key.startswith("_prepared")},
-            "retry_of": {"run_id": run.id, "case_id": case.id},
-        },
+        provenance=provenance,
     )
 
 
@@ -404,13 +412,18 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
         if verified_ns:
             from llm_d_lens.deploy.namespace_pool import validate_claim
 
-            validate_claim(
-                session.server_id,
-                verified_ns,
-                owner_user_id=owner_user_id,
-                claim_id=bound.provenance.get("namespace_claim_id"),
-            )
-            case.create_request.provenance["namespace_claim_id"] = bound.provenance.get("namespace_claim_id")
+            claim_id = bound.provenance.get("namespace_claim_id")
+            if claim_id:
+                validate_claim(
+                    session.server_id,
+                    verified_ns,
+                    owner_user_id=owner_user_id,
+                    claim_id=claim_id,
+                )
+                case.create_request.provenance["namespace_claim_id"] = claim_id
+            elif not bound.provenance.get("retry_of"):
+                # Non-retry target namespaces still require a live claim.
+                validate_claim(session.server_id, verified_ns, owner_user_id=owner_user_id)
             ensure_namespace_not_used_by_active_execution(manager.store, verified_ns, cluster_id=session.server_id)
         bind_single_case_target_namespace(run, case, verified_ns)
     worker = manager._worker(run)
@@ -677,9 +690,10 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
         for entry, case in zip(artifacts, run.cases, strict=True):
             entry_ns = (entry.get("context") or {}).get("namespace")
             if is_pool_namespace(entry_ns):
-                draft = case.create_request.provenance.get("namespace_claim_id") or case.create_request.request_id
+                claim_id = case.create_request.provenance.get("namespace_claim_id")
+                draft = claim_id or case.create_request.request_id
                 # Submitting turns the configuration lock into an occupied, non-expiring claim.
-                await occupy(plan.cluster_id, entry_ns, draft_id=draft)
+                await occupy(plan.cluster_id, entry_ns, draft_id=draft, claimed=bool(claim_id))
                 occupied_claims.append((str(entry_ns), str(draft)))
         run.provenance.update({"_prepared_plan_id": plan.id, "cluster_session_id": session.id})
         for index, case in enumerate(run.cases):

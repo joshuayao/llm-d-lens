@@ -71,14 +71,18 @@ async def _occupy_pool_namespace(
     if not cluster_id or not is_pool_namespace(namespace):
         return namespace
     assert namespace is not None
+    claim_id = (request.provenance or {}).get("namespace_claim_id")
     try:
         await occupy(
-            cluster_id, namespace, draft_id=(request.provenance or {}).get("namespace_claim_id") or request.request_id
+            cluster_id,
+            namespace,
+            draft_id=claim_id or request.request_id,
+            claimed=bool(claim_id),
         )
         return namespace
     except NamespaceClaimLostError:
         policy = (request.deployment_policy.value or {}).get("namespace_policy") or {}
-        if prepared or (isinstance(policy, dict) and policy.get("exact")):
+        if prepared or claim_id or (isinstance(policy, dict) and policy.get("exact")):
             raise
     owner_user_id = (request.provenance or {}).get("_owner_user_id")
     entry = await acquire(

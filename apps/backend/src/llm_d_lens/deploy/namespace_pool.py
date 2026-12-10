@@ -2325,11 +2325,46 @@ def validate_claim(cluster_id: str, namespace: str, *, owner_user_id: str | None
     return namespace
 
 
-async def occupy(cluster_id: str, namespace: str, *, draft_id: str, runner: Any = None) -> None:
+def resolve_claim(cluster_id: str, claim_id: str | None, *, owner_user_id: str | None) -> str:
+    """Resolve a supplied claim id to its pool namespace.
+
+    The claim id is the ownership proof returned to the claimer, so a request
+    that supplies one must use exactly that namespace. A missing, released,
+    expired or foreign claim raises a 409 ``NamespaceClaimLostError``; the
+    caller must never silently allocate or take over another namespace.
+    """
+    if not claim_id:
+        raise NamespaceClaimLostError("The deployment namespace claim is missing; claim a namespace and retry.")
+    if not pool_managed(cluster_id):
+        raise NamespaceClaimLostError(
+            "A namespace claim id was supplied, but this cluster does not use the deployment namespace pool."
+        )
+    entry = _dao().find_by_draft(cluster_id, claim_id)
+    if entry is None or entry.holder_draft_id != claim_id or not is_pool_namespace(entry.namespace):
+        raise NamespaceClaimLostError(
+            f"Namespace claim {claim_id} was not found; it may have been released. Claim a namespace and retry."
+        )
+    if entry.state not in {PoolNamespaceState.LOCKED, PoolNamespaceState.OCCUPIED}:
+        raise NamespaceClaimLostError(f"Namespace claim {claim_id} is no longer active; claim a namespace and retry.")
+    if entry.owner_user_id is not None and entry.owner_user_id != owner_user_id:
+        raise NamespaceClaimLostError(f"Namespace {entry.namespace} is claimed by another user.")
+    return entry.namespace
+
+
+async def occupy(
+    cluster_id: str,
+    namespace: str,
+    *,
+    draft_id: str,
+    runner: Any = None,
+    claimed: bool = False,
+) -> None:
     """Turn this Lens's claim on ``namespace`` into ``occupied`` when the deployment is submitted.
 
-    A lost but still free claim is re-locked; a claim another holder took
-    raises ``NamespaceClaimLostError`` so the caller can reallocate.
+    A lost but still free backend-allocated namespace is re-locked while the
+    caller's own Lease still matches. When the caller supplied an explicit claim
+    (``claimed=True``), a missing or foreign Lease is a hard refusal: never take
+    over another holder's Lease as a side effect of a claimed deployment.
     """
     if runner is None and not pool_managed(cluster_id):
         return
@@ -2345,6 +2380,11 @@ async def occupy(cluster_id: str, namespace: str, *, draft_id: str, runner: Any 
                     _save_occupied(cluster_id, namespace, draft, entry)
                     return
             elif lease is None or (not lease.occupied and lease.expired()):
+                if claimed and (lease is None or lease.holder != holder):
+                    raise NamespaceClaimLostError(
+                        f"The Lease on namespace {namespace} is missing or held by another deployment; "
+                        "claim a namespace again."
+                    )
                 base = entry or _entry(cluster_id, namespace, PoolNamespaceState.AVAILABLE)
                 relocked = await _lock_candidate(
                     active,
@@ -2386,9 +2426,30 @@ async def allocate_for_request(request: Any) -> str:
     owner_user_id = provenance.get("_owner_user_id")
     policy = (request.deployment_policy.value or {}).get("namespace_policy") or {}
     exact = policy.get("exact") if isinstance(policy, Mapping) else None
+    if exact is not None and not isinstance(exact, str):
+        raise NamespacePoolError("deployment namespace policy exact value is invalid")
+    claim_id = provenance.get("namespace_claim_id")
+    if claim_id:
+        # An explicit claim pins the namespace; never fall back to a fresh
+        # acquire (which could take over a different, expired Lease). The lock
+        # keeps the active-execution check atomic with the claim state read.
+        async with _cluster_lock(cluster_id):
+            resolved = resolve_claim(
+                cluster_id, str(claim_id), owner_user_id=str(owner_user_id) if owner_user_id else None
+            )
+            entry = _dao().find_by_draft(cluster_id, str(claim_id))
+            if entry is not None and entry.state == PoolNamespaceState.OCCUPIED:
+                in_use = deployment_reference(cluster_id, resolved)
+                if in_use is not None:
+                    raise NamespaceClaimLostError(
+                        f"Namespace {resolved} is already used by an active deployment ({in_use})."
+                    )
+            if exact is not None and exact != resolved:
+                raise NamespaceClaimLostError(
+                    f"Namespace claim {claim_id} belongs to {resolved}, not the requested namespace {exact}."
+                )
+        return resolved
     if exact is not None:
-        if not isinstance(exact, str):
-            raise NamespacePoolError("deployment namespace policy exact value is invalid")
         return validate_deployment_namespace(exact, cluster_id=cluster_id or None)
     if not pool_managed(cluster_id):
         raise NamespacePoolError("A deployment namespace can only be allocated for a registered cluster")

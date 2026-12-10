@@ -99,16 +99,31 @@ def single_case_namespace_lookup(request, case) -> tuple[str | None, str | None]
 async def resolve_bootstrapped_target_namespace(
     cluster_id: str, request, case, *, owner_user_id: str | None = None
 ) -> str | None:
-    """Validate an explicit target_namespace: a pool namespace this owner holds a claim on."""
+    """Resolve the run's target namespace from an explicit target or a supplied claim.
+
+    A claim id alone is enough: it is the ownership proof for exactly one pool
+    namespace, so the deploy must land there instead of acquiring a fresh one.
+    """
     from llm_d_lens.deploy import capabilities
-    from llm_d_lens.deploy.namespace_pool import validate_claim
+    from llm_d_lens.deploy.namespace_pool import resolve_claim, validate_claim
 
     case_prov = case.create_request.provenance or {}
+    claim_id = request.provenance.get("namespace_claim_id") or case_prov.get("namespace_claim_id")
     requested_ns = request.provenance.get("target_namespace") or case_prov.get("target_namespace")
     if isinstance(requested_ns, str) and requested_ns.strip():
         validated_ns = capabilities.validate_deployment_namespace(requested_ns.strip(), cluster_id=cluster_id)
-        return validate_claim(
-            cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=request.provenance.get("namespace_claim_id")
+        if claim_id:
+            return validate_claim(cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=claim_id)
+        if request.provenance.get("retry_of"):
+            # A retry reuses its previous target after the claim was released;
+            # the worker's occupy path re-locks it or refuses a foreign holder.
+            return validated_ns
+        return validate_claim(cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=None)
+    if claim_id:
+        return resolve_claim(
+            cluster_id,
+            str(claim_id),
+            owner_user_id=owner_user_id,
         )
     return None
 
@@ -493,7 +508,9 @@ class DeploymentRunManager:
                     owner_user_id=owner_user_id,
                     claim_id=request.provenance.get("namespace_claim_id"),
                 )
-                case.create_request.provenance["namespace_claim_id"] = request.provenance.get("namespace_claim_id")
+                claim_id = request.provenance.get("namespace_claim_id")
+                if claim_id:
+                    case.create_request.provenance["namespace_claim_id"] = claim_id
                 ensure_namespace_not_used_by_active_execution(self.store, verified_ns, cluster_id=server_id)
             bind_single_case_target_namespace(run, case, verified_ns)
             yield

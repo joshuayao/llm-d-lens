@@ -165,5 +165,6 @@ def build_standard_kubernetes_service_configuration(
             "deployment_name": request.deployment_name,
             "description": request.description.strip(),
             "storage_type": request.storage_type,
+            **({"namespace_claim_id": request.namespace_claim_id} if request.namespace_claim_id else {}),
         },
     )

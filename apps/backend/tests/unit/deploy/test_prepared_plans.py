@@ -506,13 +506,32 @@ def test_restart_request_clears_consumed_binding_without_mutating_history():
     )
     run = SimpleNamespace(
         id="run",
-        cases=[SimpleNamespace(id="case", status="failed", source_configuration_ordinal=0)],
+        cases=[
+            SimpleNamespace(
+                id="case",
+                status="failed",
+                source_configuration_ordinal=0,
+                create_request=SimpleNamespace(
+                    provenance={
+                        "namespace_claim_id": "claim-old",
+                        "target_namespace": "lens-deploy-03",
+                    }
+                ),
+            )
+        ],
         source_configurations=[config],
         failure_policy="continue",
-        provenance={"_prepared_plan_id": "old", "cluster_server_id": "cluster"},
+        provenance={
+            "_prepared_plan_id": "old",
+            "cluster_server_id": "cluster",
+            "namespace_claim_id": "claim-old",
+            "target_namespace": "lens-deploy-03",
+        },
     )
     request = restart_request(run, "case")
     assert "_prepared_plan_id" not in request.provenance
+    assert "namespace_claim_id" not in request.provenance
+    assert request.provenance["target_namespace"] == "lens-deploy-03"
     assert request.provenance["retry_of"] == {"run_id": "run", "case_id": "case"}
     assert run.provenance["_prepared_plan_id"] == "old"
 

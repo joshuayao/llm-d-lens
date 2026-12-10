@@ -2321,3 +2321,114 @@ async def test_renew_restores_holder_draft_id_when_syncing_occupied_from_stale_d
     assert saved.state == pool.PoolNamespaceState.OCCUPIED
     assert saved.holder_draft_id == draft_id
     assert saved.owner_user_id == "alice"
+
+
+@pytest.mark.asyncio
+async def test_allocate_for_request_uses_the_supplied_claim_instead_of_acquiring(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    monkeypatch.setattr(pool, "_runner_for", lambda _cid, runner=None: cluster)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    claimed = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    other = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    assert other["namespace"] != claimed["namespace"]
+
+    request = SimpleNamespace(
+        request_id="req-claim",
+        provenance={"cluster_server_id": CLUSTER, "namespace_claim_id": claimed["claimId"]},
+        deployment_policy=SimpleNamespace(value={}),
+    )
+    assert await pool.allocate_for_request(request) == claimed["namespace"]
+
+
+@pytest.mark.asyncio
+async def test_allocate_for_request_rejects_a_released_claim_without_touching_another_namespace(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    monkeypatch.setattr(pool, "_runner_for", lambda _cid, runner=None: cluster)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    claim = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    await pool.release_claim(CLUSTER, claim["claimId"], owner_user_id=None, runner=cluster)
+    before = {namespace: [item["kind"] for item in items] for namespace, items in cluster.namespaces.items()}
+
+    request = SimpleNamespace(
+        request_id="req-released",
+        provenance={"cluster_server_id": CLUSTER, "namespace_claim_id": claim["claimId"]},
+        deployment_policy=SimpleNamespace(value={}),
+    )
+    with pytest.raises(pool.NamespaceClaimLostError):
+        await pool.allocate_for_request(request)
+
+    after = {namespace: [item["kind"] for item in items] for namespace, items in cluster.namespaces.items()}
+    assert before == after
+
+
+@pytest.mark.asyncio
+async def test_claimed_occupy_never_takes_over_an_expired_foreign_lease():
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    claim = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    namespace = claim["namespace"]
+    expired = datetime.now(UTC) - timedelta(seconds=pool.lease_duration_seconds() + 60)
+    cluster.put_lease(namespace, "other-instance/other/draft", renewed=expired)
+    version = cluster.lease(namespace)["metadata"]["resourceVersion"]
+
+    with pytest.raises(pool.NamespaceClaimLostError, match="held by another deployment"):
+        await pool.occupy(CLUSTER, namespace, draft_id=claim["claimId"], runner=cluster, claimed=True)
+
+    assert cluster.lease(namespace)["spec"]["holderIdentity"] == "other-instance/other/draft"
+    assert cluster.lease(namespace)["metadata"]["resourceVersion"] == version
+
+
+@pytest.mark.asyncio
+async def test_resolve_claim_accepts_an_occupied_claim_for_the_same_draft(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    monkeypatch.setattr(pool, "_runner_for", lambda _cid, runner=None: cluster)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    claim = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    await pool.occupy(CLUSTER, claim["namespace"], draft_id=claim["claimId"], runner=cluster, claimed=True)
+
+    assert pool._dao().get(CLUSTER, claim["namespace"]).state == pool.PoolNamespaceState.OCCUPIED
+    assert pool.resolve_claim(CLUSTER, claim["claimId"], owner_user_id=None) == claim["namespace"]
+    request = SimpleNamespace(
+        request_id="req-resume",
+        provenance={"cluster_server_id": CLUSTER, "namespace_claim_id": claim["claimId"]},
+        deployment_policy=SimpleNamespace(value={}),
+    )
+    assert await pool.allocate_for_request(request) == claim["namespace"]
+
+    with pytest.raises(pool.NamespaceClaimLostError):
+        pool.resolve_claim(CLUSTER, "different-draft", owner_user_id=None)
+
+
+@pytest.mark.asyncio
+async def test_allocate_for_request_refuses_an_occupied_claim_with_an_active_execution(monkeypatch):
+    cluster = FakeCluster(admin=True)
+    monkeypatch.setattr(pool, "_runner_for", lambda _cid, runner=None: cluster)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+    claim = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    await pool.occupy(CLUSTER, claim["namespace"], draft_id=claim["claimId"], runner=cluster, claimed=True)
+    monkeypatch.setattr(pool, "deployment_reference", lambda _cid, _ns: "deployment execution exec-1")
+    request = SimpleNamespace(
+        request_id="req-duplicate",
+        provenance={"cluster_server_id": CLUSTER, "namespace_claim_id": claim["claimId"]},
+        deployment_policy=SimpleNamespace(value={}),
+    )
+
+    with pytest.raises(pool.NamespaceClaimLostError, match="already used by an active deployment"):
+        await pool.allocate_for_request(request)
+
+
+@pytest.mark.asyncio
+async def test_claimed_occupy_rejects_a_missing_or_live_foreign_lease():
+    cluster = FakeCluster(admin=True)
+    await pool.ensure_pool(CLUSTER, runner=cluster)
+
+    missing = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    namespace = missing["namespace"]
+    cluster.namespaces[namespace] = [item for item in cluster.namespaces[namespace] if item["kind"] != "Lease"]
+    with pytest.raises(pool.NamespaceClaimLostError, match="missing or held"):
+        await pool.occupy(CLUSTER, namespace, draft_id=missing["claimId"], runner=cluster, claimed=True)
+
+    live = await pool.claim(CLUSTER, owner_user_id=None, runner=cluster)
+    cluster.put_lease(live["namespace"], "other-instance/other/draft")
+    with pytest.raises(pool.NamespaceClaimLostError, match="expired and was taken"):
+        await pool.occupy(CLUSTER, live["namespace"], draft_id=live["claimId"], runner=cluster, claimed=True)

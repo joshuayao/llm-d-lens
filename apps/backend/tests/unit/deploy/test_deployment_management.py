@@ -3362,3 +3362,181 @@ async def test_clean_runs_cluster_rbac_cleanup_before_lease_release(monkeypatch,
     assert cleaned.diagnostics.value["cleanup"]["cluster_rbac"] == {
         "deleted": [{"kind": "clusterrolebinding", "name": "router-epp-rb"}]
     }
+
+
+def _claim_start_run_request(*, claim_id: str, deployment_name: str):
+    from llm_d_lens.deploy.configuration_adapter import configuration_checksum
+    from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest
+
+    content = {"model": {"name": "Qwen/Qwen3-0.6B"}}
+    configuration = DeployableConfiguration(
+        type="optimized-baseline",
+        format="helm",
+        content=content,
+        provider_ref="optimized-baseline",
+        checksum=configuration_checksum(content),
+        provenance={"guide_id": "optimized-baseline"},
+    )
+    return DeploymentRunCreateRequest(
+        configurations=[configuration],
+        provenance={
+            "cluster_session_id": "sess-1",
+            "cluster_server_id": "cluster-a",
+            "deployment_name": deployment_name,
+            "namespace_claim_id": claim_id,
+        },
+    )
+
+
+def _claim_start_run_environment(monkeypatch, deployment_store):
+    from llm_d_lens.db.dao.cluster import ClusterDao, DeploymentNamespaceDao
+    from llm_d_lens.deploy import application, capabilities, namespace_pool
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
+    capabilities.clear_verified_namespaces()
+    svc = application.DeploymentRunManager(deployment_store)
+    monkeypatch.setattr(application, "require_active_session", lambda _sid: SimpleNamespace(server_id="cluster-a"))
+    monkeypatch.setattr(application, "cluster_deployment_source", lambda _s, _req=None: {"kind": "upstream"})
+    monkeypatch.setattr(svc, "_worker", lambda _run=None: SimpleNamespace())
+    monkeypatch.setattr(svc, "_schedule_run", lambda _run_id, _worker: None)
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+    dao = ClusterDao()
+    monkeypatch.setattr(dao, "_new_cluster_id", lambda _: "cluster-a")
+    assert dao.create("claim-start-run", "", "")
+    owner = UserDao().create(UserRecord(username="claim-start-run-owner"))
+    DeploymentNamespaceDao().save(
+        DeploymentPoolNamespace(
+            cluster_id="cluster-a",
+            namespace="lens-deploy-03",
+            number=3,
+            state=PoolNamespaceState.LOCKED,
+            holder_draft_id="claim-03",
+            owner_user_id=owner.id,
+        )
+    )
+    return svc, dao, owner, DeploymentNamespaceDao
+
+
+@pytest.mark.asyncio
+async def test_start_run_uses_a_claim_id_and_records_the_resolved_namespace(deployment_store, monkeypatch):
+    svc, dao, owner, deployment_namespace_dao = _claim_start_run_environment(monkeypatch, deployment_store)
+    request = _claim_start_run_request(claim_id="claim-03", deployment_name="dep-claim")
+    try:
+        run = await svc.start_run(request, owner_user_id=owner.id)
+        entry_state = deployment_namespace_dao().get("cluster-a", "lens-deploy-03").state.value
+    finally:
+        dao.delete("cluster-a")
+
+    assert run.provenance["namespace_claim_id"] == "claim-03"
+    assert run.provenance["target_namespace"] == "lens-deploy-03"
+    case = run.cases[0]
+    assert case.create_request.provenance["namespace_claim_id"] == "claim-03"
+    assert case.create_request.provenance["target_namespace"] == "lens-deploy-03"
+    policy = (case.create_request.deployment_policy.value or {}).get("namespace_policy") or {}
+    assert policy.get("exact") == "lens-deploy-03"
+    assert entry_state == "locked"
+
+
+@pytest.mark.asyncio
+async def test_start_run_rejects_an_unknown_claim_without_allocating_another_namespace(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+
+    svc, dao, owner, deployment_namespace_dao = _claim_start_run_environment(monkeypatch, deployment_store)
+    request = _claim_start_run_request(claim_id="claim-gone", deployment_name="dep-gone")
+    before = [entry.namespace for entry in deployment_namespace_dao().list("cluster-a")]
+    try:
+        with pytest.raises(namespace_pool.NamespaceClaimLostError, match="not found"):
+            await svc.start_run(request, owner_user_id=owner.id)
+        after = [entry.namespace for entry in deployment_namespace_dao().list("cluster-a")]
+    finally:
+        dao.delete("cluster-a")
+
+    assert after == before
+    assert "lens-deploy-03" in after
+
+
+def test_retry_case_strips_the_consumed_claim_and_keeps_the_target_namespace():
+    from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRun, DeploymentRunStatus
+    from llm_d_lens.deploy.plan_service import DeploymentPlanService
+
+    case = _case("run-retry", 0, "exec-1", DeploymentCaseStatus.FAILED)
+    case.create_request.provenance = {
+        "cluster_server_id": "cluster-a",
+        "namespace_claim_id": "claim-old",
+        "target_namespace": "lens-deploy-03",
+    }
+    case.create_request.deployment_policy = VersionedPayload(
+        schema_version="v1",
+        value={"deployment_name": "qwen-0", "namespace_policy": {"exact": "lens-deploy-03"}},
+    )
+    run = DeploymentRun(
+        id="run-retry",
+        status=DeploymentRunStatus.FAILED,
+        source_configurations=[
+            DeployableConfiguration(
+                type="optimized-baseline",
+                format="helm",
+                content={"model": {"name": "Qwen/Qwen3-0.6B"}},
+                provider_ref="optimized-baseline",
+                checksum="checksum",
+            )
+        ],
+        cases=[case],
+    )
+    store = SimpleNamespace(get_run=lambda _run_id: run, save_run=lambda _run: None)
+
+    retry = DeploymentPlanService(store).retry_case(run.id, case.id)
+
+    assert "namespace_claim_id" not in retry.create_request.provenance
+    assert retry.create_request.provenance["target_namespace"] == "lens-deploy-03"
+    policy = (retry.create_request.deployment_policy.value or {}).get("namespace_policy") or {}
+    assert policy.get("exact") == "lens-deploy-03"
+
+
+@pytest.mark.asyncio
+async def test_occupy_pool_namespace_never_reallocates_a_claimed_namespace(monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy import service as service_mod
+    from llm_d_lens.deploy.contracts import DeploymentCreateRequest
+
+    async def lost(*_args, **_kwargs):
+        raise namespace_pool.NamespaceClaimLostError("lost")
+
+    acquired: list[str] = []
+
+    async def fake_acquire(*_args, **_kwargs):
+        acquired.append("lens-deploy-09")
+        return SimpleNamespace(namespace="lens-deploy-09")
+
+    monkeypatch.setattr(namespace_pool, "occupy", lost)
+    monkeypatch.setattr(namespace_pool, "acquire", fake_acquire)
+    request = DeploymentCreateRequest(
+        configuration_artifacts=[_artifact()],
+        provenance={"cluster_server_id": "cluster-a", "namespace_claim_id": "claim-03"},
+        deployment_policy=VersionedPayload(schema_version="v1", value={}),
+    )
+
+    with pytest.raises(namespace_pool.NamespaceClaimLostError):
+        await service_mod._occupy_pool_namespace(request, "lens-deploy-03", prepared=False)
+    assert acquired == []
+
+    request.provenance.pop("namespace_claim_id")
+    assert await service_mod._occupy_pool_namespace(request, "lens-deploy-03", prepared=False) == "lens-deploy-09"
+    assert acquired == ["lens-deploy-09"]
+
+
+@pytest.mark.asyncio
+async def test_retry_target_namespace_is_accepted_after_the_claim_is_released(monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy.application import resolve_bootstrapped_target_namespace
+
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+    case = SimpleNamespace(create_request=SimpleNamespace(provenance={}))
+    retry = SimpleNamespace(
+        provenance={"target_namespace": "lens-deploy-03", "retry_of": {"run_id": "run", "case_id": "case"}}
+    )
+    assert await resolve_bootstrapped_target_namespace("cluster-a", retry, case) == "lens-deploy-03"
+
+    non_retry = SimpleNamespace(provenance={"target_namespace": "lens-deploy-03"})
+    with pytest.raises(namespace_pool.NamespaceClaimLostError):
+        await resolve_bootstrapped_target_namespace("cluster-a", non_retry, case)
