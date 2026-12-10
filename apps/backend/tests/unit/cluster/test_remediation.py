@@ -5017,6 +5017,19 @@ def test_istio_webhook_template_skips_url_only_webhooks_with_kubectl():
 
     if shutil.which("kubectl") is None:
         pytest.skip("kubectl is not available to evaluate the go-template")
+    try:
+        reachable = (
+            subprocess.run(
+                ["kubectl", "version", "--request-timeout=5s"],
+                capture_output=True,
+                timeout=10,
+            ).returncode
+            == 0
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        reachable = False
+    if not reachable:
+        pytest.skip("no reachable cluster to evaluate the go-template")
 
     from llm_d_lens.infrastructure.kubernetes import ISTIO_WEBHOOK_ROW_TEMPLATE
 
