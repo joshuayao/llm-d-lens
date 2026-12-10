@@ -1266,6 +1266,74 @@ def test_execute_lens_rejects_removed_gateway_authz_action(monkeypatch):
     assert exc_info.value.code == "operation_invalid"
 
 
+def test_execute_lens_applies_gateway_authz_with_runtime_gateway_uid(monkeypatch):
+    import asyncio
+
+    from llm_d_lens.infrastructure.network import hostinfo
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    cluster = _cluster("lens-gateway-authz")
+    state = _store_plan_state(
+        cluster,
+        gateway={
+            "provider": "istio",
+            "namespace": LENS_NAMESPACE,
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        },
+    )
+    operations = cluster_router.build_operations(
+        state.plan,
+        cluster_id=cluster.id,
+        storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+    )
+    authz = next(operation for operation in operations if operation.id == "gateway.authz")
+    assert authz.lens_action is None
+    assert authz.lens_fallback is True
+
+    class _Runner:
+        def __init__(self):
+            self.calls = []
+
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            self.calls.append({"argv": tuple(argv), "input": input})
+            if tuple(argv[:3]) == ("kubectl", "get", "gateway"):
+                return CommandResult(tuple(argv), 0, "gateway-uid-123", "")
+            return CommandResult(tuple(argv), 0, "", "")
+
+    runner = _Runner()
+    monkeypatch.setattr(execution, "execute_lens_operation", _ORIGINAL_EXECUTE_LENS_OPERATION)
+    asyncio.run(execution.execute_lens_operation(cluster.id, state.plan, authz, runner=runner))
+
+    applies = [call for call in runner.calls if call["argv"][:2] == ("kubectl", "apply")]
+    assert applies
+    assert "gateway-uid-123" in applies[-1]["input"]
+    assert "__LENS_GATEWAY_UID__" not in applies[-1]["input"]
+
+
+def test_execute_lens_names_the_operation_when_no_handler_is_registered(monkeypatch):
+    import asyncio
+
+    cluster = _cluster("lens-no-handler")
+    state = _store_plan_state(cluster)
+    operation = _custom_operation(
+        "gateway.authz",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x"}},),
+        ),
+    )
+    operation = operation.__class__(**{**operation.__dict__, "executor": "lens", "lens_action": None})
+    monkeypatch.setattr(execution, "execute_lens_operation", _ORIGINAL_EXECUTE_LENS_OPERATION)
+
+    with pytest.raises(execution.OperationExecutionError) as exc_info:
+        asyncio.run(execution.execute_lens_operation(cluster.id, state.plan, operation))
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == "operation_invalid"
+    assert "gateway.authz" in exc_info.value.message
+    assert "no implementation" in exc_info.value.message
+
+
 def test_execute_lens_model_cache_jobs_maps_not_found_and_job_errors(monkeypatch):
     import asyncio
     from types import SimpleNamespace
@@ -6911,7 +6979,7 @@ def test_execute_optional_operation_that_disappeared_returns_not_required(monkey
     assert "No longer needed" in body["detail"]
 
 
-def test_execute_namespace_operation_satisfied_by_detection_returns_not_required(monkeypatch):
+def test_execute_namespace_operation_satisfied_by_detection_replays(monkeypatch):
     cluster = _cluster("execute-detected-not-required")
 
     async def _same_marker(_cluster, _plan, marker, _ids):
@@ -6945,11 +7013,14 @@ def test_execute_namespace_operation_satisfied_by_detection_returns_not_required
             headers=_headers(stored["planHash"]),
         )
 
-    assert response.status_code == 409, response.text
+    assert response.status_code == 200, response.text
     body = response.json()
-    assert body["code"] == "operation_not_required"
     assert body["operationId"] == "hf-secret.namespace"
-    assert "No longer needed" in body["detail"]
+    assert body["status"] == "satisfied_detection"
+    assert body["result"] == {}
+    assert body["executionOperations"] == {}
+    assert body["token"] is None
+    assert "X-Lens-Execution-Token" not in response.headers
 
 
 def test_reexecuting_a_done_operation_replays_the_live_run(monkeypatch):
@@ -6987,7 +7058,7 @@ def test_reexecuting_a_done_operation_replays_the_live_run(monkeypatch):
     assert executed == []
 
 
-def test_reexecuting_a_done_operation_without_a_live_run_keeps_not_required(monkeypatch):
+def test_reexecuting_a_done_operation_replays_without_a_live_token(monkeypatch):
     cluster = _cluster("execute-done-no-live-run")
     with TestClient(app) as client:
         stored = _store_plan(client, cluster)
@@ -7001,9 +7072,145 @@ def test_reexecuting_a_done_operation_without_a_live_run_keeps_not_required(monk
             headers=_headers(stored["planHash"]),
         )
 
-    assert response.status_code == 409, response.text
-    assert response.json()["code"] == "operation_not_required"
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["operationId"] == "hf-secret.namespace"
+    assert body["status"] == "user_done"
+    assert body["executionOperations"] == {"hf-secret.namespace": "user_done"}
+    assert body["token"] is None
     assert "X-Lens-Execution-Token" not in response.headers
+
+
+def test_a_done_operation_outside_the_optional_set_also_replays(monkeypatch):
+    cluster = _cluster("execute-done-non-optional")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-gateway"},
+        )
+        state = _stored_state(cluster.id)
+        _mock_plan_evaluation(monkeypatch, _operation_report(state, status="ready"))
+        token = execution.acquire(cluster.id)
+        assert execution.mark_operation(cluster.id, token, "gateway.crds", "user_done")
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.crds/execute",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["operationId"] == "gateway.crds"
+    assert body["status"] == "user_done"
+    assert body["executionOperations"] == {"gateway.crds": "user_done"}
+
+
+def test_admin_done_gateway_authz_replays_without_running_the_lens_apply(monkeypatch):
+    async def fail_lens(*_args, **_kwargs):
+        raise AssertionError("gateway.authz must not run its Lens apply once the ledger proves it done")
+
+    monkeypatch.setattr(execution, "execute_lens_operation", fail_lens)
+    cluster = _cluster("gateway-authz-admin-done")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": LENS_NAMESPACE,
+                "name": "lens-gateway",
+                "authzHost": "10.0.0.9",
+            },
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        assert "gateway.authz" in {operation.id for operation in operations}
+        _mock_plan_evaluation(monkeypatch, _operation_report(state, status="ready"))
+        token = execution.acquire(cluster.id)
+        assert execution.mark_operation(cluster.id, token, "gateway.authz", "admin_done")
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.authz/execute",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["operationId"] == "gateway.authz"
+    assert body["status"] == "admin_done"
+    assert body["executionOperations"] == {"gateway.authz": "admin_done"}
+
+
+def test_record_satisfied_gateway_authz_replays_without_running_the_lens_apply(monkeypatch):
+    async def fail_lens(*_args, **_kwargs):
+        raise AssertionError("gateway.authz must not run its Lens apply once the admin record proves it done")
+
+    async def fake_record(_cluster, _state):
+        return {"gateway.authz": "done"}
+
+    async def fake_states(_cluster, _state, *, force=False):
+        return {}
+
+    monkeypatch.setattr(execution, "execute_lens_operation", fail_lens)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", fake_record)
+    monkeypatch.setattr(cluster_router, "_plan_component_states", fake_states)
+    cluster = _cluster("gateway-authz-record-satisfied")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": LENS_NAMESPACE,
+                "name": "lens-gateway",
+                "authzHost": "10.0.0.9",
+            },
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        assert "gateway.authz" in {operation.id for operation in operations}
+        _mock_plan_evaluation(monkeypatch, _operation_report(state, status="ready"))
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.authz/execute",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["operationId"] == "gateway.authz"
+    assert body["status"] == "satisfied_detection"
+    assert body["executionOperations"] == {}
+
+
+def test_reexecuting_a_done_operation_does_not_refresh_the_heartbeat(monkeypatch):
+    cluster = _cluster("execute-done-heartbeat")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        _mock_plan_evaluation(monkeypatch, _operation_report(state, status="ready"))
+        token = execution.acquire(cluster.id)
+        assert execution.mark_operation(cluster.id, token, "hf-secret.namespace", "user_done")
+        before = execution.state(cluster.id)["heartbeat_at"]
+        first = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/hf-secret.namespace/execute",
+            headers=_headers(stored["planHash"]),
+        )
+        second = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/hf-secret.namespace/execute",
+            headers=_headers(stored["planHash"]),
+        )
+        after = execution.state(cluster.id)["heartbeat_at"]
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert before == after
 
 
 def test_a_non_owner_recovery_gets_no_execution_token(monkeypatch):
@@ -7037,8 +7244,10 @@ def test_a_non_owner_recovery_gets_no_execution_token(monkeypatch):
             headers=_headers(stored["planHash"]),
         )
 
-    assert done.status_code == 409, done.text
-    assert done.json()["code"] == "operation_not_required"
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "user_done"
+    assert done.json()["executionOperations"] == {"hf-secret.namespace": "user_done"}
+    assert done.json()["token"] is None
     assert "X-Lens-Execution-Token" not in done.headers
     assert in_progress.status_code == 409, in_progress.text
     assert in_progress.json()["code"] == "execution_in_progress"
@@ -7104,7 +7313,7 @@ def test_repeated_replays_and_409s_do_not_extend_the_run_heartbeat(monkeypatch):
                 cluster,
                 principal,
                 "gateway.manifests",
-                {"gateway.manifests": "user_done"},
+                ledger={"gateway.manifests": "user_done"},
             )
             assert blocked.status_code == 409
             assert replay is not None and replay.status_code == 200

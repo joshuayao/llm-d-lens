@@ -1510,6 +1510,40 @@ def _topological_order(operations: list[Operation]) -> tuple[Operation, ...]:
     return tuple(ordered)
 
 
+#: ``lens_action`` values implemented by ``cluster.execution.execute_lens_operation``.
+LENS_ACTION_HANDLERS = frozenset(
+    {
+        "deployment-pool",
+        "gateway-exposure",
+        "model-cache-jobs",
+        "monitoring-dashboards",
+        "monitoring-verify",
+        "storage-satellites",
+    }
+)
+
+
+def _validate_lens_operations(operations: list[Operation]) -> None:
+    """Every operation Lens may run must have an in-process implementation.
+
+    ``lens_fallback`` operations do not need a special ``lens_action``: the
+    executor applies their own ``apply`` payload (for example
+    ``gateway.authz``). Any other unregistered action is a plan-build error, not
+    an execute-time surprise.
+    """
+    for operation in operations:
+        # ``apply.kind == "lens"`` is Lens-owned even when the splitter leaves
+        # ``executor`` at its ``auto`` default.
+        if operation.executor != "lens" and not operation.lens_fallback and operation.apply.kind != "lens":
+            continue
+        action = operation.lens_action
+        if action in LENS_ACTION_HANDLERS:
+            continue
+        if action is None and operation.lens_fallback:
+            continue
+        raise ValueError(f"Lens operation {operation.id!r} has no implementation for lens_action {action!r}")
+
+
 def _validate_operation_requirements(operations: list[Operation]) -> None:
     """Every non-lens operation needs checks, or the splitter would make it user-owned."""
 
@@ -3150,4 +3184,5 @@ def build_operations(
         operations.append(model_cache_job)
     operations.extend(_monitoring_operations(plan, cluster_id=cluster_id))
     _validate_operation_requirements(operations)
+    _validate_lens_operations(operations)
     return _topological_order(operations)

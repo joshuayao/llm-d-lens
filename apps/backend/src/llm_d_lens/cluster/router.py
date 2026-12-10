@@ -2018,6 +2018,15 @@ _SATISFIED_OPERATION_STATUSES = frozenset(
     {"done-ledger", "done-marker", "satisfied-detection", "satisfied-record", "lens"}
 )
 _DONE_OPERATION_STATUSES = frozenset({"done-ledger", "done-marker", "satisfied-detection", "satisfied-record"})
+#: Maps the internal satisfaction classification (hyphenated) onto the ledger
+#: status vocabulary the execution response and ``executionOperations`` use.
+#: ``done-ledger`` is absent on purpose: the replay prefers the recorded ledger
+#: value, so it only reaches this map if that value is unexpectedly missing.
+_LEDGER_STATUS_BY_CLASSIFICATION = {
+    "done-marker": "admin_done",
+    "satisfied-detection": SATISFIED_DETECTION_STATUS,
+    "satisfied-record": SATISFIED_DETECTION_STATUS,
+}
 #: Non-lens operations a token-less completion may treat as already satisfied.
 #: ``done-ledger`` is deliberately absent: it means a user/admin ran the
 #: operation under an execution token, whose expiry must not be bypassed.
@@ -4813,34 +4822,43 @@ def _idempotent_done_operation_response(
     cluster: Any,
     principal: Any,
     operation_id: str,
+    *,
     ledger: Mapping[str, str] | None = None,
+    status: str | None = None,
 ) -> JSONResponse | None:
-    """Replay an already-done operation while its owner's run is still live.
+    """Replay an already-done operation without starting or extending a run.
 
-    A re-click must not start a fresh run (that would clear the ledger) or leave
-    the client token-less while the live token blocks every later operation.
-    Returns ``None`` when the operation is not ``user_done``/``admin_done`` or
-    no live run/owner exists, so the caller keeps the current 409.
+    A re-click on a completed or detection-satisfied operation is a no-op; the
+    client needs the ledger back even when the previous run token is gone (the
+    progress read consumes it). The ``status`` is translated from the internal
+    classification vocabulary to the ledger vocabulary (for example
+    ``satisfied-detection`` becomes ``satisfied_detection``) so every replay
+    matches the status a real execution would record. Returns ``None`` only
+    when the operation is not done, so an unknown/not-planned id keeps its
+    409/404.
+
+    The run token is returned only to the cluster owner and only when the run
+    is still live; the replay never refreshes the heartbeat.
     """
     current_ledger = dict(ledger) if ledger is not None else (_execution().operations(cluster.id) or {})
-    status = current_ledger.get(operation_id)
-    if status not in {"user_done", "admin_done"}:
+    ledger_status = current_ledger.get(operation_id)
+    if ledger_status in _DONE_BY_LEDGER:
+        replay_status = ledger_status
+    elif status in _DONE_OPERATION_STATUSES:
+        replay_status = _LEDGER_STATUS_BY_CLASSIFICATION.get(status, SATISFIED_DETECTION_STATUS)
+    else:
         return None
-    if not _principal_owns_cluster(cluster, principal):
-        return None
-    token = _live_execution_token(cluster.id)
-    if not token:
-        return None
+    token = _live_execution_token(cluster.id) if _principal_owns_cluster(cluster, principal) else None
     return JSONResponse(
         status_code=200,
         content={
             "operationId": operation_id,
-            "status": status,
+            "status": replay_status,
             "token": token,
             "result": {},
             "executionOperations": current_ledger,
         },
-        headers={"X-Lens-Execution-Token": token},
+        headers={"X-Lens-Execution-Token": token} if token else None,
     )
 
 
@@ -4956,24 +4974,22 @@ async def execute_cluster_operation(
         report=report,
         record_states=await _load_admin_record_operation_states(cluster, state),
     )
-    # An optional operation can be filtered out of the report because live
-    # detection or the ledger already satisfied it (for example a namespace
-    # operation after the namespace exists). Executing it is unnecessary, not
-    # an unknown operation; tell the caller to refresh instead of a 404.
-    if (
-        operation_id in _OPERATIONS_THAT_MAY_BECOME_UNNECESSARY
-        and statuses.get(operation_id) in _DONE_OPERATION_STATUSES
-    ):
-        replay = _idempotent_done_operation_response(cluster, principal, operation_id, ledger)
-        if replay is not None:
-            return replay
-        raise ClusterOverviewError(
-            "No longer needed: the operation is already satisfied; refresh the operation list.",
-            status_code=409,
-            code="operation_not_required",
-            title="Operation no longer required",
-            extra={"operationId": operation_id, "planHash": state.plan_hash},
+    # A completed or unnecessary operation is a no-op replay even when live
+    # detection, the marker or the ledger already removed it from the report.
+    # A genuinely unknown id still 404s above; a not-yet-done operation keeps
+    # its normal permission gate.
+    if statuses.get(operation_id) in _DONE_OPERATION_STATUSES:
+        # The status is a done classification, so the helper always builds a
+        # replay; there is no 409 fallback left for this branch.
+        replay = _idempotent_done_operation_response(
+            cluster,
+            principal,
+            operation_id,
+            ledger=ledger,
+            status=statuses.get(operation_id),
         )
+        assert replay is not None
+        return replay
     try:
         guard_module.require_operation(report, operation_id)
     except guard_module.GuardError as error:

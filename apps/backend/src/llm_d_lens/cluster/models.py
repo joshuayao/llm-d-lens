@@ -166,8 +166,13 @@ class OperationExecuteResponse(StrictModel):
 
     operation_id: str = Field(alias="operationId")
     status: str
-    token: str
+    token: str | None = None
     result: dict[str, Any] = Field(default_factory=dict)
+    execution_operations: dict[str, str] = Field(
+        default_factory=dict,
+        alias="executionOperations",
+        description="Current operation ledger (operation id -> user_done/admin_done/lens_done/satisfied_detection).",
+    )
 
 
 class ComponentDetectionResponse(StrictModel):

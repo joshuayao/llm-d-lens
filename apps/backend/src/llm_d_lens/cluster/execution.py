@@ -2367,9 +2367,28 @@ async def execute_lens_operation(
         from llm_d_lens.storage.service import invalidate_satellite_readiness_cache  # noqa: PLC0415
 
         invalidate_satellite_readiness_cache(cluster_id)
+    elif action is None and getattr(operation, "lens_fallback", False):
+        # Permission-driven fallback without a dedicated handler, for example
+        # gateway.authz: apply the operation's own manifests through the shared
+        # path, which also substitutes the runtime Gateway UID. It has no secret
+        # values to inject, so it must never receive an operation that needs
+        # them; such an operation requires a dedicated handler.
+        if operation.user_owned_secrets or operation.apply.secret_refs:
+            raise OperationExecutionError(
+                f"Lens fallback operation {operation.id!r} requires secret values and has no dedicated handler",
+                status_code=400,
+                code="operation_invalid",
+                operation_id=operation.id,
+            )
+        await _execute_operation_apply(
+            cluster_id,
+            operation,
+            runner=active_runner,
+            secret_values={},
+        )
     else:
         raise OperationExecutionError(
-            f"unsupported Lens operation {action!r}",
+            f"Lens operation {operation.id!r} has no implementation for lens_action {action!r}",
             status_code=400,
             code="operation_invalid",
             operation_id=operation.id,

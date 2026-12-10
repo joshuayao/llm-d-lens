@@ -1462,7 +1462,11 @@ wrote it, so the marker can at most move it to `awaitingAdmin` until the grant
 exists and the user operation completes. Executing an operation while prerequisite
 operations are still unsatisfied returns `409 operation_dependency_missing` and
 names the missing prerequisites instead of applying the operation. Executing an
-operation that the current detection/record already made unnecessary returns
+operation that the current detection, admin record or execution ledger already
+proved done replays `200` with the operation's ledger-style status (for example
+`user_done` or `satisfied_detection`) and the current `executionOperations`, so a
+re-click is a no-op that never starts or extends a run. An optional operation
+that disappeared from the plan but has no done evidence still returns
 `409 operation_not_required`; the wizard refreshes its operation list instead of
 retrying.
 
@@ -1499,7 +1503,10 @@ The source of truth for allocation is a `coordination.k8s.io/v1` Lease named
 - Renewal or submission that finds the Lease lost relocks the same namespace when
   it is still free, otherwise moves the deployment to another namespace and tells
   the user to review the plan again. A deployment record can only release its own
-  Lease, never another holder's.
+  Lease, never another holder's. A deployment that supplies an explicit
+  `namespace_claim_id` never reallocates or takes over another holder's Lease: a
+  missing, expired, released or foreign claim is a 409 `namespace_claim_lost`, and
+  the user must claim a namespace again.
 
 Pool claims record the backend user as owner. A legacy or backend-managed entry
 without an owner uses its claim id as the ownership proof.

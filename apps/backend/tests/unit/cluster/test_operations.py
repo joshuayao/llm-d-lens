@@ -2500,8 +2500,60 @@ def test_monitoring_grafana_uses_its_own_namespace(monitoring):
     assert grafana.apply.namespace == "grafana-b"
     assert "GRAFANA_NS=grafana-b" in (grafana.apply.stdin or "")
     assert "MONITORING_NS=prometheus-a" in (grafana.apply.stdin or "")
+    assert "  service:\n    type: NodePort" in (grafana.apply.stdin or "")
+
+    if monitoring["mode"] == "managed":
+        assert "    nodePort:" not in (grafana.apply.stdin or "")
     assert operations["monitoring.dashboards"].depends_on == ("monitoring.grafana",)
     assert "monitoring.grafana" in operations["monitoring.verify"].depends_on
+
+
+@pytest.mark.parametrize("prometheus_url", [None, "http://10.0.0.5:9090"])
+def test_monitoring_verify_grants_grafana_port_forward_in_its_own_namespace(prometheus_url):
+    monitoring = {
+        "mode": "managed",
+        "namespace": "prometheus-a",
+        "grafanaNamespace": "grafana-b",
+    }
+    if prometheus_url is not None:
+        monitoring["prometheusUrl"] = prometheus_url
+    plan = _plan(monitoring=monitoring)
+
+    verify = _by_id(build_operations(plan))["monitoring.verify"]
+    checks = {
+        (check.verb, check.api_group, check.resource, check.subresource, check.namespace)
+        for check in verify.requirement.checks
+    }
+    assert ("get", "", "pods", None, "grafana-b") in checks
+    assert ("list", "", "pods", None, "grafana-b") in checks
+    assert ("create", "", "pods", "portforward", "grafana-b") in checks
+    if prometheus_url is not None:
+        assert not any(namespace == "prometheus-a" for *_rest, namespace in checks)
+
+
+def test_monitoring_operator_rbac_grants_grafana_port_forward():
+    import importlib
+
+    from llm_d_lens.cluster.evaluator import namespace_operator_role_manifest
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    plan = _plan(
+        monitoring={
+            "mode": "managed",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+        }
+    )
+    operations = build_operations(plan)
+    grouped = cluster_router._monitoring_operator_checks(  # noqa: SLF001 - verifies the RBAC split
+        operations,
+        LENS_NAMESPACE,
+        admin_ids=(),
+    )
+
+    role = namespace_operator_role_manifest("grafana-b", grouped["grafana-b"])
+    resources = {resource for rule in role["rules"] for resource in rule["resources"]}
+    assert {"services", "pods", "pods/portforward"} <= resources
 
 
 def test_standalone_grafana_script_applies_a_configured_node_port():
@@ -3198,3 +3250,49 @@ def test_component_unknown_fails_closed_when_an_admin_depends_on_lens():
             report,
             {"component.user": {"state": "unknown", "detail": "detection failed"}},
         )
+
+
+def test_every_planned_lens_operation_has_a_dispatch_entry(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": "lens-gateway",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    operations = build_operations(plan)
+    lens_operations = [
+        operation
+        for operation in operations
+        if operation.executor == "lens" or operation.lens_fallback or operation.apply.kind == "lens"
+    ]
+
+    assert lens_operations
+    for operation in lens_operations:
+        registered = operation.lens_action in operations_module.LENS_ACTION_HANDLERS
+        generic_fallback = operation.lens_action is None and operation.lens_fallback
+        assert registered or generic_fallback, operation.id
+
+
+def test_build_operations_fails_loudly_for_an_unimplemented_lens_action(monkeypatch):
+    bad = Operation(
+        id="gateway.authz",
+        step="gateway",
+        title="Apply the Gateway ext_authz resources",
+        scope="namespace",
+        namespace=LENS_NAMESPACE,
+        apply=OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x"}},),
+        ),
+        requirement=OperationRequirement(checks=()),
+        executor="lens",
+        lens_action="missing-handler",
+    )
+    monkeypatch.setattr(operations_module, "_monitoring_operations", lambda *_args, **_kwargs: [bad])
+
+    with pytest.raises(ValueError, match="missing-handler"):
+        build_operations(_plan())
