@@ -848,12 +848,17 @@ def _is_secret_text(value: str) -> bool:
     return re.search(r"\bkind['\"]?\s*:\s*['\"]?Secret\b", value) is not None
 
 
-def _execution_cluster_id(execution) -> str | None:
-    provenance = execution.provenance or {}
+def execution_cluster_id(execution) -> str | None:
+    """Cluster an execution runs on, read from its provenance (``None`` when unrecorded)."""
+    provenance = getattr(execution, "provenance", None) or {}
     cluster_ref = provenance.get("cluster_ref")
     if isinstance(cluster_ref, dict) and cluster_ref.get("id"):
         return str(cluster_ref["id"])
     return _optional_str(provenance.get("cluster_server_id"))
+
+
+def _execution_cluster_id(execution) -> str | None:
+    return execution_cluster_id(execution)
 
 
 def _scale_role(role: str) -> str | None:

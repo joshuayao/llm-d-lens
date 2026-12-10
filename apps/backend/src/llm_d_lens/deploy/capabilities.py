@@ -680,20 +680,36 @@ def _protected_namespaces(cluster_id: str | None = None) -> frozenset[str]:
     return frozenset(protected)
 
 
-def _active_execution_namespaces() -> set[str]:
+def _execution_leases_namespace(execution, namespace: str, cluster_id: str | None) -> bool:
+    """Whether ``execution`` still holds ``namespace`` on ``cluster_id``.
+
+    Pool namespaces (``lens-deploy-NN``) are reused across clusters, so a
+    concurrent deployment only blocks this namespace on its own cluster. An
+    execution whose cluster is not recorded keeps blocking (fail closed).
+    """
     from llm_d_lens.deploy.contracts import DeploymentStatus
+    from llm_d_lens.deploy.executions import execution_cluster_id
+
+    if execution.namespace != namespace:
+        return False
+    if execution.status in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
+        return False
+    owner_cluster = execution_cluster_id(execution)
+    return not (cluster_id and owner_cluster is not None and owner_cluster != cluster_id)
+
+
+def _active_execution_namespaces(cluster_id: str | None = None) -> set[str]:
     from llm_d_lens.deploy.executions import _get_store
 
     store = _get_store()
     return {
         execution.namespace
         for execution in store.list_executions()
-        if execution.namespace and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+        if execution.namespace and _execution_leases_namespace(execution, execution.namespace, cluster_id)
     }
 
 
-def _ensure_namespace_not_owned(namespace: str) -> None:
-    from llm_d_lens.deploy.contracts import DeploymentStatus
+def _ensure_namespace_not_owned(namespace: str, *, cluster_id: str | None = None) -> None:
     from llm_d_lens.deploy.executions import _get_store
 
     store = _get_store()
@@ -701,8 +717,7 @@ def _ensure_namespace_not_owned(namespace: str) -> None:
         (
             execution
             for execution in store.list_executions()
-            if execution.namespace == namespace
-            and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+            if _execution_leases_namespace(execution, namespace, cluster_id)
         ),
         None,
     )
@@ -730,7 +745,7 @@ def _resolve_target_namespace_for_entry(
         )
     if target.namespace is not None and target.namespace.strip():
         validated_ns = validate_deployment_namespace(target.namespace, cluster_id=cluster_id, prefix=active_prefix)
-        _ensure_namespace_not_owned(validated_ns)
+        _ensure_namespace_not_owned(validated_ns, cluster_id=cluster_id)
         if validated_ns in existing_namespaces:
             raise DeploymentCapabilityValidationError(
                 f"duplicate target namespace {validated_ns!r}",
@@ -2292,7 +2307,7 @@ async def check_deployment_permissions(
             raise DeploymentCapabilityValidationError(str(error), code="kubeconfig_egress_blocked") from error
 
     namespace = resolve_target_namespace(request)
-    _ensure_namespace_not_owned(namespace)
+    _ensure_namespace_not_owned(namespace, cluster_id=cluster_id)
     labels = validate_namespace_labels(request.namespace_labels)
     manifest_hints = _parse_manifest_hints(request.manifest)
     uses_storage = bool(request.uses_storage or request.storage_volume_id or manifest_hints["uses_storage"])

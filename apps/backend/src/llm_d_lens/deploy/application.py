@@ -260,20 +260,29 @@ def ensure_unique_active_deployment_names(store, cluster_id: str | None, run) ->
             )
 
 
-def ensure_namespace_not_used_by_active_execution(store, namespace: str) -> None:
-    """Reject reusing a verified namespace that already belongs to an active execution."""
+def ensure_namespace_not_used_by_active_execution(store, namespace: str, *, cluster_id: str | None = None) -> None:
+    """Reject reusing a verified namespace that already belongs to an active execution.
+
+    ``lens-deploy-NN`` pool namespaces exist on every cluster, so an execution
+    only blocks reuse on the cluster it actually runs on. Executions whose
+    cluster is not recorded keep blocking (fail closed).
+    """
     list_executions = getattr(store, "list_executions", None)
     if not callable(list_executions):
         return
-    active_owner = next(
-        (
-            execution
-            for execution in list_executions()
-            if execution.namespace == namespace
-            and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
-        ),
-        None,
-    )
+    from llm_d_lens.deploy.executions import execution_cluster_id
+
+    active_owner = None
+    for execution in list_executions():
+        if execution.namespace != namespace:
+            continue
+        if execution.status in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
+            continue
+        owner_cluster = execution_cluster_id(execution)
+        if cluster_id and owner_cluster is not None and owner_cluster != cluster_id:
+            continue
+        active_owner = execution
+        break
     if active_owner is not None:
         raise ValueError(
             f"target namespace '{namespace}' is already used by an active deployment ({active_owner.execution_id})"
@@ -485,7 +494,7 @@ class DeploymentRunManager:
                     claim_id=request.provenance.get("namespace_claim_id"),
                 )
                 case.create_request.provenance["namespace_claim_id"] = request.provenance.get("namespace_claim_id")
-                ensure_namespace_not_used_by_active_execution(self.store, verified_ns)
+                ensure_namespace_not_used_by_active_execution(self.store, verified_ns, cluster_id=server_id)
             bind_single_case_target_namespace(run, case, verified_ns)
             yield
         except BaseException:

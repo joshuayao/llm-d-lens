@@ -1662,10 +1662,35 @@ async def test_start_run_ignores_unverified_target_namespace_and_enforces_owner_
     run_bob = await svc.start_run(bob_req, owner_user_id=bob.id)
     assert run_bob.provenance.get("target_namespace") is None
 
-    # 3. Active namespace ownership rejects start_run for alice
-    deployment_store.save_execution(_execution("exec-busy", DeploymentStatus.READY, "lens-deploy-60"))
+    # 3. Active namespace ownership rejects start_run for alice on the same cluster
+    busy_exec = _execution("exec-busy", DeploymentStatus.READY, "lens-deploy-60")
+    busy_exec.provenance["cluster_server_id"] = "cluster-a"
+    deployment_store.save_execution(busy_exec)
     with pytest.raises(ValueError, match="already used by an active deployment"):
         await svc.start_run(bob_req, owner_user_id=alice.id)
+
+
+def test_namespace_ownership_check_is_scoped_to_the_execution_cluster():
+    """Pool namespace names repeat across clusters: another cluster must not block reuse."""
+    from llm_d_lens.deploy.application import ensure_namespace_not_used_by_active_execution
+
+    sprocean_exec = _execution("exec-sprocean", DeploymentStatus.READY, "lens-deploy-01")
+    sprocean_exec.provenance = {"cluster_server_id": "sprocean"}
+    store = SimpleNamespace(list_executions=lambda: [sprocean_exec])
+
+    # Same namespace on another cluster is free for this cluster...
+    ensure_namespace_not_used_by_active_execution(store, "lens-deploy-01", cluster_id="a100")
+
+    # ...but still owned on the cluster where the execution actually runs.
+    with pytest.raises(ValueError, match="already used by an active deployment"):
+        ensure_namespace_not_used_by_active_execution(store, "lens-deploy-01", cluster_id="sprocean")
+
+    # An execution without a recorded cluster keeps blocking (fail closed).
+    legacy_exec = _execution("exec-legacy", DeploymentStatus.READY, "lens-deploy-01")
+    legacy_exec.provenance = {}
+    legacy_store = SimpleNamespace(list_executions=lambda: [legacy_exec])
+    with pytest.raises(ValueError, match="already used by an active deployment"):
+        ensure_namespace_not_used_by_active_execution(legacy_store, "lens-deploy-01", cluster_id="a100")
 
 
 @pytest.mark.asyncio

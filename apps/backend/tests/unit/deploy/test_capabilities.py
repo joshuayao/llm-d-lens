@@ -570,6 +570,45 @@ def test_capability_security_hardening_isolation_and_redaction(monkeypatch) -> N
     assert "lens-edit" in caps.PROTECTED_NAMESPACES
 
 
+def test_namespace_in_use_check_is_scoped_to_the_execution_cluster(monkeypatch):
+    """A ready execution on another cluster must not block the same pool namespace here."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.deploy import executions as deploy_executions
+    from llm_d_lens.deploy.contracts import DeploymentStatus
+
+    sprocean_exec = SimpleNamespace(
+        execution_id="exec-sprocean",
+        namespace="lens-deploy-01",
+        status=DeploymentStatus.READY,
+        provenance={"cluster_server_id": "sprocean"},
+    )
+    monkeypatch.setattr(deploy_executions, "_store", SimpleNamespace(list_executions=lambda: [sprocean_exec]))
+
+    # a100 may reuse lens-deploy-01 while sprocean's deployment is still ready there...
+    caps._ensure_namespace_not_owned("lens-deploy-01", cluster_id="a100")
+
+    # ...but not on sprocean itself.
+    with pytest.raises(caps.DeploymentCapabilityValidationError) as busy:
+        caps._ensure_namespace_not_owned("lens-deploy-01", cluster_id="sprocean")
+    assert busy.value.code == "namespace_in_use"
+    assert busy.value.status_code == 409
+
+    # Unknown cluster provenance keeps blocking (fail closed).
+    legacy_exec = SimpleNamespace(
+        execution_id="exec-legacy",
+        namespace="lens-deploy-01",
+        status=DeploymentStatus.READY,
+    )
+    monkeypatch.setattr(deploy_executions, "_store", SimpleNamespace(list_executions=lambda: [legacy_exec]))
+    with pytest.raises(caps.DeploymentCapabilityValidationError) as legacy_busy:
+        caps._ensure_namespace_not_owned("lens-deploy-01", cluster_id="a100")
+    assert legacy_busy.value.code == "namespace_in_use"
+
+
 def test_source_composition_deploy_handles_already_exists_plus_403_with_bootstrap_marker(tmp_path):
     import asyncio
     import json

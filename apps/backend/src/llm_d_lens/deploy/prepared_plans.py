@@ -411,7 +411,7 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
                 claim_id=bound.provenance.get("namespace_claim_id"),
             )
             case.create_request.provenance["namespace_claim_id"] = bound.provenance.get("namespace_claim_id")
-            ensure_namespace_not_used_by_active_execution(manager.store, verified_ns)
+            ensure_namespace_not_used_by_active_execution(manager.store, verified_ns, cluster_id=session.server_id)
         bind_single_case_target_namespace(run, case, verified_ns)
     worker = manager._worker(run)
     acquired_drafts: list[str] = []
@@ -668,7 +668,7 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
         for entry in artifacts:
             entry_ns = (entry.get("context") or {}).get("namespace")
             if isinstance(entry_ns, str) and entry_ns:
-                ensure_namespace_not_used_by_active_execution(manager.store, entry_ns)
+                ensure_namespace_not_used_by_active_execution(manager.store, entry_ns, cluster_id=plan.cluster_id)
         await _ensure_consume_permissions(plan, run, request, verified_ns=consumed_ns)
         from llm_d_lens.deploy.namespace_pool import is_pool_namespace, occupy
 
