@@ -79,6 +79,8 @@ import {
     monitoringNamespaceValidationError,
     monitoringValidationError,
     operationDone,
+    operationSkipped,
+    reconcileNotRequiredSkips,
     operationLedgerForRun,
     operationProgressForLedger,
     applyReuseDefaults,
@@ -1668,6 +1670,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         setHandoffWarning('');
         try {
             const report = await permissionCheck(clusterId);
+            if (manualRecheck) {
+                notRequiredSkipsRef.current = reconcileNotRequiredSkips(
+                    notRequiredSkipsRef.current,
+                    report,
+                );
+            }
             const sync = adoptPermissionCheckPlan(report, clusterId, planHash);
             const effectiveLedger = sync.planChanged ? {} : (ledgerOverride ?? operationLedger);
             const effectiveToken = sync.planChanged ? null : tokenOverride;
@@ -2047,6 +2055,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     };
 
     const cancelRequestedRef = useRef(false);
+    // Operations the backend reported as already satisfied in this wizard
+    // session. Keeping them out of the persistent ledger means a manual
+    // Re-check can re-list and re-run an operation whose object was deleted.
+    const notRequiredSkipsRef = useRef(new Set());
     const executionProgressPollRef = useRef(null);
     const wizardMountedRef = useRef(true);
 
@@ -2160,7 +2172,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
 
         try {
             for (const operation of operations) {
-                if (operationDone(ledger, operation.id)) continue;
+                if (operationSkipped({
+                    ledger,
+                    statuses,
+                    notRequiredSkips: notRequiredSkipsRef.current,
+                    operationId: operation.id,
+                })) continue;
                 if (cancelRequestedRef.current) {
                     setNotice('Execution run cancelled.');
                     setFinishStatus([]);
@@ -2208,6 +2225,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             let decision = planExecutionRecovery({
                                 recovered,
                                 mounted: wizardMountedRef.current,
+                                currentToken: token,
                             });
                             if (decision.action === 'retry' && decision.revalidate) {
                                 await sleep(COMPLETION_POLL_MS);
@@ -2224,6 +2242,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     recovered,
                                     mounted: wizardMountedRef.current,
                                     idleRetried: true,
+                                    currentToken: token,
                                 });
                             }
                             if (decision.action === 'resume') {
@@ -2289,9 +2308,17 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             operation.id,
                         );
                         setExecutionFailedKey(null);
+                        // The backend proved this operation is already satisfied
+                        // for this run. Track it locally so a manual Re-check can
+                        // re-list it after its object is deleted.
+                        notRequiredSkipsRef.current.add(operation.id);
+                        statuses = statuses.map((item) => (
+                            item.key === operation.id ? { ...item, state: 'done' } : item
+                        ));
+                        setFinishStatus(statuses);
                         let recovered = await recoverExecutionRun(cluster.id);
                         if (recovered.ledger) {
-                            ledger = recovered.ledger;
+                            ledger = { ...ledger, ...recovered.ledger };
                             setOperationLedger(ledger);
                         }
                         if (recovered.token) {
@@ -2302,12 +2329,13 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             recovered,
                             mounted: wizardMountedRef.current,
                             notRequired: true,
+                            currentToken: token,
                         });
                         if (decision.action === 'retry' && decision.revalidate) {
                             await sleep(COMPLETION_POLL_MS);
                             recovered = await recoverExecutionRun(cluster.id);
                             if (recovered.ledger) {
-                                ledger = recovered.ledger;
+                                ledger = { ...ledger, ...recovered.ledger };
                                 setOperationLedger(ledger);
                             }
                             if (recovered.token) {
@@ -2319,6 +2347,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 mounted: wizardMountedRef.current,
                                 notRequired: true,
                                 idleRetried: true,
+                                currentToken: token,
                             });
                         }
                         const recoveredToken = decision.token || decision.result?.token || token;
@@ -2339,6 +2368,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             );
                             setError('Could not read the live execution run. Click Execute to retry.');
                             return;
+                        }
+                        if (token) {
+                            // Defensive: a held token means the run is still
+                            // live; never cancel it from the recovery path.
+                            console.warn(
+                                '[CreateClusterWizard] Refusing to cancel a run whose token is still held.',
+                                operation.id,
+                            );
+                            setNotice('The operation is already satisfied; continuing the live run.');
+                            continue;
                         }
                         console.warn(
                             '[CreateClusterWizard] No live execution token recovered; cancelling the orphaned run.',

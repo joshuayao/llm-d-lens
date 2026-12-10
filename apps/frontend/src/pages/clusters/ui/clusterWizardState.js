@@ -228,6 +228,35 @@ export function operationDone(ledger, operationId) {
     return ['user_done', 'admin_done', 'lens_done', 'lens_warning', 'satisfied_detection'].includes(ledger?.[operationId]);
 }
 
+/** Whether the report progress or ledger already proves an operation complete. */
+export function operationSatisfied({ ledger = {}, statuses = [], operationId } = {}) {
+    if (operationDone(ledger, operationId)) return true;
+    return (statuses || []).some(
+        (row) => row?.key === operationId && row?.state === 'done',
+    );
+}
+
+/** Whether the current run should skip an operation already proven complete. */
+export function operationSkipped({
+    ledger = {},
+    statuses = [],
+    notRequiredSkips = null,
+    operationId,
+} = {}) {
+    if (notRequiredSkips?.has?.(operationId)) return true;
+    return operationSatisfied({ ledger, statuses, operationId });
+}
+
+/** Drop in-memory not_required skips that a manual Re-check lists as required again. */
+export function reconcileNotRequiredSkips(skips, report) {
+    const required = new Set(
+        (report?.userOperations || [])
+            .map((entry) => (typeof entry === 'string' ? entry : entry?.id))
+            .filter(Boolean),
+    );
+    return new Set([...(skips || [])].filter((id) => !required.has(id)));
+}
+
 /** Progress rows for the admin and user operations, using an explicitly supplied ledger. */
 export function operationProgressForLedger(report, ledger = {}, marker = null) {
     const markerStates = marker && marker.status !== 'stale' && marker.status !== 'unconfirmed'
@@ -448,11 +477,12 @@ export function planExecutionRecovery({
     mounted = true,
     idleRetried = false,
     notRequired = false,
+    currentToken = null,
 } = {}) {
     if (!mounted) return { action: 'show-error', reason: 'unmounted', retryable: false };
     if (waitResult) return { action: 'resume', result: waitResult };
     const progress = recovered?.progress || null;
-    const token = recovered?.token || null;
+    const token = recovered?.token || currentToken || null;
     const ledger = recovered?.ledger || null;
     if (notRequired && token) {
         return { action: 'resume', token, ledger };
@@ -461,8 +491,9 @@ export function planExecutionRecovery({
         return { action: 'retry', progress, token, ledger };
     }
     if (notRequired && (progress?.status === 'succeeded' || progress?.status === 'failed')) {
-        // A terminal record with no recoverable token cannot continue the run;
-        // reset it instead of trying the next operation token-less.
+        // A terminal record with no recoverable token (and none held locally)
+        // cannot continue the run; reset it instead of trying the next
+        // operation token-less.
         return { action: 'cancel', reason: `${progress.status}_without_token` };
     }
     if (progress?.status === 'succeeded') {
@@ -472,6 +503,11 @@ export function planExecutionRecovery({
         return { action: 'show-error', error: progress.error, token, ledger };
     }
     if (progress?.status === 'idle') {
+        if (token) {
+            // We still hold a run token; an idle record is not proof that the
+            // run ended, so never cancel a healthy live run.
+            return { action: 'show-error', retryable: true, token, ledger, reason: 'idle_with_token' };
+        }
         // Give the backend one short retry to publish the record before
         // concluding that no run is active.
         return idleRetried

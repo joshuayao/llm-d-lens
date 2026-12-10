@@ -43,6 +43,9 @@ import {
     nextExecutionCompleted,
     operationLedgerForRun,
     operationDone,
+    operationSatisfied,
+    operationSkipped,
+    reconcileNotRequiredSkips,
     operationProgressForLedger,
     permissionPanelVisible,
     planConfigFromWizardState,
@@ -3420,6 +3423,65 @@ test('planExecutionRecovery decides how to resume, retry, cancel or surface a lo
     );
 });
 
+test('not_required resumes with the token already held by the wizard', () => {
+    const decision = planExecutionRecovery({
+        recovered: { progress: { status: 'succeeded', result: {} }, token: null, ledger: {} },
+        mounted: true,
+        notRequired: true,
+        currentToken: 'held-token',
+    });
+    assert.deepEqual(decision, { action: 'resume', token: 'held-token', ledger: {} });
+
+    const idle = planExecutionRecovery({
+        recovered: { progress: { status: 'idle' }, token: null, ledger: {} },
+        mounted: true,
+        currentToken: 'held-token',
+    });
+    assert.equal(idle.action, 'show-error');
+    assert.equal(idle.retryable, true);
+});
+
+test('not_required without a live run cancels once before a fresh check', () => {
+    const decision = planExecutionRecovery({
+        recovered: { progress: { status: 'idle' }, token: null, ledger: {} },
+        mounted: true,
+        notRequired: true,
+        idleRetried: true,
+    });
+    assert.deepEqual(decision, { action: 'cancel', reason: 'idle' });
+    // A fresh permission check lists only pending operations; the satisfied
+    // operation is gone, so the next run starts normally.
+    assert.equal(operationSatisfied({
+        ledger: {},
+        statuses: [{ key: 'gateway.manifests', state: 'pending' }],
+        operationId: 'gateway.manifests',
+    }), false);
+});
+
+test('operations already satisfied by the report or ledger are skipped', () => {
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'satisfied_detection' },
+        statuses: [],
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSatisfied({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'done' }],
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'failed' },
+        statuses: [{ key: 'hf-secret.namespace', state: 'failed' }],
+        operationId: 'hf-secret.namespace',
+    }), false);
+    // The next operation still runs.
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'satisfied_detection' },
+        statuses: [],
+        operationId: 'gateway.manifests',
+    }), false);
+});
+
 test('image progress renders pulling and ready images without error styling', () => {
     const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
         state: 'running',
@@ -3468,4 +3530,63 @@ test('long image references are middle-truncated with the full title preserved',
     assert.ok(html.includes(`title="${label}"`));
     assert.ok(html.includes('…'));
     assert.ok(!html.includes(`>${label}<`));
+});
+
+test('not_required skips stay in the run and a manual recheck can clear them', () => {
+    const skips = new Set(['hf-secret.namespace']);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+        notRequiredSkips: skips,
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'gateway.manifests', state: 'pending' }],
+        notRequiredSkips: skips,
+        operationId: 'gateway.manifests',
+    }), false);
+
+    const stillSatisfied = reconcileNotRequiredSkips(skips, {
+        userOperations: [{ id: 'gateway.manifests' }],
+    });
+    assert.equal(stillSatisfied.has('hf-secret.namespace'), true);
+
+    const requiredAgain = reconcileNotRequiredSkips(skips, {
+        userOperations: [{ id: 'hf-secret.namespace' }],
+    });
+    assert.equal(requiredAgain.has('hf-secret.namespace'), false);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+        notRequiredSkips: requiredAgain,
+        operationId: 'hf-secret.namespace',
+    }), false);
+});
+
+test('a live token never enters the repeated not_required cancel loop', () => {
+    const ledger = { 'gateway.namespace': 'user_done' };
+    const skips = new Set();
+    const token = 'live-token';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        const skipped = operationSkipped({
+            ledger,
+            statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+            notRequiredSkips: skips,
+            operationId: 'hf-secret.namespace',
+        });
+        assert.equal(skipped, attempt > 0);
+        if (!skipped) {
+            const decision = planExecutionRecovery({
+                recovered: { progress: { status: 'succeeded', result: {} }, token: null, ledger },
+                mounted: true,
+                notRequired: true,
+                currentToken: token,
+            });
+            assert.deepEqual(decision, { action: 'resume', token, ledger });
+            // The backend proved the operation satisfied; the next Execute
+            // skips it instead of asking again.
+            skips.add('hf-secret.namespace');
+        }
+    }
 });
