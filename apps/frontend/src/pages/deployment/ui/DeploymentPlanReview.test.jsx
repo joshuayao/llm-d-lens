@@ -17,6 +17,8 @@ test('manual plan restores independent AISimulate and BLIS estimates before depl
     assert.doesNotMatch(html, /Exact estimates/);
     assert.match(html, /AISimulate/);
     assert.match(html, /BLIS/);
+    assert.match(html, /aria-label="blis estimate result"/);
+    assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     const context = manualPlanEstimateContext(run);
     assert.equal(context.model.name, 'test/model');
     assert.equal(context.configuration.mode, 'disagg');

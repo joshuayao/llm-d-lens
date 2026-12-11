@@ -81,6 +81,54 @@ async def test_in_use_resources_are_blocked_and_unexpected_timeouts_are_reported
 
 
 @pytest.mark.asyncio
+async def test_slow_delete_returns_deleting_and_finishes_in_background(ctx, monkeypatch):
+    import asyncio
+
+    from llm_d_lens.mcp import kinds
+    from llm_d_lens.mcp.tools import resources as resources_mod
+
+    gate = asyncio.Event()
+    finished: list[str] = []
+
+    async def slow_get(_ctx, resource_id):
+        return {"id": resource_id, "kind": "deployment", "name": "slow-dep", "ownership": "owned"}
+
+    async def slow_delete(_ctx, resource_id):
+        await gate.wait()
+        finished.append(resource_id)
+        return []
+
+    monkeypatch.setattr(resources_mod, "DELETE_WAIT_SECONDS", 0.02)
+    monkeypatch.setitem(
+        kinds._HANDLERS,
+        "deployment",
+        kinds.KindHandler(kind="deployment", list=slow_get, get=slow_get, delete=slow_delete),
+    )
+    payload, is_error = await call_tool(ctx, "resource_delete", {"items": [item("dep-1", "slow-dep")]})
+    assert not is_error, payload
+    assert payload["results"][0]["status"] == "deleting"
+    assert payload["summary"]["deleting"] == 1
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert finished == ["dep-1"]
+
+
+def test_server_info_includes_version_and_commit(monkeypatch):
+    from llm_d_lens.mcp import server as server_mod
+
+    server_mod.build_commit.cache_clear()
+    monkeypatch.setenv("LENS_BUILD_COMMIT", "855eecdd12345678")
+    try:
+        info = server_mod.server_info(["core"])
+        assert info["name"] == "llm-d-lens"
+        assert info["commit"] == "855eecdd1234"
+        assert info["version"].endswith("+855eecdd1234")
+        assert info["profiles"] == ["core"]
+    finally:
+        server_mod.build_commit.cache_clear()
+
+
+@pytest.mark.asyncio
 async def test_tools_outside_the_connection_profiles_are_refused(ctx):
     payload, is_error = await call_tool(ctx, "orphan_resource_list", {"cluster_id": "b9d6d401"})
     assert is_error and payload["error"]["code"] == "scope_required"

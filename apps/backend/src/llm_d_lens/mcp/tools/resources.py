@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -12,6 +14,10 @@ from ..kinds import KINDS, handler_for
 from ..lens_api import LensApiError
 from ..path_ids import PathId
 from ..registry import tool
+
+logger = logging.getLogger(__name__)
+DELETE_WAIT_SECONDS = 45.0
+_BACKGROUND_DELETES: set[asyncio.Task[Any]] = set()
 
 Kind = Literal["deployment", "experiment", "model_cache", "storage_volume", "model_service", "simulation"]
 
@@ -87,19 +93,20 @@ _REFUSED = {
     "resource_delete",
     "[D] Permanently delete explicitly listed resources, each as {kind, id, name} with the name echoed from "
     "resource_list (1-20 items). A name mismatch refuses the whole call before anything is deleted. Only resources "
-    "you own are deleted for kinds where Lens records an owner. Reports per item: deleted, blocked (still in use), "
+    "you own are deleted for kinds where Lens records an owner. Items delete concurrently; reports per item: "
+    "deleted, deleting (still running in the background — poll resource_list to confirm), blocked (still in use), "
     "not_found or failed; one failure does not stop the others. A finished experiment is deleted with its preserved "
     "deployments and history; storage volumes are deleted without their model files. To only free accelerators "
     "use deployment_stop.\n"
     "Side effects: removes Kubernetes objects and Lens records; resources: frees accelerators/disk; "
-    "duration: synchronous, seconds to a minute; reversible: no.",
+    "duration: up to 45s before returning status='deleting' while Lens finishes in the background; reversible: no.",
     DeleteResourcesInput,
     read_only=False,
     destructive=True,
     idempotent=True,
 )
 async def delete_resources(ctx: ToolContext, args: DeleteResourcesInput) -> dict[str, Any]:
-    entries = [await handler_for(item.kind).get(ctx, item.id) for item in args.items]
+    entries = await asyncio.gather(*(handler_for(item.kind).get(ctx, item.id) for item in args.items))
     for item, entry in zip(args.items, entries, strict=True):
         if entry is not None and entry["name"] != item.name:
             raise ToolError(
@@ -108,14 +115,31 @@ async def delete_resources(ctx: ToolContext, args: DeleteResourcesInput) -> dict
                 field="items",
                 hint="Re-run resource_list and pass the ids and names you actually mean.",
             )
-    results = [await _delete_one(ctx, item, entry) for item, entry in zip(args.items, entries, strict=True)]
-    return {
-        "results": results,
-        "summary": {
-            status: sum(1 for result in results if result["status"] == status)
-            for status in ("deleted", "blocked", "not_found", "failed")
-        },
+    results = list(
+        await asyncio.gather(*(_delete_one(ctx, item, entry) for item, entry in zip(args.items, entries, strict=True)))
+    )
+    summary = {
+        status: sum(1 for result in results if result["status"] == status)
+        for status in ("deleted", "blocked", "not_found", "failed")
     }
+    deleting = sum(1 for result in results if result["status"] == "deleting")
+    if deleting:
+        summary["deleting"] = deleting
+    return {"results": results, "summary": summary}
+
+
+def _track_background_delete(task: asyncio.Task[Any], item: ResourceRef, detached: list[bool]) -> None:
+    _BACKGROUND_DELETES.add(task)
+
+    def _done(finished: asyncio.Task[Any]) -> None:
+        _BACKGROUND_DELETES.discard(finished)
+        if finished.cancelled():
+            return
+        exc = finished.exception()
+        if exc is not None and detached[0]:
+            logger.warning("Background delete failed for %s %s: %s", item.kind, item.id, exc)
+
+    task.add_done_callback(_done)
 
 
 async def _delete_one(ctx: ToolContext, item: ResourceRef, entry: dict[str, Any] | None) -> dict[str, Any]:
@@ -127,8 +151,25 @@ async def _delete_one(ctx: ToolContext, item: ResourceRef, entry: dict[str, Any]
     if entry["ownership"] in _REFUSED:
         error, message = _REFUSED[entry["ownership"]]
         return outcome("failed", error=error, message=message)
+    detached = [False]
+    task = asyncio.create_task(handler_for(item.kind).delete(ctx, item.id))
+    _track_background_delete(task, item, detached)
     try:
-        also_deletes = await handler_for(item.kind).delete(ctx, item.id)
+        done, _ = await asyncio.wait({task}, timeout=DELETE_WAIT_SECONDS)
+    except BaseException:
+        detached[0] = True
+        raise
+    if task not in done:
+        detached[0] = True
+        return outcome(
+            "deleting",
+            message=(
+                "Deletion was accepted and is continuing in the background on Lens. "
+                "Do not retry yet; poll resource_list to confirm when it disappears."
+            ),
+        )
+    try:
+        also_deletes = task.result()
     except ToolError as error:
         return outcome("blocked", error=error.code, message=error.message, **error.extra)
     except LensApiError as error:

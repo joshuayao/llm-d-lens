@@ -33,6 +33,10 @@ Usage: bash $INSTALLER_FILE_NAME [options]
   --tls-host HOST       Host/IP for the HTTPS certificate.
   --no-start            Install without starting services.
   --no-apt              Do not install system packages with apt.
+  --no-blis, --skip-blis
+                        Skip installing the managed BLIS simulation runtime.
+  --blis-ref REF        BLIS source ref (default: main; branch or 40-char SHA).
+  --clean               Remove a previous or failed Lens installation in --install-dir before installing.
   --db-mode MODE        embedded (default) or external.
   --db-engine ENGINE    postgresql, mysql, oracle, or mssql.
   --db-host HOST        External database host.
@@ -78,15 +82,16 @@ online_hostos() {
 }
 
 online_main() {
-    local install_dir="${INSTALL_DIR:-$HOME/llm-d-lens}" silent=0 explicit_dir=0
+    local install_dir="${INSTALL_DIR:-$HOME/llm-d-lens}" silent=0 explicit_dir=0 clean_existing=0
     local args=() option value
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help) online_help; return ;;
             --silent|-y) silent=1; args+=("$1"); shift ;;
-            --no-start|--no-apt|--no-https) args+=("$1"); shift ;;
+            --clean) clean_existing=1; args+=("$1"); shift ;;
+            --no-start|--no-apt|--no-https|--no-blis|--skip-blis) args+=("$1"); shift ;;
             --install-dir|--install-dir=*|--app-port|--app-port=*|--backend-port|--backend-port=*|\
-            --tls-host|--tls-host=*|--db-mode|--db-mode=*|--db-engine|--db-engine=*|\
+            --tls-host|--tls-host=*|--blis-ref|--blis-ref=*|--db-mode|--db-mode=*|--db-engine|--db-engine=*|\
             --db-host|--db-host=*|--db-port|--db-port=*|--db-name|--db-name=*|\
             --db-user|--db-user=*|--db-password|--db-password=*|\
             --db-embedded-password|--db-embedded-password=*)
@@ -128,9 +133,16 @@ online_main() {
     fi
     install_dir="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$install_dir")"
     [[ ! -L "$install_dir" ]] || online_fail "The install directory must not be a symbolic link."
+    if [[ "$clean_existing" == 1 ]]; then
+        clean_existing_install_dir "$install_dir"
+    fi
     if [[ -e "$install_dir" ]]; then
-        [[ -d "$install_dir" && -z "$(find "$install_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]] ||
+        if [[ ! -d "$install_dir" || -n "$(find "$install_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+            if [[ -f "$install_dir/.lens-version.json" || -f "$install_dir/lensctl.sh" || -d "$install_dir/.tools" || -d "$install_dir/.venv" ]]; then
+                online_fail "Install directory is not empty: $install_dir. Re-run with --clean to remove a previous or failed Lens installation."
+            fi
             online_fail "Install directory is not empty: $install_dir. Online upgrades are not supported."
+        fi
     fi
 
     umask 077
@@ -243,6 +255,48 @@ cleanup() {
     exit "$result"
 }
 
+clean_existing_install_dir() {
+    local target="$1"
+    [[ -d "$target" && ! -L "$target" ]] || return 0
+    if [[ -x "$target/lensctl.sh" ]]; then
+        "$target/lensctl.sh" stop >/dev/null 2>&1 || true
+    fi
+    rm -rf -- \
+        "$target/.tools" \
+        "$target/.venv" \
+        "$target/.dev-tls" \
+        "$target/.prism-pids" \
+        "$target/.lens-install.env" \
+        "$target/.lens-version.json" \
+        "$target/lensctl.sh" \
+        "$target/apps" \
+        "$target/packages" \
+        "$target/hack" \
+        "$target/scripts" \
+        "$target/docs" \
+        "$target/deploy" \
+        "$target/node_modules" \
+        "$target/dist" \
+        "$target/package.json" \
+        "$target/package-lock.json" \
+        "$target/Makefile" \
+        "$target/tsconfig.base.json" \
+        "$target/eslint.config.js"
+    rmdir "$target" 2>/dev/null || true
+}
+
+cleanup_failed_source_install() {
+    local result=$?
+    [[ "$result" -ne 0 && "${INSTALL_COMPLETED:-0}" == 0 ]] || return 0
+    [[ -n "${INSTALL_DIR:-}" && -d "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]] || return 0
+    if [[ "${INSTALL_DIR_EXISTED_BEFORE:-0}" == 0 ]]; then
+        rm -rf -- "$INSTALL_DIR"
+    else
+        find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    fi
+    printf '[lens-online] Cleaned up partial installation in %s after failure.\n' "$INSTALL_DIR" >&2
+}
+
 # ---- Installation from the downloaded source tree -----------------------------
 # ---- Paths -------------------------------------------------------------------
 SCRIPT_DIR=""
@@ -352,6 +406,9 @@ BACKEND_PORT="$APP_PORT"
 START_AFTER_INSTALL=1
 ALLOW_SYSTEM_PACKAGES=1
 FRESH_INSTALL=0
+CLEAN_EXISTING="${CLEAN_EXISTING:-0}"
+INSTALL_COMPLETED=0
+INSTALL_DIR_EXISTED_BEFORE=0
 UNINSTALL=0
 UNINSTALL_ARGS=()
 # HTTPS on by default: browsers only expose mic access etc. in a "secure
@@ -387,6 +444,11 @@ DB_EMBEDDED_PASSWORD_AUTOGEN=0
 NODE_MIN_MAJOR="${NODE_MIN_MAJOR:-22}"
 NODE_FALLBACK_VERSION="${NODE_FALLBACK_VERSION:-v22.23.2}"
 NODE_DIST_URL="${NODE_DIST_URL:-https://nodejs.org/dist}"
+INSTALL_BLIS="${INSTALL_BLIS:-1}"
+BLIS_REF="${BLIS_REF:-main}"
+GO_MIN_VERSION="${GO_MIN_VERSION:-1.27.2}"
+GO_INSTALL_VERSION="${GO_INSTALL_VERSION:-1.27.2}"
+GO_DIST_URL="${GO_DIST_URL:-https://go.dev/dl}"
 PYTHON_BIN="${PYTHON_BIN:-}"
 UV_VERSION="0.13.0"
 
@@ -410,6 +472,10 @@ while [[ $# -gt 0 ]]; do
         --tls-host=*)      TLS_HOST="${1#*=}"; shift ;;
         --no-start)         START_AFTER_INSTALL=0; shift ;;
         --no-apt)           ALLOW_SYSTEM_PACKAGES=0; shift ;;
+        --no-blis|--skip-blis) INSTALL_BLIS=0; shift ;;
+        --blis-ref)         BLIS_REF="$2"; shift 2 ;;
+        --blis-ref=*)       BLIS_REF="${1#*=}"; shift ;;
+        --clean)            CLEAN_EXISTING=1; shift ;;
         --fresh-install)    FRESH_INSTALL=1; shift ;;
         --db-mode)          DB_MODE="$2"; shift 2 ;;
         --db-mode=*)        DB_MODE="${1#*=}"; shift ;;
@@ -643,12 +709,20 @@ interactive_configure() {
 
     db_interactive_configure
 
+    if confirm "Install BLIS simulation runtime (requires Go >= $GO_MIN_VERSION)" "Y"; then
+        INSTALL_BLIS=1
+        BLIS_REF="$(ask "BLIS source ref (main, branch, or 40-char commit SHA)" "$BLIS_REF")"
+    else
+        INSTALL_BLIS=0
+    fi
+
     echo
     info "Summary:"
     printf '    install dir     %s%s%s\n' "$BOLD" "$INSTALL_DIR" "$RESET"
     printf '    app port        %s%s%s\n' "$BOLD" "$APP_PORT" "$RESET"
     printf '    https           %s%s%s\n' "$BOLD" "$([[ "$ENABLE_HTTPS" == "1" ]] && echo enabled || echo disabled)" "$RESET"
     printf '    database        %s%s%s\n' "$BOLD" "$([[ "$DB_MODE" == "embedded" ]] && echo "built-in embedded PostgreSQL" || echo "$DB_ENGINE at $DB_HOST:$DB_PORT/$DB_NAME")" "$RESET"
+    printf '    blis            %s%s%s\n' "$BOLD" "$([[ "$INSTALL_BLIS" == "1" ]] && echo "enabled ($BLIS_REF)" || echo disabled)" "$RESET"
     echo
     if ! confirm "Proceed with installation" "Y"; then
         warn "aborted by user."
@@ -819,6 +893,92 @@ ensure_node() {
     fi
     warn "Node.js >= $NODE_MIN_MAJOR.x not found — installing a local copy under $LOCAL_NODE_DIR"
     install_node
+}
+
+go_is_supported() {
+    command -v go >/dev/null 2>&1 || return 1
+    local version
+    version="$(go env GOVERSION 2>/dev/null || true)"
+    python3 - "$version" "$GO_MIN_VERSION" <<'PY' 2>/dev/null
+import re
+import sys
+
+actual, minimum = sys.argv[1], sys.argv[2]
+m = re.fullmatch(r"go(\d+)\.(\d+)\.(\d+)", actual)
+n = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", minimum)
+sys.exit(0 if m and n and tuple(map(int, m.groups())) >= tuple(map(int, n.groups())) else 1)
+PY
+}
+
+activate_local_go() {
+    [[ -x "$LOCAL_GO_DIR/bin/go" ]] || return 1
+    export PATH="$LOCAL_GO_DIR/bin:$PATH"
+    return 0
+}
+
+install_go() {
+    local platform tarball url workdir expected actual target
+    for tool in curl tar; do
+        command -v "$tool" >/dev/null 2>&1 || { fail "$tool is required to install Go"; return 1; }
+    done
+    platform="$(hostos tool-platform --style go)" || return 1
+    tarball="go${GO_INSTALL_VERSION}.${platform}.tar.gz"
+    url="$GO_DIST_URL/$tarball"
+    info "installing Go $GO_INSTALL_VERSION into $LOCAL_GO_DIR ..."
+    mkdir -p "$TOOLS_DIR"
+    workdir="$(mktemp -d "$TOOLS_DIR/go-download.XXXXXX")"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$workdir'" RETURN
+    curl --proto '=https' --tlsv1.2 -fL --progress-bar -m 600 -o "$workdir/$tarball" "$url" \
+        || { fail "failed to download $url"; return 1; }
+    expected="$(curl --proto '=https' --tlsv1.2 -fL -sS -m 60 "${url}.sha256" 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || { fail "failed to fetch valid SHA-256 for $tarball"; return 1; }
+    actual="$(sha256_file "$workdir/$tarball" 2>/dev/null || true)"
+    [[ "$expected" == "$actual" ]] || { fail "checksum mismatch for $tarball"; return 1; }
+    tar -xzf "$workdir/$tarball" -C "$workdir" || { fail "failed to extract $tarball"; return 1; }
+    target="$TOOLS_DIR/go-${GO_INSTALL_VERSION}-${platform}"
+    rm -rf "$target"
+    mv "$workdir/go" "$target"
+    ln -sfn "$target" "$LOCAL_GO_DIR"
+    activate_local_go || { fail "installed Go is not executable at $LOCAL_GO_DIR/bin/go"; return 1; }
+    ok "Go ready: $(go env GOVERSION)"
+}
+
+ensure_go() {
+    [[ "$INSTALL_BLIS" == "1" ]] || return 0
+    step "Go toolchain"
+    if go_is_supported; then
+        ok "system Go $(go env GOVERSION) is supported"
+        return 0
+    fi
+    if activate_local_go && go_is_supported; then
+        ok "using previously installed local Go $(go env GOVERSION)"
+        return 0
+    fi
+    warn "Go >= $GO_MIN_VERSION not found — installing a local copy under $LOCAL_GO_DIR"
+    install_go
+}
+
+install_blis() {
+    [[ "$INSTALL_BLIS" == "1" ]] || return 0
+    [[ "$BLIS_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] || {
+        fail "invalid BLIS ref '$BLIS_REF': expected branch name or 40-char commit SHA."
+        return 1
+    }
+    step "Installing BLIS simulation runtime ($BLIS_REF)"
+    cd "$INSTALL_DIR"
+    # shellcheck disable=SC1091
+    source "$INSTALL_DIR/hack/storage-env.sh"
+    if "$INSTALL_DIR/.venv/bin/python" -m llm_d_lens.estimate_tools.blis.install check >/dev/null 2>&1; then
+        ok "BLIS simulation runtime is already installed"
+        return 0
+    fi
+    if "$INSTALL_DIR/.venv/bin/python" -m llm_d_lens.estimate_tools.blis.install download --ref "$BLIS_REF"; then
+        ok "BLIS simulation runtime installed ($BLIS_REF)"
+    else
+        fail "BLIS installation failed (re-run with --no-blis to skip)"
+        return 1
+    fi
 }
 
 # ---- Copy source & build ---------------------------------------------------------
@@ -1069,6 +1229,9 @@ EVALUATE_STORE="$LENS_DATA_DIR/metadata/evaluations"
 
 if [[ -x "$ROOT_DIR/.tools/node/bin/node" ]]; then
     PATH="$ROOT_DIR/.tools/node/bin:$PATH"
+fi
+if [[ -x "$ROOT_DIR/.tools/go/bin/go" ]]; then
+    PATH="$ROOT_DIR/.tools/go/bin:$PATH"
 fi
 
 log()  { printf '\033[1;36m[lens]\033[0m %s\n' "$*"; }
@@ -1450,6 +1613,9 @@ install_from_source() {
 
     print_logo
     require_host_os
+    if [[ "$CLEAN_EXISTING" == 1 ]]; then
+        clean_existing_install_dir "$INSTALL_DIR"
+    fi
     if [[ "$FRESH_INSTALL" == 1 ]]; then
         if [[ -L "$INSTALL_DIR" ]] || { [[ -e "$INSTALL_DIR" ]] &&
             { [[ ! -d "$INSTALL_DIR" ]] || [[ -n "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; }; }; then
@@ -1466,17 +1632,23 @@ install_from_source() {
     fi
 
     ensure_system_packages
+    [[ -d "$INSTALL_DIR" ]] && INSTALL_DIR_EXISTED_BEFORE=1
+    trap cleanup_failed_source_install EXIT
     TOOLS_DIR="$INSTALL_DIR/.tools"
     LOCAL_NODE_DIR="$TOOLS_DIR/node"
+    LOCAL_GO_DIR="$TOOLS_DIR/go"
     ensure_node
     ensure_python
+    ensure_go
     sync_source
     ensure_venv
     configure_database
+    install_blis
     build_app
     setup_tls
     write_config
     write_control_script
+    INSTALL_COMPLETED=1
 
     step "Done"
     ok "llm-d Lens installed at $INSTALL_DIR"

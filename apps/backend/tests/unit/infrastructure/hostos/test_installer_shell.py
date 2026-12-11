@@ -206,3 +206,79 @@ def test_generated_lensctl_explains_silent_host_check_failure(tmp_path: Path):
     )
     assert result.returncode != 0
     assert "host check failed" in result.stderr
+
+
+def test_parse_args_blis_defaults_and_overrides():
+    result = _bash(
+        'source "$1"\nprintf "%s %s\\n" "$INSTALL_BLIS" "$BLIS_REF"\n'
+        "parse_args --blis-ref custom-branch --no-blis\n"
+        'printf "%s %s\\n" "$INSTALL_BLIS" "$BLIS_REF"\n',
+        INSTALLER,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["1 main", "0 custom-branch"]
+
+
+def test_install_blis_invokes_download_with_selected_ref_and_skips_when_disabled(tmp_path: Path):
+    install_dir = tmp_path / "install"
+    (install_dir / "hack").mkdir(parents=True)
+    (install_dir / "hack" / "storage-env.sh").write_text("", encoding="utf-8")
+    venv_bin = install_dir / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    calls_log = tmp_path / "blis-calls.log"
+    python_stub = venv_bin / "python"
+    python_stub.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{calls_log}"\nif [ "$3" = "check" ]; then exit 1; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    python_stub.chmod(0o755)
+
+    disabled = _bash(
+        'source "$1"\nINSTALL_DIR="$2"\nINSTALL_BLIS=0\ninstall_blis\n',
+        INSTALLER,
+        install_dir,
+    )
+    assert disabled.returncode == 0, disabled.stderr
+    assert not calls_log.exists()
+
+    enabled = _bash(
+        'source "$1"\nINSTALL_DIR="$2"\nBLIS_REF="feature/blis-test"\ninstall_blis\n',
+        INSTALLER,
+        install_dir,
+    )
+    assert enabled.returncode == 0, enabled.stderr
+    lines = calls_log.read_text(encoding="utf-8").splitlines()
+    assert lines == [
+        "-m llm_d_lens.estimate_tools.blis.install check",
+        "-m llm_d_lens.estimate_tools.blis.install download --ref feature/blis-test",
+    ]
+
+
+def test_clean_existing_install_dir_and_failed_install_rollback(tmp_path: Path):
+    partial = tmp_path / "partial"
+    (partial / ".tools").mkdir(parents=True)
+    (partial / ".lens-version.json").write_text("{}", encoding="utf-8")
+    clean = _bash(
+        'source "$1"\nparse_args --clean\nprintf "%s\\n" "$CLEAN_EXISTING"\nclean_existing_install_dir "$2"\n',
+        INSTALLER,
+        partial,
+    )
+    assert clean.returncode == 0, clean.stderr
+    assert clean.stdout.strip() == "1"
+    assert not partial.exists()
+
+    rollback = tmp_path / "rollback"
+    failed = _bash(
+        'source "$1"\n'
+        'INSTALL_DIR="$2"\n'
+        "INSTALL_DIR_EXISTED_BEFORE=0\n"
+        "INSTALL_COMPLETED=0\n"
+        "trap cleanup_failed_source_install EXIT\n"
+        'mkdir -p "$INSTALL_DIR/.tools"\n'
+        "exit 1\n",
+        INSTALLER,
+        rollback,
+    )
+    assert failed.returncode != 0
+    assert not rollback.exists()
+    assert "Cleaned up partial installation" in failed.stderr

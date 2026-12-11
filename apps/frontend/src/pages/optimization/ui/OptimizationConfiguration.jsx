@@ -565,7 +565,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const [publishing, setPublishing] = useState(false);
     const [publishError, setPublishError] = useState('');
     const [estimateState, setEstimateState] = useState(() => ({
-        selection: initialArtifact?.deployable_configuration?.content?.estimateSelection || { tools: ['aisimulate'], runtime_profiles: {} },
+        selection: initialArtifact?.deployable_configuration?.content?.estimateSelection || { tools: ['blis'], runtime_profiles: {} },
         configuration: initialArtifact?.deployable_configuration?.content?.estimateConfiguration || null,
         error: '',
     }));

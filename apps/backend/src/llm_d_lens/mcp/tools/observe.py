@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..context import ToolContext
-from ..deploy_diagnose import diagnose
+from ..deploy_diagnose import diagnose, recent_warning_events
 from ..deploy_status import (
     SETTLED,
     default_container,
@@ -49,10 +49,12 @@ class GetDeploymentArgs(BaseModel):
         le=25,
         description="Long poll: return when the status changes or after this many seconds (0 = answer now).",
     )
-    include: list[Literal["verifications", "pods"]] = Field(
+    include: list[Literal["verifications", "pods", "configuration", "events"]] = Field(
         default_factory=list,
         description="'pods' lists per-pod node, phase, readiness, restarts and status reason; "
-        "'verifications' reads saved checks without inference.",
+        "'verifications' reads saved checks without inference; "
+        "'configuration' includes the full Lens configuration and rendered manifest (omitted by default); "
+        "'events' attaches recent scheduling and warning Kubernetes events under untrusted_text.",
     )
 
 
@@ -142,10 +144,18 @@ async def get_deployment(ctx: ToolContext, args: GetDeploymentArgs) -> dict[str,
         "observed_at": now_iso(),
         "next": NEXT_BY_STATUS.get(view["status"], "This deployment no longer exists."),
     }
-    if execution.get("configuration"):
+    if "configuration" in args.include and execution.get("configuration"):
         result["configuration"] = execution["configuration"]
+    untrusted: list[dict[str, Any]] = []
     if view["failure"]:
-        result["untrusted_text"] = [{"source": "lens_failure", "lines": [view["failure"]]}]
+        untrusted.append({"source": "lens_failure", "lines": [view["failure"]]})
+    if "events" in args.include:
+        event_lines = await recent_warning_events(ctx, ref)
+        result["events_count"] = len(event_lines)
+        if event_lines:
+            untrusted.append({"source": "events", "lines": event_lines})
+    if untrusted:
+        result["untrusted_text"] = untrusted
     if "pods" in args.include:
         result["pods"] = [
             {key: pod.get(key) for key in ("name", "role", "phase", "ready", "restarts", "reason", "node")}

@@ -51,7 +51,6 @@ class Hardware(Contract):
     nodes: PositiveInt
     devices_per_node: PositiveInt
     fabric: NonemptyString | None = None
-    aisimulate_system: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")] | None = None
 
     @property
     def device_count(self) -> int:
@@ -103,8 +102,55 @@ class Configuration(Contract):
         return self
 
 
+class BLISLengthDistribution(Contract):
+    type: Literal["constant", "gaussian", "exponential", "lognormal", "pareto_lognormal", "empirical"]
+    params: dict[str, Annotated[float, Field(strict=True, allow_inf_nan=False)]]
+
+    @model_validator(mode="after")
+    def check_params(self) -> Self:
+        if self.type == "empirical":
+            if (
+                not self.params
+                or any(
+                    not key.isascii()
+                    or not key.isdecimal()
+                    or len(key) > 16
+                    or str(int(key)) != key
+                    or not 0 < int(key) <= 2**53 - 1
+                    or value <= 0
+                    for key, value in self.params.items()
+                )
+                or not math.isfinite(sum(self.params.values()))
+            ):
+                raise ValueError("Empirical lengths require positive integer token bins and positive finite weights")
+            return self
+        required, optional = {
+            "constant": ({"value"}, set()),
+            "gaussian": ({"mean", "std_dev", "min", "max"}, set()),
+            "exponential": ({"mean"}, {"min", "max"}),
+            "lognormal": ({"mu", "sigma"}, {"min", "max"}),
+            "pareto_lognormal": ({"alpha", "xm", "mu", "sigma", "mix_weight"}, set()),
+        }[self.type]
+        if required - self.params.keys() or self.params.keys() - (required | optional):
+            mandatory = ", ".join(sorted(required))
+            accepted = ", ".join(sorted(optional)) or "none"
+            raise ValueError(f"{self.type} requires {mandatory}; optional: {accepted}")
+        for key, value in self.params.items():
+            if key in {"value", "min", "max"} and not (value.is_integer() and 0 < value <= 2**53 - 1):
+                raise ValueError(f"{key} must be a positive integer token count")
+            if key in {"mean", "alpha", "xm"} and value <= 0:
+                raise ValueError(f"{key} must be positive")
+            if key in {"std_dev", "sigma"} and value < 0:
+                raise ValueError(f"{key} cannot be negative")
+            if key == "mix_weight" and not 0 <= value <= 1:
+                raise ValueError("mix_weight must be in [0, 1]")
+        if self.params.get("min", 0) > self.params.get("max", math.inf):
+            raise ValueError("min cannot exceed max")
+        return self
+
+
 class Workload(Contract):
-    distribution: Literal["native_mean", "constant", "native_random", "trace"] = "native_mean"
+    distribution: Literal["native_mean", "constant", "native_random", "blis_native", "trace"] = "native_mean"
     input_tokens: PositiveInt = 4000
     output_tokens: PositiveInt = 1000
     request_rate: PositiveFloat | None = None
@@ -113,9 +159,17 @@ class Workload(Contract):
     trace_artifact: NonemptyString | None = None
     prefix_tokens: Annotated[int, Field(strict=True, ge=0)] = 0
     input_includes_prefix: bool = True
+    blis_input_distribution: BLISLengthDistribution | None = None
+    blis_output_distribution: BLISLengthDistribution | None = None
 
     @model_validator(mode="after")
     def check_load(self) -> Self:
+        lengths = (self.blis_input_distribution, self.blis_output_distribution)
+        if self.distribution == "blis_native":
+            if not all(lengths) or self.prefix_tokens:
+                raise ValueError("BLIS native lengths require input and output distributions and no shared prefix")
+        elif any(lengths):
+            raise ValueError("BLIS length declarations require blis_native distribution")
         if (self.distribution == "native_random") != (self.random_range_ratio is not None):
             raise ValueError("native_random requires random_range_ratio in (0, 1)")
         if self.request_rate is not None and self.concurrency is not None:
@@ -125,8 +179,8 @@ class Workload(Contract):
                 raise ValueError("Trace mode needs an artifact and cannot also specify a load target")
         elif self.trace_artifact is not None:
             raise ValueError("trace_artifact requires trace distribution")
-        if self.distribution == "constant" and self.request_rate is None and self.concurrency is None:
-            raise ValueError("Constant workloads require an explicit load target")
+        if self.distribution in {"constant", "blis_native"} and self.request_rate is None and self.concurrency is None:
+            raise ValueError("Synthetic workloads require an explicit load target")
         if self.input_includes_prefix and self.prefix_tokens >= self.input_tokens and self.prefix_tokens:
             raise ValueError("Prefix-inclusive input must include non-prefix prompt tokens")
         return self
@@ -185,6 +239,21 @@ class SearchBudget(Contract):
     cross_evaluations: Annotated[int, Field(strict=True, ge=0)] = 0
 
 
+class RoleSearchGrid(Contract):
+    tp: list[PositiveInt] = Field(default_factory=list)
+    pp: list[PositiveInt] = Field(default_factory=list)
+    dp: list[PositiveInt] = Field(default_factory=list)
+    replicas: list[PositiveInt] = Field(default_factory=list)
+    expert_parallel: list[Annotated[bool, Field(strict=True)]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_axes(self) -> Self:
+        axes = self.model_dump().values()
+        if not any(axes) or any(len(set(axis)) != len(axis) for axis in axes):
+            raise ValueError("Role grids require at least one axis and distinct values")
+        return self
+
+
 class SearchSpace(Contract):
     mode: Literal["find_configuration", "find_capacity"]
     tensor_parallel: list[PositiveInt] = Field(default_factory=list)
@@ -194,15 +263,36 @@ class SearchSpace(Contract):
 
     @model_validator(mode="after")
     def check_grid(self) -> Self:
+        return self._check_grid(has_role_grids=False)
+
+    def _check_grid(self, *, has_role_grids: bool) -> Self:
         for values in (self.tensor_parallel, self.replicas, self.request_rates, self.concurrencies):
             if len(set(values)) != len(values):
                 raise ValueError("Search grids must not contain duplicates")
         if self.mode == "find_configuration":
-            if not self.tensor_parallel or not self.replicas or self.request_rates or self.concurrencies:
-                raise ValueError("Configuration search requires only explicit TP and replica grids")
-        elif bool(self.request_rates) == bool(self.concurrencies) or self.tensor_parallel or self.replicas:
+            if (
+                bool(self.tensor_parallel) != bool(self.replicas)
+                or not (self.tensor_parallel or has_role_grids)
+                or self.request_rates
+                or self.concurrencies
+            ):
+                raise ValueError("Configuration search requires a TP/replica grid or role grids")
+        elif (
+            bool(self.request_rates) == bool(self.concurrencies)
+            or self.tensor_parallel
+            or self.replicas
+            or has_role_grids
+        ):
             raise ValueError("Capacity search requires exactly one rate or concurrency grid at fixed topology")
         return self
+
+
+class RecommendationSpace(SearchSpace):
+    role_grids: dict[Literal["colocated", "prefill", "decode"], RoleSearchGrid] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_grid(self) -> Self:
+        return self._check_grid(has_role_grids=bool(self.role_grids))
 
 
 class ToolSelection(Contract):
@@ -249,8 +339,25 @@ class OptimizeRequest(Request):
 
 class RecommendationRequest(OptimizeRequest):
     tools: list[ToolId] = Field(default_factory=lambda: ["aisimulate", "blis"], min_length=2, max_length=2)
+    space: RecommendationSpace
     aisimulate_ttft_target_ms: PositiveFloat = 2000
     aisimulate_tpot_target_ms: PositiveFloat = 30
+    aisimulate_e2e_target_ms: PositiveFloat | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_capacity_load(cls, value):
+        if isinstance(value, dict) and isinstance(space := value.get("space"), dict):
+            workload = value.get("workload", {"distribution": "constant"})
+            if (
+                space.get("mode") == "find_capacity"
+                and isinstance(workload, dict)
+                and not ({"concurrency", "request_rate"} & workload.keys())
+            ):
+                for axis, field in (("request_rates", "request_rate"), ("concurrencies", "concurrency")):
+                    if isinstance(loads := space.get(axis), list) and loads:
+                        return {**value, "workload": {"distribution": "constant", **workload, field: loads[0]}}
+        return value
 
     def evaluation_limit(self, tool: ToolId) -> int:
         attempts = min(self.budget.max_evaluations, 256)
@@ -258,17 +365,40 @@ class RecommendationRequest(OptimizeRequest):
 
     @model_validator(mode="after")
     def check_recommendation_scope(self) -> Self:
-        if self.space.mode != "find_configuration" or self.configuration.mode != "agg":
-            raise ValueError("Dual-tool recommendation supports only aggregated topology search")
+        if self.aisimulate_e2e_target_ms is not None and self.model_fields_set & {
+            "aisimulate_ttft_target_ms",
+            "aisimulate_tpot_target_ms",
+        }:
+            raise ValueError("AISimulate E2E SLA cannot be combined with explicit TTFT or TPOT SLAs")
         if self.workload.distribution != "constant":
             raise ValueError("Dual-tool recommendation requires constant tokens and an explicit load")
         if self.budget.max_evaluations < 2 or self.budget.parallelism < 2:
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
         if self.budget.cross_evaluations:
             raise ValueError("Candidate union does not automatically cross-evaluate candidates")
-        if len(self.space.tensor_parallel) * len(self.space.replicas) > 4096:
+        axes_by_role = self.recommendation_axes()
+        if math.prod(max(1, len(axis)) for axes in axes_by_role.values() for axis in axes.values()) > 4096:
             raise ValueError("Recommendation topology grid exceeds the server limit of 4096")
+        if max(len(self.space.request_rates), len(self.space.concurrencies)) > 4096:
+            raise ValueError("Recommendation load grid exceeds the server limit of 4096")
         return self
+
+    def recommendation_axes(self) -> dict[str, dict[str, list]]:
+        axes_by_role = {
+            role.role: {
+                "tp": self.space.tensor_parallel or [role.tp],
+                "pp": [role.pp],
+                "dp": [role.dp],
+                "replicas": self.space.replicas or [role.replicas],
+                "expert_parallel": [role.expert_parallel],
+            }
+            for role in self.configuration.roles
+        }
+        if self.space.role_grids.keys() - axes_by_role.keys():
+            raise ValueError("Role grids must match the configured serving mode")
+        for name, grid in self.space.role_grids.items():
+            axes_by_role[name].update({key: axis for key, axis in grid.model_dump().items() if axis})
+        return axes_by_role
 
 
 class EffectiveConfiguration(Contract):
@@ -313,6 +443,7 @@ class ToolSupport(Contract):
     resolved_input_digest: Digest | None = None
     capabilities: list[Capability] = Field(default_factory=list)
     approved_inputs: list[EffectiveConfiguration] = Field(default_factory=list)
+    model_variants: list[dict[str, JsonValue]] = Field(default_factory=list)
     revisions: dict[str, str] = Field(default_factory=dict)
     reason: Problem | None = None
     warnings: list[str] = Field(default_factory=list)
@@ -322,6 +453,7 @@ class Evaluation(Contract):
     tool: ToolId
     strategy: NonemptyString
     runtime_profile: str | None = None
+    run_id: str | None = None
     configuration_fingerprint: Digest
     status: ExecutionStatus
     constraint_assessment: ConstraintAssessment = "unknown"

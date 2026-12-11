@@ -50,6 +50,75 @@ async def test_shared_discovery_and_blis_unavailable(app):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("admin", [False, True])
+async def test_managed_install_requires_global_admin(app, monkeypatch, admin):
+    from types import SimpleNamespace
+
+    from llm_d_lens.core.exceptions import ForbiddenError
+
+    download = AsyncMock(
+        side_effect=routes.install.PrerequisiteError("BLIS source installation requires Go 1.27.2 or newer")
+    )
+    monkeypatch.setattr(routes.install, "install_from_source", download)
+    monkeypatch.setattr(routes, "current_principal", lambda _request: SimpleNamespace(is_global_admin=lambda: admin))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        if admin:
+            response = await client.post("/api/v1/estimate-tools/blis/install", json={"source_ref": "release/test"})
+            assert response.status_code == 503
+            assert "Go 1.27.2" in response.json()["detail"]
+            download.assert_awaited_once_with("release/test")
+        else:
+            with pytest.raises(ForbiddenError):
+                await client.post("/api/v1/estimate-tools/blis/install", json={})
+            download.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_configured", [False, True])
+async def test_managed_install_activates_blis_in_existing_estimator(app, monkeypatch, tmp_path, env_configured):
+    from types import SimpleNamespace
+
+    from llm_d_lens.estimate_tools import service
+
+    profile = routes.install.service.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    if env_configured:
+        existing = routes.install.service.baseline_profile(
+            binary=tmp_path / "existing-blis", inputs=tmp_path / "existing-inputs"
+        ).model_copy(update={"id": "blis-env-configured"})
+        monkeypatch.setenv("LENS_BLIS_BINARY", str(existing.binary))
+        monkeypatch.setenv("LENS_BLIS_INPUTS", str(existing.inputs))
+        monkeypatch.setattr(service, "_default", EstimateService(blis_profiles=(existing,)))
+    else:
+        monkeypatch.delenv("LENS_BLIS_BINARY", raising=False)
+        monkeypatch.delenv("LENS_BLIS_INPUTS", raising=False)
+        monkeypatch.setattr(service, "_default", EstimateService())
+    monkeypatch.setattr(routes, "default_estimator", service.default_estimator)
+    monkeypatch.setattr(routes, "current_principal", lambda _request: SimpleNamespace(is_global_admin=lambda: True))
+    download = AsyncMock(return_value=profile)
+    monkeypatch.setattr(routes.install, "install_from_source", download)
+    estimator = service.default_estimator()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        before = await client.post("/api/v1/estimate-tools/support", json=payload(tools=["blis"]))
+        if env_configured:
+            assert before.json()[0]["status"] == "unsupported"
+            assert before.json()[0]["reason"]["code"] != "runtime_not_configured"
+            assert before.json()[0]["runtime_profile"] is None
+            assert estimator.profiles == (existing,)
+        else:
+            assert before.json()[0]["reason"]["code"] == "runtime_not_configured"
+        installed = await client.post("/api/v1/estimate-tools/blis/install", json={})
+        assert installed.status_code == 200
+        assert installed.json()["runtime_profile"] == profile.id
+        after = await client.post("/api/v1/estimate-tools/support", json=payload(tools=["blis"]))
+        assert after.json()[0]["status"] == "unsupported"
+        assert after.json()[0]["reason"]["code"] != "runtime_not_configured"
+        assert after.json()[0]["runtime_profile"] is None
+    download.assert_awaited_once_with("main")
+    assert service.default_estimator() is estimator
+    assert estimator.profiles == (profile,)
+
+
+@pytest.mark.asyncio
 async def test_default_and_invalid_selection(app, monkeypatch):
     from llm_d_lens.estimate_tools.aic import adapter
 

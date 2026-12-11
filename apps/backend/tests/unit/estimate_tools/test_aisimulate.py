@@ -36,14 +36,28 @@ def test_shared_adapter_preserves_hardware_form_factor(model, system):
 
 
 @pytest.mark.asyncio
-async def test_exact_adapter_calls_replay_once_with_explicit_definitions(monkeypatch):
+@pytest.mark.parametrize("e2e_samples", [0, 12])
+async def test_exact_adapter_calls_replay_once_with_explicit_definitions(monkeypatch, e2e_samples):
     call = AsyncMock(
         return_value={
             "execution_mode": "engine_replay",
             "ttft_ms": 100,
             "tpot_ms": 10,
             "throughput_tokens_per_sec": 200,
-            "replay_metrics": {"num_requests": 12, "completed_requests": 12, "duration_ms": 5000},
+            "replay_metrics": {
+                "num_requests": 12,
+                "completed_requests": 12,
+                "duration_ms": 5000,
+                "num_e2e_latency_samples": e2e_samples,
+                "mean_e2e_latency_ms": 230 if e2e_samples else 0,
+                "median_ttft_ms": 90,
+                "p90_tpot_ms": 14,
+                "p95_tpot_ms": 16,
+                "mean_itl_ms": 8,
+                "p95_itl_ms": 13,
+                "p90_output_token_throughput_per_user": 125,
+                "request_throughput_rps": 2.4,
+            },
         }
     )
     monkeypatch.setattr(service, "estimate", call)
@@ -83,8 +97,25 @@ async def test_exact_adapter_calls_replay_once_with_explicit_definitions(monkeyp
     assert result.strategy == "engine_replay"
     assert result.runtime_profile == "aisimulate-engine-replay-v1"
     assert result.constraint_assessment == "unknown"
-    assert [metric.name for metric in result.metrics] == ["ttft_ms", "tpot_ms", "throughput_tokens_per_sec"]
-    assert [metric.statistic for metric in result.metrics] == ["mean", "mean", "rate"]
+    expected_metrics = [
+        ("ttft_ms", "ms", "mean", 100),
+        ("tpot_ms", "ms", "mean", 10),
+        ("throughput_tokens_per_sec", "token/s", "rate", 200),
+        ("ttft_p50_ms", "ms", "p50", 90),
+        ("tpot_p90_ms", "ms", "p90", 14),
+        ("tpot_p95_ms", "ms", "p95", 16),
+    ]
+    if e2e_samples:
+        expected_metrics.append(("e2e_mean_ms", "ms", "mean", 230))
+    expected_metrics.extend(
+        [
+            ("itl_mean_ms", "ms", "mean", 8),
+            ("itl_p95_ms", "ms", "p95", 13),
+            ("interactivity_p90", "token/s", "p90", 125),
+            ("request_throughput", "requests_per_s", "rate", 2.4),
+        ]
+    )
+    assert [(metric.name, metric.unit, metric.statistic, metric.value) for metric in result.metrics] == expected_metrics
     assert all(metric.window == "replay_duration_ms=5000" for metric in result.metrics)
     assert result.request_accounting == {"submitted": 12, "completed": 12}
 
@@ -94,7 +125,15 @@ async def test_virtual_time_cutoff_preserves_partial_replay_accounting(monkeypat
     call = AsyncMock(
         return_value={
             "execution_mode": "engine_replay",
-            "replay_metrics": {"num_requests": 1, "completed_requests": 0, "duration_ms": 0},
+            "replay_metrics": {
+                "num_requests": 1,
+                "completed_requests": 0,
+                "duration_ms": 0,
+                "num_tpot_samples": 0,
+                "p95_tpot_ms": 0,
+                "mean_itl_ms": 0,
+                "p95_itl_ms": 0,
+            },
         }
     )
     monkeypatch.setattr(service, "estimate", call)
@@ -102,10 +141,9 @@ async def test_virtual_time_cutoff_preserves_partial_replay_accounting(monkeypat
         request(
             hardware={
                 "profile_id": "nvidia",
-                "model": "H100",
+                "model": "H100 PCIe",
                 "nodes": 1,
                 "devices_per_node": 8,
-                "aisimulate_system": "h100_pcie",
             },
             run={"num_requests": 4, "horizon_s": 0.001},
         )
@@ -191,6 +229,11 @@ async def test_unrepresentable_requests_do_not_invoke_native_estimate(monkeypatc
     result = await adapter.estimate(request(**changes))
     assert result.status == "unsupported"
     assert result.error.code == code
+    if changes.get("run", {}).get("request_deadline_s") is not None:
+        assert (
+            result.error.message
+            == "AISimulate engine replay estimate does not support these run controls: request_deadline_s"
+        )
     call.assert_not_awaited()
 
 
@@ -226,6 +269,22 @@ async def test_support_uses_selected_serving_mode_and_not_validation_claim(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("public", [False, True])
+async def test_support_probe_failure_preserves_safe_details(monkeypatch, caplog, public):
+    failure = service.AICError("Probe initialization detail", public=public)
+    monkeypatch.setattr(service, "check_support", AsyncMock(side_effect=failure))
+    estimate_request = request()
+
+    result = await adapter.support(estimate_request)
+
+    assert result.status == "unknown"
+    assert result.reason.code == "support_probe_failed"
+    assert (str(failure) in result.reason.message) is public
+    assert repr(adapter.system_name(estimate_request)) in caplog.text
+    assert str(failure) in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_nonfinite_native_metrics_are_not_success(monkeypatch):
     report = {"execution_mode": "engine_replay", "replay_metrics": {}, "ttft_ms": float("inf")}
     monkeypatch.setattr(service, "estimate", AsyncMock(return_value=report))
@@ -246,3 +305,50 @@ def test_direct_estimate_exposes_batch_rejection(name):
     with pytest.raises(service.AICError) as error:
         service.estimate_sync(payload)
     assert error.value.public_message == service.BATCH_SIZE_UNSUPPORTED
+
+
+@pytest.mark.asyncio
+async def test_estimate_sanitizes_and_surfaces_aic_replay_error(monkeypatch):
+    from llm_d_lens.estimate_tools.models import EstimateRequest
+
+    request = EstimateRequest.model_validate(
+        {
+            "tools": ["aisimulate"],
+            "model": {"name": "Qwen/Qwen3-32B"},
+            "hardware": {"profile_id": "nvidia", "model": "NVIDIA H100", "nodes": 1, "devices_per_node": 1},
+            "configuration": {"roles": [{"role": "colocated", "tp": 1, "replicas": 1}]},
+        }
+    )
+
+    async def fake_estimate(_payload):
+        raise service.AICError(
+            "no KV budget: non-KV memory (62442176512 bytes) meets/exceeds the KV-cache memory limit (capacity=25769803776 bytes)"
+        )
+
+    monkeypatch.setattr(adapter.service, "estimate", fake_estimate)
+    evaluation = await adapter.estimate(request)
+    assert evaluation.status == "failed"
+    assert evaluation.error is not None
+    assert evaluation.error.code == "engine_replay_failed"
+    assert evaluation.error.message == (
+        "AISimulate engine replay failed: "
+        "no KV budget: non-KV memory (62442176512 bytes) meets/exceeds the KV-cache memory limit (capacity=25769803776 bytes)"
+    )
+
+    async def fake_private_error(_payload):
+        raise service.AICError("internal error at /home/user/secret/model.py")
+
+    monkeypatch.setattr(adapter.service, "estimate", fake_private_error)
+    private_eval = await adapter.estimate(request)
+    assert private_eval.status == "failed"
+    assert private_eval.error is not None
+    assert private_eval.error.message == "AISimulate engine replay failed"
+
+    async def fake_key_error(_payload):
+        raise KeyError("internal_key")
+
+    monkeypatch.setattr(adapter.service, "estimate", fake_key_error)
+    key_eval = await adapter.estimate(request)
+    assert key_eval.status == "failed"
+    assert key_eval.error is not None
+    assert key_eval.error.message == "AISimulate engine replay failed"

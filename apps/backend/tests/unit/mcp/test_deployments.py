@@ -1181,11 +1181,35 @@ async def test_get_deployment_include_pods_surfaces_backend_pod_listing_error(ap
 
 
 @pytest.mark.asyncio
-async def test_get_deployment_returns_the_stored_lens_configuration(api, ctx):
+async def test_get_deployment_omits_configuration_by_default_and_includes_on_request(api, ctx):
     configuration = {"type": "baseline", "content": {"maxNumSeqs": 32}}
     lens_state(api, configuration=configuration)
-    got, is_error = await call_tool(ctx, "deployment_get", {"deployment_id": "run-1"})
-    assert not is_error and got["configuration"] == configuration, got
+    compact, is_error = await call_tool(ctx, "deployment_get", {"deployment_id": "run-1"})
+    assert not is_error and "configuration" not in compact, compact
+    full, is_error = await call_tool(ctx, "deployment_get", {"deployment_id": "run-1", "include": ["configuration"]})
+    assert not is_error and full["configuration"] == configuration, full
+
+
+@pytest.mark.asyncio
+async def test_get_deployment_include_events_attaches_warning_and_scheduling_events(api, ctx):
+    lens_state(api, status="deploying", case_status="deploying")
+    api.on(
+        "GET",
+        "/deployments/runs/run-1/cases/case-1/logs",
+        {
+            "entries": [
+                {"source": "events", "message": "0/4 nodes are available: Insufficient gpu.intel.com/xe."},
+                {"source": "events", "message": "1m Warning FailedMount pod/d MountVolume.SetUp failed"},
+            ]
+        },
+    )
+    got, is_error = await call_tool(ctx, "deployment_get", {"deployment_id": "run-1", "include": ["events"]})
+    assert not is_error, got
+    assert got["events_count"] == 2
+    assert any(
+        entry["source"] == "events" and any("Insufficient" in line for line in entry["lines"])
+        for entry in got["untrusted_text"]
+    )
 
 
 @pytest.mark.asyncio
@@ -1502,6 +1526,35 @@ async def test_diagnose_healthy_deployment_has_no_findings(api, ctx):
     lens_state(api, pods=[pod("a", "decode")])
     result, _ = await call_tool(ctx, "deployment_diagnose", {"deployment_id": deployment_id})
     assert result["healthy"] is True and result["findings"] == []
+
+
+@pytest.mark.asyncio
+async def test_diagnose_surfaces_general_warning_events_beyond_unschedulable(api, ctx):
+    deployment_id = await create(api, ctx)
+    lens_state(
+        api,
+        status="deploying",
+        case_status="deploying",
+        pods=[{**pod("d", "decode", ready=False, phase="Pending", reason="ContainerCreating"), "node_name": "smc-18"}],
+    )
+    api.on(
+        "GET",
+        "/deployments/runs/run-1/cases/case-1/logs",
+        {
+            "entries": [
+                {
+                    "source": "events",
+                    "message": "1m Warning FailedMount pod/d MountVolume.SetUp failed: access denied by server",
+                }
+            ]
+        },
+    )
+    result, is_error = await call_tool(ctx, "deployment_diagnose", {"deployment_id": deployment_id})
+    assert not is_error, result
+    assert any(
+        entry["source"] == "warning_events" and "FailedMount" in entry["lines"][0] for entry in result["untrusted_text"]
+    )
+    assert "warning_events" in {f["code"] for f in result["findings"]}
 
 
 # deployment_logs -----------------------------------------------------------------------------------------------

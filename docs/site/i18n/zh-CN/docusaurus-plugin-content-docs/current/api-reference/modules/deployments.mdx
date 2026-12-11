@@ -837,7 +837,7 @@ GPU 节省量更大的方案。未知的估算值不会被视为失败。
 配置页的 **Exact estimates** 使用以下工具中立接口，不替代现有的 AISimulate 推荐流程。
 
 集群报告的设备型号明确且节点容量一致时，会预填加速器和探测到的节点容量。
-如果硬件 profile 能唯一匹配具体设备型号，附带的架构标签不会阻止预填。
+Accelerator 下拉框同时设置硬件 profile 和设备型号。如果硬件 profile 能唯一匹配具体设备型号，附带的架构标签不会阻止预填。
 已保存的非空硬件声明和手动修改会保留；有歧义的字段仍留空。
 
 **Cards** 可选择当前加速器型号的全部集群卡、当前可用卡或自定义卡数。
@@ -848,18 +848,9 @@ GPU 节省量更大的方案。未知的估算值不会被视为失败。
 切换到没有匹配集群容量的加速器时，会将当前卡数保留为可编辑的自定义声明，而不是显示为空。
 所有工具模式均通过所选硬件 profile 识别标准系统别名以匹配容量；PCIe 和 SXM 仍严格区分，
 提交请求中的设备型号名称保持原样。
-网页表单由 AISimulate 根据所选加速器和设备型号自动推断硬件系统。
 
-在 **Runtime declarations** 中，通过下拉框选择 `precision` 和 `quantization`。
-**Default (no override)** 表示不指定该字段。BLIS 使用所选目录模型；AISimulate
-使用原生 dtype 设置，除非通过引擎设置显式覆盖。估算不会转换模型权重。
-在 **Accelerator** 旁选择两个工具共用的 **Engine**。未声明引擎时默认使用
-vLLM，SGLang 支持取决于所选运行时。表单不再要求填写引擎版本：BLIS 使用
-托管运行时配置档中的版本，AISimulate 使用所选硬件和引擎对应的默认版本。
-两项估算可能使用不同的引擎版本。
-
-**Runtime declarations** 在 vLLM replay 请求中保留各角色的 TP、PP、DP 和副本数。
-AISimulate 与 BLIS 仍可分别配置高级引擎设置。两者都接收声明的共享前缀及
+**Runtime declarations** 在 vLLM replay 请求中保留各角色的 TP、PP、DP 和副本数，
+并为 AISimulate 与 BLIS 提供独立的引擎设置和版本字段。两者都接收声明的共享前缀及
 输入长度是否包含前缀。运行估算不会修改已保存的部署配置。
 双选时分别提交单工具请求，两者共用场景和负载，保留各自的高级设置和独立结果。
 直接调用及已保存配置估算 API 仍严格校验，
@@ -872,13 +863,18 @@ AISimulate 与 BLIS 仍可分别配置高级引擎设置。两者都接收声明
 **Cancel** 始终可见，仅在支持检查和估算期间启用；取消会中止未完成请求，保留已完成结果。
 
 公共场景默认使用固定的 4000 个输入和 1000 个输出 token、100 个请求及每秒 1 个请求。
-即使只选一个工具，这些字段仍然可见。仅选择 AISimulate 时，可用
+仅选择 AISimulate 时，可用
 `workload.distribution: native_random` 和严格介于 0 与 1 之间的 `random_range_ratio`。
 输入和输出长度在按比例向下取整的下限与声明长度之间抽样，包含两端。
-抽样的输入长度必须能容纳共享前缀和至少一个后缀 token。请求速率和并发数二选一。
-两个工具共用 **Simulation duration (s)**，界面默认值为 300 秒。
-两边的请求都使用随机种子 42，界面不提供种子输入。
-这些是界面默认值，不是 API 默认值
+抽样的输入长度必须能容纳共享前缀和至少一个后缀 token。仅选择 BLIS 且使用受管目录运行时，
+可用 `workload.distribution: blis_native`，分别设置 `blis_input_distribution`
+和 `blis_output_distribution`。每项包含 `type` 和数值 `params`：`constant`（`value`）、
+`gaussian`（`mean`、`std_dev`、`min`、`max`）、`exponential`（`mean`，可选 `min`、`max`）、
+`lognormal`（`mu`、`sigma`，可选 `min`、`max`）、`pareto_lognormal`（`alpha`、`xm`、`mu`、
+`sigma`、`mix_weight`）或 `empirical`（token 数到正权重的映射）。此模式不支持共享前缀。
+双选对比仍使用固定长度。请求速率和并发数二选一。
+界面的默认随机种子（42）和模拟时长（300 秒）均发送给两个工具。
+这些是可编辑的界面默认值，不是 API 默认值
 或实测流量。宽屏并排显示结果；展开 **Submitted scenario** 可查看各工具实际收到的
 请求。同名指标的统计总体和测量窗口不一定相同。BLIS 受管路由设置只作用于 BLIS。
 高级可选控制默认不设置请求 deadline，使用服务端 120 秒墙钟上限，共享前缀为 0。
@@ -895,6 +891,7 @@ AISimulate 的聚合和 P/D 估算均使用 engine replay。可在 `configuratio
 如 `fp8` 或 `int4_wo`，不同时声明 MoE 或 KV cache 格式。各角色所用 GPU 数为
 TP × PP × DP × prefill 上下文并行尺寸 × 副本数。`configuration.engine_version` 会传给原生运行时；
 `router_settings: {"policy": "round_robin"}` 可显式声明 runner 固定的轮询策略。
+精确估算表单直接使用此原生默认值，不提供路由策略选择。
 其他路由策略仍不支持。这些设置只适用于固定估算，不适用于推荐搜索。
 
 P/D 部署可将通用设置放在 `engine_settings` 顶层，通过 `prefill` 和 `decode` 对象覆盖
@@ -944,9 +941,15 @@ BLIS 必须显式声明 `block_size`、`max_num_seqs`、`max_num_batched_tokens`
 保存配置时会自动保留估算器中声明的模型、硬件和推理设置，无需单独勾选。
 负载 token 长度、负载目标、运行控制和估算结果不会保存。
 
-如果 Check support 为 BLIS 返回 `runtime_not_configured`，结果会提示管理员
-安装并注册受管运行时，重启后端激活后再次检查支持情况。选择 vLLM 不会安装 BLIS；
-支持检查不会自动安装或激活运行时。
+如果 **Check support** 为 BLIS 返回 `runtime_not_configured`，可以二选一：
+
+- **Install a Lens-managed BLIS runtime**：全局管理员可以选择已验证的 `main` 快照、其他官方分支或完整的
+  commit SHA。后端编译并验证解析后的提交再安装。不需要管理员发布制品或填写路径。
+- **Configure a self-built BLIS v4 runtime**：根据后端可见的路径、输入目录树摘要和
+  所模拟的 vLLM 版本，生成后端环境变量草稿。
+
+网页托管安装成功后，Lens 会激活运行时并自动重新检查支持情况。自建运行时则需要
+在应用环境变量后重启后端，再检查支持情况。
 
 支持检查只确认输入映射和已知限制，不保证原生执行成功。若 AISimulate 报告缺少请求
 几何的实测数据，估算返回 `native_perf_data_missing`，不会替换数据或生成指标。
@@ -976,15 +979,35 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     保存的 `estimateConfiguration` 必须与清单中的模型、拓扑及运行参数一致；
     硬件和引擎版本仍属于声明假设，而非集群测量。
 
-    `RecommendationRequest` 默认使用两个工具，要求聚合拓扑、固定 token 长度、
-    一个显式 QPS 或并发量，以及含 `mode: "find_configuration"`、
-    `tensor_parallel` 和 `replicas` 网格的 `space`。提供 BLIS 的 `objective`，
+    `RecommendationRequest` 使用两个工具，要求固定 token 长度。提供 BLIS 的 `objective`，
     并在 `budget` 中设置至少两次 `max_evaluations`、两个 `parallelism` 槽位和
     `wall_duration_s`。服务最多尝试 256 次，在工具间平分，奇数时多一次分给 BLIS。
-    AISimulate 占一个槽位，BLIS 使用剩余槽位中的最多四个。除引擎名称外的
-    `configuration`、除整体墙钟超时外的 `run` 和指标约束仅适用于 BLIS。
-    AISimulate 在给定网格内搜索，但不保证穷举，并使用 `aisimulate_ttft_target_ms` 和
-    `aisimulate_tpot_target_ms` 均值上限（默认分别为 2000 和 30 毫秒）。
+    AISimulate 占一个槽位，BLIS 使用剩余槽位中的最多四个。AISimulate 支持两种搜索模式：
+
+    - `find_configuration`：指定一个工作负载 QPS 或并发目标。可用
+      `tensor_parallel` 和 `replicas` 定义共享网格，也可在 `space.role_grids`
+      中按角色设置 `tp`、`pp`、`dp`、`replicas` 和 `expert_parallel`。
+      聚合使用 `colocated`，P/D 使用 `prefill` 和 `decode`。角色搜索轴覆盖共享网格，
+      未指定的轴沿用角色配置。形状是否可行由原生运行时判断。当前锁定的
+      AISimulate 实测硬件搜索将 PP 限制为 1；请求可表达 PP 大于 1，
+      但该运行时不会生成相应候选。
+    - `find_capacity`：固定 `configuration.roles`，只提供 `space.request_rates`
+      或 `space.concurrencies` 网格之一，不需要另设工作负载负载目标。结果用
+      `tested_request_rate` 或 `tested_concurrency` 报告实际测试通过的最高负载，
+      不代表容量保证。
+
+    AISimulate 在原生搜索中使用 `aisimulate_ttft_target_ms` 和
+    `aisimulate_tpot_target_ms`（均值默认上限为 2000 和 30 毫秒）。也可改用
+    `aisimulate_e2e_target_ms` 限制平均端到端延迟，此时不要显式设置前两个字段。
+    搜索有预算上限，不保证穷举。
+
+    `configuration.engine_version`、vLLM 的 `model.precision` 或
+    `model.quantization`，以及 `gemm_dtype`、`kv_cache_dtype` 等分项设置都是固定输入，
+    不会被自动枚举。`max_num_seqs`、`max_num_batched_tokens` 和
+    `gpu_memory_utilization` 等调度参数可全局设置，再通过
+    `engine_settings.prefill` 或 `engine_settings.decode` 按角色覆盖。BLIS 推荐仍要求
+    原有的聚合 TP/副本网格，且不接受 PP、DP 或 EP；其他搜索会单独返回 BLIS
+    `unsupported` 状态。通用指标约束与除整体墙钟超时外的回放控制仍仅适用于 BLIS。
 
     每个候选包含 `generated_by` 来源和独立的工具 `evaluations`。只有实际配置相同
     才去重；TP 和副本相同但引擎版本或设置不同的候选仍分开。通过 `searches` 查看
@@ -1025,7 +1048,9 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
 参见[可选 BLIS 安装](/installation#可选的-blis-精确估算运行时)。
 受管运行时根据锁定目录与编译能力检查接受聚合精确请求，不再要求与安装基线逐字段相等。
 模型按目录 ID 或 `model.yaml` 中声明的完整来源仓库名解析，忽略大小写，但不会丢弃仓库所有者。
-显式精度、量化必须与目录图和配置一致；省略时使用目录原生形式，不执行转换。
+具体模型的显式精度和量化必须与其目录配置一致。对于已登记的模型家族，可以用这两个字段选择唯一的已安装变体；若有歧义，必须指定具体目录 ID。不会转换权重。
+运行时发现响应的 `model_variants` 列出已安装且已登记的组合。精确估算页面将当前模型和共用下拉框中的精度、量化选项原样提交给每个选中的工具。
+Check Support 分别显示各工具的支持状态及原因；BLIS 成功结果仍显示实际使用的目录模型 ID。
 硬件和互连按目录 ID 解析，忽略大小写并将下划线归一化为连字符，且须在运行时硬件 profile 范围内。
 缺失或歧义映射会被拒绝。例如，`h100` 描述 SXM 硬件；锁定目录中没有 `h100_pcie`，
 因此不会将 PCIe 静默映射为 SXM。多节点请求必须显式提供目录互连。既有批准基线映射仍然有效。
@@ -1035,12 +1060,12 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
 不支持同时启用 PP 和 DP，也不支持原生并发与共享前缀组合。系数集合仍由服务端锁定；
 原生内核在有界执行期间完成最终构造、系数与内存校验。支持检查成功不保证执行成功、
 负载完整完成或 SLO 满足。`approved_inputs` 记录参考配置，并非完整目录白名单。
-运行时可用、请求匹配且已启用精确估算时，即使没有预先登记的运行证据，也返回 `supported`。
 `execution_confirmed` 仅对已记录的精确基线为真；其他被接受请求仍须以自身执行结果为证。
 结果保留声明配置指纹、解析后的目录模型/硬件/互连及原生系数来源。
 制品摘要锁保持不变，请求不会安装运行时或修改目录。
 
-BLIS 的 P/D、搜索、容量估算、回放和合并排名仍不受支持。
+受管 BLIS 基线不支持 P/D 或显式放置。管理员配置的 v4 配置默认启用这两项功能，
+实际支持情况取决于运行时和请求校验。BLIS 仍不支持搜索、容量估算、回放和合并排名。
 独立的 Agentic 精确证据不会改变推荐评分，也不授予部署许可。
 
 ### 搜索或估算 AIC 负载容量
@@ -1129,10 +1154,18 @@ Agentic 负载目标规划会直接校验 AIC 原生推荐的精确拓扑，包�
 
     响应包含 `execution_mode: "engine_replay"`、`mode`、拓扑字段、均值 `ttft_ms` 和
     `tpot_ms`，以及按模拟窗口计算的已完成输出 token 吞吐 `throughput_tokens_per_sec`。
-    `replay_metrics` 包含完成数、样本数和 `duration_ms`。报告不完整或无效时明确失败，
-    不回退到分析方式。模拟结果不能证明符合 SLO，也不代表真实部署精度认证。
+    `replay_metrics` 包含完成数、样本数和 `duration_ms`。报告无效时明确失败，不回退到分析方式。
+    达到模拟时间上限时可以返回部分完成的结果，不要求所有请求都结束。
+    模拟结果不能证明符合 SLO，也不代表真实部署精度认证。
     共享 Python estimate 使用 `aisimulate-engine-replay-v1` 运行配置，接受工作负载并发或
-    QPS 及 `run.num_requests`；估算和推荐均拒绝旧的 `aisimulate-native` 运行配置。
+    QPS 及 `run.num_requests`，也接受 `run.horizon_s` 作为模拟时间上限。
+    设置上限时，请求计数包含 `planned`、`submitted`、`completed` 和 `incomplete`。
+    估算和推荐均拒绝旧的 `aisimulate-native` 运行配置。
+    共享精确估算会透出原生报告中的延迟百分位（ITL 与 TPOT 分开）、平均端到端延迟
+    （`e2e_mean_ms`）、交互性和请求吞吐。未报告的统计值会省略。
+    同时选择两个工具时，界面会并排展示相关统计值，并保留各工具的指标定义。
+    BLIS Result v4 的 ITL 按相邻输出 token 的间隔汇总；TPOT 排除首 token，
+    对至少输出两个 token 的请求逐个计算每个输出 token 的平均耗时。两者分行展示。
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -1149,6 +1182,12 @@ Agentic 负载目标规划会直接校验 AIC 原生推荐的精确拓扑，包�
 </Tabs>
 
 #### 共享估算契约（开发中）
+
+尝试执行 BLIS 精确估算时，结果包含随机生成的 `run_id`。运维人员可用它关联
+内部后端审计日志，其中记录所选二进制文件的 SHA-256 和运行结果。该日志应仅限
+运维人员访问。公开的 BLIS 结果不包含构建标识、修订版本、输入摘要或原生诊断原文。
+指标仍会返回，窗口统一标记为 `simulated`；丢弃请求只返回总数。失败时返回结构化
+错误码，不包含异常原文或 stderr 内容。
 
 独立的共享 Python 契约 `llm_d_lens.estimate_tools.models` 接受可选的
 `Configuration.offload` 配置，例如

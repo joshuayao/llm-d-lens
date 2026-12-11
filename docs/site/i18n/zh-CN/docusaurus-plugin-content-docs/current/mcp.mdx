@@ -223,7 +223,7 @@ Profile 在 Lens 服务端通过 `LENS_MCP_PROFILES` 配置（逗号分隔，默
 
 容量与放置由 Lens 提供。`cluster_get(include=["topology"])` 显示每个节点的 PCIe root，以及哪些 root 完全空闲。`placement_probe` 接收拓扑的各个角色（例如 prefill 与 decode，含 `replicas` 和 `tensorParallelSize`），返回当前能否放下、放在哪些节点，或放不下的原因。结果仅供参考，因为容量可能在部署开始前变化。
 
-`resource_list(kinds=["deployment"], owner="me")` 也包含 Web UI 创建且由 Lens 判定归你所有的部署。读取返回 `run_id`、`case_id`、`execution_id`、相对归属状态和 Lens 计算的 `capabilities`；控制操作遵循这些 capabilities。MCP 服务器只修改你拥有的资源。`resource_delete` 使用 `items: [{"kind":"deployment","id":"...","name":"..."}]`，每个 `name` 都必须与 ID 匹配，否则整批都不会删除。删除存储卷时总是保留模型文件。
+`resource_list(kinds=["deployment"], owner="me")` 也包含 Web UI 创建且由 Lens 判定归你所有的部署。读取返回 `run_id`、`case_id`、`execution_id`、相对归属状态和 Lens 计算的 `capabilities`；控制操作遵循这些 capabilities。MCP 服务器只修改你拥有的资源。`resource_delete` 使用 `items: [{"kind":"deployment","id":"...","name":"..."}]`，每个 `name` 都必须与 ID 匹配，否则整批都不会删除。各条目并发删除；单条删除超过约 45 秒会返回状态 `deleting` 并在后台继续，此时应轮询 `resource_list` 确认其消失，而不要立即重试。删除存储卷时总是保留模型文件。
 
 Lens 在停止、清理和删除前检查已注册的消费者。活跃 evaluation 和已发布的 model-service member 会阻止这些操作；销毁部署前需先取消发布。usage probe 失败也会阻止清理。这些检查基于当前状态，不提供针对并发启动消费者的原子预留锁。
 
@@ -245,7 +245,7 @@ task tools 在 `experiment_plan` / `experiment_start` 输入 schema 中直接展
 
 实验 guide 字段中的 `modelPath` 是 worker 节点上的绝对路径；省略来源时隐含 `modelSource: "shared-path"`。渲染后的配置将其保留为 `runtime.mountPath`，供 Lens 核对 manifest 的存储来源。`runtimeImage` 同时传给 guide 规划与渲染。
 
-`deployment_plan` 和 `deployment_create` 接受 `configuration`，其 guide 字段与实验 `common`、`variants[].plan` 相同；或用 `from_deployment_id` 克隆可见部署，保留完整 Lens 配置及存储绑定。二者只能选其一。`cluster_id` 放在配置外；`deployment_name`、`description` 和 `model_cache_volume_id` 是可选的部署上下文。`deployment_plan` 只校验和渲染、不创建任何资源，并返回 `digest`；将其作为 `expected_digest` 传给 `deployment_create`，若期间计划发生变化，创建会以 `plan_stale` 失败。部署读取包含 `configuration`。
+`deployment_plan` 和 `deployment_create` 接受 `configuration`，其 guide 字段与实验 `common`、`variants[].plan` 相同；或用 `from_deployment_id` 克隆可见部署，保留完整 Lens 配置及存储绑定。二者只能选其一。`cluster_id` 放在配置外；`deployment_name`、`description` 和 `model_cache_volume_id` 是可选的部署上下文。`deployment_plan` 只校验和渲染、不创建任何资源，并返回 `digest`；将其作为 `expected_digest` 传给 `deployment_create`，若期间计划发生变化，创建会以 `plan_stale` 失败。`deployment_get` 默认返回精简内容、不含已保存的配置；用 `include=["configuration"]` 获取完整 Lens 配置与渲染 manifest，用 `include=["pods"]` 获取逐 Pod 状态，用 `include=["events"]` 在 `untrusted_text` 下获取最近的 Kubernetes 调度与 Warning Events。`deployment_diagnose` 也会透出 `FailedMount`、DRA `ResourceClaim`、`BackOff` 等非调度类 Warning Events。
 
 Prefill/decode（`DisaggregatedSet`）部署与 Web UI 一样，只能从用户评审过的计划运行。此时 `deployment_plan` 会冻结一个 Lens 计划，返回 `review`（`plan_id`、`plan_digest`、预检错误、警告和未知约束、工作负载）以及生成的 `deployment_name`；把 `plan_id`、`plan_digest` 和该 `deployment_name` 传给 `deployment_create`，若用户接受预检无法检查的约束，再加 `acknowledge_unknown`。含此类部署的实验由 `experiment_start` 以 `awaiting_review` 返回，须经 `experiment_confirm` 才会开始，重试这类实验会再次回到评审状态。两种情况下都应请用户在对话中或 Lens Web UI（Evaluation、该实验、Review deployment plans）评审计划。
 

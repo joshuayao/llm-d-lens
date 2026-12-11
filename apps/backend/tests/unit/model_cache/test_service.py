@@ -588,6 +588,83 @@ async def test_import_existing_models_skips_already_tracked_repos(monkeypatch, s
 
 
 @pytest.mark.asyncio
+async def test_import_existing_models_marks_missing_ready_entries_failed_and_heals_when_restored(monkeypatch, service):
+    volume = _volume(kind=StorageVolumeKind.NFS, localDisk=None)
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
+    from llm_d_lens.model_cache.contracts import ModelCacheEntry
+
+    existing = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/deleted-model")),
+        cachePath="models--org--deleted-model",
+        status=ModelCacheEntryStatus.READY,
+    )
+    service._store.create(existing)
+
+    async def empty_scan(volume, *, cluster_id):
+        return jobs_module.ModelScanResult(found={}, nodes=(jobs_module.NodeScanOutcome(node="*", status="ready"),))
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", empty_scan)
+    await service.import_existing_models(volume)
+    reconciled = service._store.get(existing.id)
+    assert reconciled is not None
+    assert reconciled.status == ModelCacheEntryStatus.FAILED
+    assert "not found on storage volume" in (reconciled.failure_detail or "")
+
+    async def restored_scan(volume, *, cluster_id):
+        return jobs_module.ModelScanResult(
+            found={"org/deleted-model": ["*"]},
+            nodes=(jobs_module.NodeScanOutcome(node="*", status="ready"),),
+        )
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", restored_scan)
+    await service.import_existing_models(volume)
+    healed = service._store.get(existing.id)
+    assert healed is not None
+    assert healed.status == ModelCacheEntryStatus.READY
+    assert healed.failure_detail is None
+
+
+@pytest.mark.asyncio
+async def test_failed_download_includes_pod_log_error_in_failure_detail(monkeypatch, service):
+    volume = _volume(kind=StorageVolumeKind.NFS, localDisk=None)
+    from llm_d_lens.model_cache.contracts import ModelCacheEntry, NodeDownloadStatus
+
+    entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
+        cachePath="models--org--model",
+        status=ModelCacheEntryStatus.DOWNLOADING,
+        nodeProgress=[NodeDownloadStatus(node="*", status="downloading")],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda _vid: volume)
+
+    async def fake_poll(e, *, volume, action="download"):
+        e.node_progress = [NodeDownloadStatus(node="*", status="failed", failureDetail="BackoffLimitExceeded")]
+        return e
+
+    async def fake_tail(_e, *, volume, node, action="download", tail_lines=120):
+        return (
+            "Traceback:\n"
+            "PermissionError: [Errno 13] Permission denied via https://alice:secretpass@proxy.local "
+            "using token hf_AbCdEfGhIjKlMnOpQrSt"
+        )
+
+    monkeypatch.setattr(jobs_module, "poll_progress", fake_poll)
+    monkeypatch.setattr(jobs_module, "tail_logs", fake_tail)
+
+    refreshed = await service.get(entry.id)
+    assert refreshed is not None
+    assert refreshed.status == ModelCacheEntryStatus.FAILED
+    assert "PermissionError" in (refreshed.failure_detail or "")
+    assert "secretpass" not in (refreshed.failure_detail or "")
+    assert "hf_AbCdEfGhIjKlMnOpQrSt" not in (refreshed.failure_detail or "")
+
+
+@pytest.mark.asyncio
 async def test_get_after_delete_job_succeeds_raises_not_found(monkeypatch, service):
     volume = _volume()
     from llm_d_lens.model_cache.contracts import ModelCacheEntry

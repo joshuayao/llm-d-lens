@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -44,6 +45,76 @@ _DELETE_WAIT_POLL_SECONDS = 2
 
 _FAILURE_STATUSES = frozenset({"failed"})
 _IN_PROGRESS_STATUSES = frozenset({"pending", "downloading"})
+_STALE_SCAN_FAILURE_DETAIL = "model files not found on storage volume during scan"
+_LOG_ERROR_PATTERN = re.compile(
+    r"PermissionError|OSError|Permission denied|Read-only file system|No space left on device|"
+    r"401 Client Error|403 Client Error|404 Client Error|GatedRepo|RepositoryNotFound|"
+    r"ConnectionError|TimeoutError|Error:|Exception:",
+    re.I,
+)
+_NO_LOGS_PREFIX = "no logs available"
+_SECRET_PATTERNS = (
+    (re.compile(r"hf_[A-Za-z0-9]{10,}"), "hf_***"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"), r"\1***"),
+    (re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@"), r"\1***:***@"),
+)
+
+
+def _redact_log_line(line: str) -> str:
+    redacted = line
+    for pattern, replacement in _SECRET_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+def _extract_log_error(logs: str) -> str | None:
+    """Return the most informative single-line error from a failed Job's pod logs."""
+    lines = [line.strip() for line in (logs or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    if len(lines) == 1 and lines[0].lower().startswith(_NO_LOGS_PREFIX):
+        return None
+    for line in reversed(lines):
+        if _LOG_ERROR_PATTERN.search(line):
+            return _redact_log_line(line)[:240]
+    last = lines[-1]
+    if last.lower().startswith(_NO_LOGS_PREFIX):
+        return None
+    return _redact_log_line(last)[:240]
+
+
+async def _build_failure_detail(
+    entry: ModelCacheEntry,
+    *,
+    volume: StorageVolume,
+    action: str,
+    failed_nodes: list[str],
+) -> str:
+    sorted_nodes = sorted(failed_nodes)
+    base = f"failed on node(s): {', '.join(sorted_nodes)}" if sorted_nodes else "failed"
+    if sorted_nodes:
+        try:
+            logs = await jobs.tail_logs(entry, volume=volume, node=sorted_nodes[0], action=action, tail_lines=40)
+        except Exception:  # noqa: BLE001 - log tailing is best-effort enrichment on status poll
+            logs = ""
+        excerpt = _extract_log_error(logs)
+        if excerpt:
+            return f"{base} — {excerpt}"[:500]
+    node_detail = next(
+        (
+            progress.failure_detail.strip()
+            for progress in entry.node_progress
+            if progress.status == "failed"
+            and progress.failure_detail
+            and progress.failure_detail.strip().lower() != "job failed"
+        ),
+        None,
+    )
+    if node_detail:
+        return f"{base} — {node_detail}"[:500]
+    return base
+
+
 # Entries in these lifecycle states already have a Job actively mutating
 # node_progress; a node-drift check/fix would race with it, so they're
 # skipped by both the read-time drift check and the sync actions below.
@@ -221,7 +292,9 @@ async def _refresh(entry: ModelCacheEntry, *, store: ModelCacheStore) -> ModelCa
         entry.status = status
         if status == ModelCacheEntryStatus.FAILED:
             failed_nodes = [progress.node for progress in entry.node_progress if progress.status == "failed"]
-            entry.failure_detail = f"failed on node(s): {', '.join(sorted(failed_nodes))}"
+            entry.failure_detail = await _build_failure_detail(
+                entry, volume=volume, action=action, failed_nodes=failed_nodes
+            )
     if entry == before:
         return entry
     return _save_if_present(store, entry)
@@ -794,6 +867,11 @@ class ModelCacheService:
         same one-click action used for regular downloads. The model's exact
         revision cannot be recovered from the directory layout alone, so
         imported entries default to ``revision="main"``.
+
+        When the scan covers a node successfully, tracked Hugging Face entries
+        are reconciled against what was actually found (see
+        ``_reconcile_scanned_entries``): a ``ready`` entry whose files are gone
+        becomes ``failed`` instead of staying falsely ready.
         """
         if not _volume_and_cluster_are_live(volume):
             return ModelCacheImportResult(entries=[], nodes=())
@@ -825,12 +903,63 @@ class ModelCacheService:
                 origin=ModelCacheOrigin.IMPORTED,
             )
             created.append(self._store.create(entry))
+        scanned_nodes = {outcome.node for outcome in nodes if outcome.status == "ready"}
+        if scanned_nodes and _volume_and_cluster_are_live(volume):
+            self._reconcile_scanned_entries(volume, found=found, scanned_nodes=scanned_nodes)
         return ModelCacheImportResult(entries=created, nodes=nodes)
 
     async def import_existing_models(self, volume: StorageVolume) -> list[ModelCacheEntry]:
         """Backward-compatible wrapper returning only the created entries."""
         result = await self.import_existing_models_with_outcomes(volume)
         return result.entries
+
+    def _reconcile_scanned_entries(
+        self,
+        volume: StorageVolume,
+        *,
+        found: dict[str, list[str]],
+        scanned_nodes: set[str],
+    ) -> None:
+        """Mark stale READY entries whose files disappeared and, for NFS, heal reappeared ones.
+
+        Self-heal (``failed`` -> ``ready``) applies to shared NFS volumes only:
+        a single scan covers the whole export, so a repo that reappears is
+        genuinely back. ``local-disk`` volumes are only marked ``failed`` when
+        every node that claimed ``ready`` was scanned successfully and none of
+        them still has the files; they are never healed here because a partial
+        or per-node scan cannot prove the files are back everywhere.
+        """
+        for existing in self._store.list_for_volume(volume.id):
+            if existing.source.kind != ModelSourceKind.HUGGINGFACE or existing.source.huggingface is None:
+                continue
+            repo_id = existing.source.huggingface.repo_id
+            if volume.kind != StorageVolumeKind.LOCAL_DISK:
+                if "*" not in scanned_nodes:
+                    continue
+                if existing.status == ModelCacheEntryStatus.READY and repo_id not in found:
+                    existing.status = ModelCacheEntryStatus.FAILED
+                    existing.failure_detail = _STALE_SCAN_FAILURE_DETAIL
+                    _save_if_present(self._store, existing)
+                elif (
+                    existing.status == ModelCacheEntryStatus.FAILED
+                    and existing.failure_detail == _STALE_SCAN_FAILURE_DETAIL
+                    and repo_id in found
+                ):
+                    existing.status = ModelCacheEntryStatus.READY
+                    existing.failure_detail = None
+                    _save_if_present(self._store, existing)
+                continue
+            ready_nodes = {p.node for p in existing.node_progress if p.status == "ready"}
+            found_nodes = set(found.get(repo_id, ()))
+            if (
+                existing.status == ModelCacheEntryStatus.READY
+                and ready_nodes
+                and ready_nodes <= scanned_nodes
+                and not (ready_nodes & found_nodes)
+            ):
+                existing.status = ModelCacheEntryStatus.FAILED
+                existing.failure_detail = _STALE_SCAN_FAILURE_DETAIL
+                _save_if_present(self._store, existing)
 
     async def get_logs(self, entry_id: str, *, node: str | None = None) -> str:
         """Return the tail of the most relevant Job's logs for an entry.

@@ -48,6 +48,10 @@ export function checkEstimateSupport(payload, options = {}) {
     return postJson('/api/v1/estimate-tools/support', payload, options);
 }
 
+export function installManagedBlis(sourceRef) {
+    return postJson('/api/v1/estimate-tools/blis/install', { source_ref: sourceRef });
+}
+
 export function estimateConfiguration(payload, { artifactId, ...options } = {}) {
     const path = artifactId
         ? `/api/v1/estimate-tools/configurations/${encodeURIComponent(artifactId)}/estimate`

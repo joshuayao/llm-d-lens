@@ -103,7 +103,8 @@ class GuidePlanFields(BaseModel):
         default=None,
         alias="customPatches",
         max_length=20,
-        description="Resource YAML patches applied by Lens after guide planning. "
+        description="Resource YAML patches applied by Lens after guide planning. Matches base manifest resources only "
+        "(not Helm-generated router/EPP ConfigMaps; use guideSettings.routerValues for EPP config). "
         "Name-keyed arrays merge; unmatched resources append.",
     )
 
@@ -154,7 +155,12 @@ class GuidePlanFields(BaseModel):
     )
     model_pvc_claim_name: str | None = Field(None, alias="modelPvcClaimName", description=MODEL_LOCATION_NOTE)
     guide_settings: dict[str, Any] | None = Field(
-        None, alias="guideSettings", description="rdmaNicCount, cacheCpuGiB, routerValues."
+        None,
+        alias="guideSettings",
+        description="Guide-specific overrides: rdmaNicCount (int, P/D RDMA NICs per pod), "
+        "cacheCpuGiB (number, tiered-prefix-cache CPU offload GiB), and routerValues (YAML string deep-merged "
+        "over the guide's Helm router values — use this, not customPatches, to override EPP config such as "
+        "router.epp.pluginsCustomConfig['pd-config.yaml']).",
     )
 
 

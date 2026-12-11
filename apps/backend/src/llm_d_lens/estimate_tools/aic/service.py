@@ -231,10 +231,16 @@ def _result_candidates(result: Any, limit: int) -> list[dict[str, Any]]:
     return candidates
 
 
-def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int]] | None = None) -> AICSearchResponse:
+def search_sync(
+    request: AICRequest,
+    *,
+    topology_grid: tuple[list[int], list[int]] | None = None,
+    search_space: dict[str, Any] | None = None,
+    load_domain: tuple[str, list] | None = None,
+    e2e_target_ms: float | None = None,
+) -> AICSearchResponse:
     """Recommend only configurations evaluated by the native engine replay sweeper."""
     deadline = monotonic() + 60.0
-    parallel = {}
     if topology_grid is not None:
         grid = [
             {"tp": tp, "replicas": replicas, "moe_tp": tp}
@@ -244,16 +250,22 @@ def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int
         ]
         if not grid:
             return AICSearchResponse(search_complete=True)
-        parallel["parallel_configs"] = grid
+        search_space = {"deployment_mode": ["agg"], "parallel_configs": grid}
     try:
         from aisimulate.runner import EngineReplayRunnerFactory
         from aisimulate.sweeper import SmartSearchConfig, Sweeper
+        from aisimulate.sweeper.model_hw import NoViableParallelConfig
 
-        has_load = request.target_concurrency is not None or request.target_request_rate is not None
+        has_load = load_domain is None and (
+            request.target_concurrency is not None or request.target_request_rate is not None
+        )
         concurrency = request.target_concurrency
         if concurrency is not None and not concurrency.is_integer():
             raise AICError("Engine replay requires an integer concurrency target")
         request_count = max(request.num_requests, 2 * int(concurrency or 1))
+        if load_domain is not None:
+            field, choices = load_domain
+            request_count = max(request.num_requests, 2 * max(choices) if field == "concurrency" else 0)
         if request_count > 100000:
             raise AICError("Engine replay request count exceeds 100000")
         workload = {
@@ -267,28 +279,39 @@ def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int
                 else {"concurrency": int(concurrency or 1)}
             ),
         }
+        if load_domain is not None:
+            workload.pop("concurrency", None)
+            workload.pop("request_rate", None)
+            workload.update(
+                {field: choices[0]},
+                load_search_field=field,
+                load_choices=choices,
+                load_integer=field == "concurrency",
+            )
         config = SmartSearchConfig.model_validate(
             {
                 "search_space": {
                     "model_name": request.model_name,
                     "hardware_sku": request.aic_system_name,
                     "backend": [request.aic_backend_name.lower()],
-                    "deployment_mode": (
-                        ["agg", "disagg"] if topology_grid is None and request.gpu_count > 1 else ["agg"]
-                    ),
+                    "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
                     "database_mode": request.aic_database_mode.upper(),
                     "gpu_budget": request.gpu_count,
-                    **parallel,
+                    **(search_space or {}),
                 },
                 "adapters": {},
                 "workload": workload,
                 "goal": {
                     "target": "min_gpus" if has_load else "throughput",
                     "strict_sla": True,
-                    "sla": {"ttft_ms": request.ttft_target_ms or 2000.0},
+                    "sla": (
+                        {"e2e_ms": e2e_target_ms}
+                        if e2e_target_ms is not None
+                        else {"ttft_ms": request.ttft_target_ms or 2000.0, "itl_ms": request.tpot_target_ms or 30.0}
+                    ),
                     **(
                         {"min_goodput_rps": request.target_request_rate}
-                        if request.target_request_rate is not None
+                        if has_load and request.target_request_rate is not None
                         else {}
                     ),
                 },
@@ -319,6 +342,13 @@ def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int
             records = result.candidates
         except _SearchBudgetExceededError:
             budget_exceeded = True
+        except NoViableParallelConfig:
+            if search_space is None or topology_grid is not None:
+                raise
+            return AICSearchResponse(
+                search_complete=True,
+                warnings=["No requested topology was viable for the selected AISimulate backend, model and hardware."],
+            )
         configs = []
         for record in records:
             if record.status != "feasible":
@@ -338,22 +368,31 @@ def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int
                 or metrics.get("num_requests") != request_count
                 or metrics.get("num_ttft_samples", 0) <= 0
                 or metrics.get("num_tpot_samples", 0) <= 0
-                or metrics["mean_ttft_ms"] > (request.ttft_target_ms or 2000)
-                or metrics["mean_tpot_ms"] > (request.tpot_target_ms or 30)
+                or (
+                    e2e_target_ms is None
+                    and (
+                        metrics["mean_ttft_ms"] > (request.ttft_target_ms or 2000)
+                        or metrics["mean_tpot_ms"] > (request.tpot_target_ms or 30)
+                    )
+                )
                 or not record.used_gpus
                 or record.used_gpus > request.gpu_count
             ):
                 continue
             topology = record.config
             mode = record.config["deployment_mode"]
-            if topology_grid is not None and (
-                mode != "agg"
-                or topology.get("tp") not in topology_grid[0]
-                or topology.get("replicas") not in topology_grid[1]
+            if topology_grid is not None and not any(
+                mode == "agg" and all(topology.get(key, topology.get("tp")) == value for key, value in shape.items())
+                for shape in grid
+            ):
+                continue
+            if e2e_target_ms is not None and not (
+                metrics.get("num_e2e_latency_samples", 0) > 0
+                and 0 < metrics.get("mean_e2e_latency_ms", math.inf) <= e2e_target_ms
             ):
                 continue
             prefixes = ("",) if mode == "agg" else ("prefill_", "decode_")
-            if any(
+            if (search_space is None or topology_grid is not None) and any(
                 topology.get(f"{prefix}{axis}", 1) != 1
                 for prefix in prefixes
                 for axis in ("pp", "attention_dp", "moe_ep")
@@ -365,6 +404,11 @@ def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int
                 "num_total_gpus": record.used_gpus,
                 "ttft_ms": metrics["mean_ttft_ms"],
                 "tpot_ms": metrics["mean_tpot_ms"],
+                **(
+                    {"e2e_ms": metrics["mean_e2e_latency_ms"]}
+                    if search_space is not None and metrics.get("mean_e2e_latency_ms")
+                    else {}
+                ),
                 "throughput_tokens_per_sec": metrics["output_throughput_tok_s"],
                 "replay_metrics": dict(metrics),
                 "engine_configuration": {
@@ -380,11 +424,25 @@ def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int
                             "block_size",
                             "gpu_memory_utilization",
                             "enable_prefix_caching",
+                            "num_gpu_blocks",
+                            "kv_bytes_per_token",
                         }
                         for role in ("agg", "prefill", "decode")
                     )
                 },
             }
+            if search_space is not None and topology_grid is None:
+                item.update(
+                    {
+                        f"{prefix}{axis}": topology.get(f"{prefix}{axis}", 1)
+                        for prefix in prefixes
+                        for axis in ("pp", "attention_dp", "moe_ep")
+                    }
+                )
+            if load_domain is not None:
+                if topology.get("traffic_load") not in choices:
+                    continue
+                item["load"] = topology["traffic_load"]
             if mode == "agg":
                 item.update(tp=topology["tp"], replicas=topology["replicas"])
             else:
@@ -397,12 +455,13 @@ def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int
             configs.append(item)
         configs.sort(
             key=lambda item: (
+                -item.get("load", 0),
                 item["num_total_gpus"] if has_load else -item["throughput_tokens_per_sec"],
                 -item["throughput_tokens_per_sec"],
                 item["ttft_ms"],
             )
         )
-        if not configs and topology_grid is None:
+        if not configs and search_space is None:
             raise AICError(
                 "AISimulate engine replay found no complete configuration meeting the TTFT/TPOT SLOs "
                 f"within the {request.gpu_count}-GPU budget and {request.max_evaluations}-evaluation search limit. "
@@ -410,9 +469,9 @@ def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int
                 + "This bounded search does not prove that no feasible configuration exists."
             )
         return AICSearchResponse(
-            configs=configs if topology_grid is not None else configs[: request.max_candidates],
+            configs=configs if search_space is not None else configs[: request.max_candidates],
             chosen_mode=configs[0]["mode"] if configs else None,
-            search_complete=topology_grid is not None and not budget_exceeded,
+            search_complete=search_space is not None and not budget_exceeded,
             evaluated_candidates=len(records),
             warnings=[
                 "Bounded engine-replay search; optimality and real-world accuracy are not established. "
@@ -603,7 +662,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                 raise AICError(f"Engine replay returned invalid {name}")
             if name != "duration_ms" and value != int(value):
                 raise AICError(f"Engine replay returned invalid {name}")
-        if not 0 <= metrics["completed_requests"] <= metrics["num_requests"] <= payload.num_requests:
+        if not metrics["completed_requests"] <= metrics["num_requests"] <= payload.num_requests:
             raise AICError("Engine replay returned inconsistent request counts")
         if payload.max_virtual_time_s is None:
             if metrics["completed_requests"] != payload.num_requests:
@@ -625,7 +684,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             "num_total_gpus": required_gpus,
             "ttft_ms": metrics.get("mean_ttft_ms") if metrics["num_ttft_samples"] else None,
             "tpot_ms": metrics.get("mean_tpot_ms") if metrics["num_tpot_samples"] else None,
-            "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s"),
+            "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s") if metrics["duration_ms"] else None,
             "replay_metrics": dict(metrics),
         }
         if is_agg:

@@ -128,6 +128,12 @@ init_defaults() {
 
     VITE_USE_POLLING="${VITE_USE_POLLING:-}"
     WATCHFILES_FORCE_POLLING="${WATCHFILES_FORCE_POLLING:-}"
+    INSTALL_BLIS="${INSTALL_BLIS:-1}"
+    BLIS_REF="${BLIS_REF:-main}"
+    CLEAN_EXISTING="${CLEAN_EXISTING:-0}"
+    INSTALL_COMPLETED=0
+    INSTALL_DIR_EXISTED_BEFORE=0
+    LENS_SOURCE_MANAGED=0
     COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
     LENS_SOURCE_MANAGED=0
     WSL2_DETECTED=0
@@ -153,6 +159,9 @@ Modes & general:
   --frontend-port PORT          Vite HMR port in dev mode (default: 5173)
   --no-start                    Install and configure without starting containers
   --no-apt                      Accepted no-op for Ubuntu installer CLI compatibility
+  --no-blis, --skip-blis        Skip installing the managed BLIS simulation runtime
+  --blis-ref REF                BLIS source ref (default: main; branch or 40-char SHA)
+  --clean                       Remove a previous or failed Lens installation in --install-dir before installing
   -h, --help                    Show this help message and exit
 
 HTTPS & networking:
@@ -516,6 +525,10 @@ parse_args() {
             --no-apt)
                 info "Ignoring --no-apt (Docker installer does not install host apt packages)."
                 shift ;;
+            --no-blis|--skip-blis)
+                INSTALL_BLIS=0; shift ;;
+            --clean)
+                CLEAN_EXISTING=1; shift ;;
             --mode|--mode=*|\
             --install-dir|--install-dir=*|\
             --app-port|--app-port=*|\
@@ -544,7 +557,8 @@ parse_args() {
             --kubeconfig|--kubeconfig=*|\
             --kube-mount-mode|--kube-mount-mode=*|\
             --docker-network|--docker-network=*|\
-            --public-host|--public-host=*)
+            --public-host|--public-host=*|\
+            --blis-ref|--blis-ref=*)
                 option="${1%%=*}"
                 if [[ "$1" == *=* ]]; then
                     value="${1#*=}"
@@ -596,6 +610,7 @@ parse_args() {
                     --kube-mount-mode)      LENS_KUBE_MOUNT_MODE="$value" ;;
                     --docker-network)       LENS_EXTRA_DOCKER_NETWORK="$value" ;;
                     --public-host)          LENS_PUBLIC_HOST="$value" ;;
+                    --blis-ref)             BLIS_REF="$value" ;;
                 esac
                 ;;
             *)
@@ -686,6 +701,14 @@ validate_inputs() {
     fi
     [[ -n "$LENS_PLATFORM" ]] && validate_safe_token "$LENS_PLATFORM" "--platform"
     [[ -n "$LENS_REPO_REF" ]] && validate_safe_token "$LENS_REPO_REF" "--ref"
+    if [[ "$INSTALL_BLIS" == 1 ]]; then
+        [[ -n "$BLIS_REF" ]] || { fail "--blis-ref must not be empty."; exit 1; }
+        validate_safe_token "$BLIS_REF" "--blis-ref"
+        if [[ ! "$BLIS_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]]; then
+            fail "Invalid --blis-ref '$BLIS_REF': expected branch name or 40-char commit SHA."
+            exit 1
+        fi
+    fi
     if [[ "$LENS_INSTALL_MODE" == "dev" && "$EXPLICIT_SOURCE_DIR" == 0 ]]; then
         validate_repo_url "$LENS_REPO_URL"
     fi
@@ -774,9 +797,54 @@ validate_install_dir() {
         # `lensctl uninstall --purge` (database kept) counts as empty.
         if [[ ! -d "$INSTALL_DIR" ]] || [[ -n "$entries" && "$entries" != "$DB_CREDENTIALS_FILE_NAME" ]]; then
             fail "Install directory already exists and is not empty: $INSTALL_DIR"
+            if [[ -f "$INSTALL_DIR/.lens-install.json" || -f "$INSTALL_DIR/lensctl" ]]; then
+                info "Re-run with --clean to remove a previous or failed Lens installation in $INSTALL_DIR."
+            fi
             exit 1
         fi
     fi
+}
+
+clean_existing_install_dir() {
+    [[ "$CLEAN_EXISTING" == 1 ]] || return 0
+    INSTALL_DIR="$(abs_path "$INSTALL_DIR")"
+    [[ -d "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]] || return 0
+    step "Cleaning existing installation in $INSTALL_DIR"
+    if [[ -x "$INSTALL_DIR/lensctl" && -f "$INSTALL_DIR/.lens-install.json" ]]; then
+        "$INSTALL_DIR/lensctl" uninstall --purge -y >/dev/null 2>&1 || true
+    fi
+    rm -f -- \
+        "$INSTALL_DIR/.env" \
+        "$INSTALL_DIR/lensctl" \
+        "$INSTALL_DIR/.lens-install.json" \
+        "$INSTALL_DIR/compose.yaml" \
+        "$INSTALL_DIR/compose.kube.yaml" \
+        "$INSTALL_DIR/compose.network.yaml"
+    if [[ -d "$INSTALL_DIR/src" && ! -L "$INSTALL_DIR/src" ]]; then
+        rm -rf -- "$INSTALL_DIR/src"
+    fi
+    rmdir "$INSTALL_DIR" 2>/dev/null || true
+    ok "Cleaned Lens installation artifacts in $INSTALL_DIR"
+}
+
+cleanup_failed_install() {
+    local rc=$?
+    [[ "$rc" -ne 0 && "${INSTALL_COMPLETED:-0}" == 0 ]] || return 0
+    [[ -n "${INSTALL_DIR:-}" && -d "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]] || return 0
+    rm -f -- \
+        "$INSTALL_DIR/.env" \
+        "$INSTALL_DIR/lensctl" \
+        "$INSTALL_DIR/.lens-install.json" \
+        "$INSTALL_DIR/compose.yaml" \
+        "$INSTALL_DIR/compose.kube.yaml" \
+        "$INSTALL_DIR/compose.network.yaml"
+    if [[ "${LENS_SOURCE_MANAGED:-0}" == 1 && -d "$INSTALL_DIR/src" && ! -L "$INSTALL_DIR/src" ]]; then
+        rm -rf -- "$INSTALL_DIR/src"
+    fi
+    if [[ "${INSTALL_DIR_EXISTED_BEFORE:-0}" == 0 ]]; then
+        rmdir "$INSTALL_DIR" 2>/dev/null || true
+    fi
+    warn "Cleaned up partial installation in $INSTALL_DIR after failure."
 }
 
 # read_env_value FILE KEY -> prints the value of KEY written by env_format_value.
@@ -1147,6 +1215,13 @@ interactive_configure() {
         fi
     fi
 
+    if confirm "Install BLIS simulation runtime inside the Lens cache volume" "Y"; then
+        INSTALL_BLIS=1
+        BLIS_REF="$(ask "BLIS source ref (main, branch, or 40-char commit SHA)" "$BLIS_REF")"
+    else
+        INSTALL_BLIS=0
+    fi
+
     echo
     info "Summary:"
     printf '    mode            %s%s%s\n' "$BOLD" "$LENS_INSTALL_MODE" "$RESET"
@@ -1161,6 +1236,7 @@ interactive_configure() {
     printf '    https           %s%s%s\n' "$BOLD" "$([[ "$ENABLE_HTTPS" == 1 ]] && echo enabled || echo disabled)" "$RESET"
     printf '    database        %s%s%s\n' "$BOLD" "$([[ "$DB_MODE" == "embedded" ]] && echo "Compose postgres:16-alpine" || echo "$DB_ENGINE at $DB_HOST:$DB_PORT/$DB_NAME")" "$RESET"
     printf '    kubeconfig      %s%s%s\n' "$BOLD" "$([[ "${LENS_MOUNT_KUBE:-0}" == 1 ]] && echo "$LENS_KUBE_MOUNT_MODE ($HOST_KUBECONFIG)" || echo "not mounted (UI cluster upload remains available)")" "$RESET"
+    printf '    blis            %s%s%s\n' "$BOLD" "$([[ "$INSTALL_BLIS" == 1 ]] && echo "enabled ($BLIS_REF)" || echo disabled)" "$RESET"
     echo
 
     if ! confirm "Proceed with installation" "Y"; then
@@ -2812,6 +2888,25 @@ setup_kubeconfig_volume() {
     ok "Staged kubeconfig in Docker volume ${COMPOSE_PROJECT_NAME}_lens_data (container path /var/lib/lens/kube/config, mode 0600)"
 }
 
+setup_blis_cache() {
+    [[ "$INSTALL_BLIS" == 1 ]] || return 0
+    step "Installing BLIS simulation runtime ($BLIS_REF) in ${COMPOSE_PROJECT_NAME}_lens_cache"
+    local app_svc="app"
+    [[ "$LENS_INSTALL_MODE" == "dev" ]] && app_svc="backend"
+
+    if dc_installer run --rm -T --no-deps --entrypoint python "$app_svc" \
+        -m llm_d_lens.estimate_tools.blis.install check >/dev/null 2>&1; then
+        ok "BLIS simulation runtime is already installed in ${COMPOSE_PROJECT_NAME}_lens_cache"
+        return 0
+    fi
+    if ! dc_installer run --rm -T --no-deps --entrypoint python "$app_svc" \
+        -m llm_d_lens.estimate_tools.blis.install download --ref "$BLIS_REF"; then
+        fail "BLIS installation failed (re-run with --no-blis to skip)"
+        exit 1
+    fi
+    ok "Installed BLIS simulation runtime ($BLIS_REF) in ${COMPOSE_PROJECT_NAME}_lens_cache"
+}
+
 # ---- Release stamp / check ---------------------------------------------------
 release_version() {
     if [[ $# -ne 2 ]]; then
@@ -2876,15 +2971,20 @@ install_main() {
         LENS_MOUNT_KUBE="${LENS_MOUNT_KUBE:-0}"
     fi
 
+    clean_existing_install_dir
     validate_install_dir
     preflight_checks
     check_ports_preflight
     check_existing_embedded_db
+    [[ -d "$INSTALL_DIR" ]] && INSTALL_DIR_EXISTED_BEFORE=1
+    trap cleanup_failed_install EXIT
     acquire_dev_source
     prepare_install_files
     prepare_images
+    setup_blis_cache
     setup_tls_volume
     setup_kubeconfig_volume
+    INSTALL_COMPLETED=1
 
     step "Done"
     ok "llm-d Lens installed at $INSTALL_DIR"

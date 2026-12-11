@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -15,10 +16,12 @@ from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import yaml
 from pydantic import Field, JsonValue, ValidationError, model_validator
 
+from llm_d_lens.hardware.registry import HardwareProfileNotFoundError, get_profile
 from llm_d_lens.infrastructure.process import spawn
 
 from ..models import (
@@ -49,8 +52,10 @@ from ..models import (
 
 def _compile_workload(workload: Workload, run: RunControls) -> dict[str, JsonValue] | Problem:
     """Compile a v2 workload fragment; this neither provisions nor enables execution."""
-    if workload.distribution != "constant":
-        return Problem(code="distribution_not_supported", message="BLIS compilation requires constant token lengths")
+    if workload.distribution not in {"constant", "blis_native"}:
+        return Problem(
+            code="distribution_not_supported", message="BLIS compilation requires fixed or BLIS-native lengths"
+        )
     if workload.concurrency is not None and workload.prefix_tokens:
         return Problem(
             code="concurrency_prefix_not_supported",
@@ -96,6 +101,9 @@ def _compile_workload(workload: Workload, run: RunControls) -> dict[str, JsonVal
         },
         "timeout": times["timeout"],
     }
+    if workload.blis_input_distribution and workload.blis_output_distribution:
+        client["input_distribution"] = workload.blis_input_distribution.model_dump(mode="json")
+        client["output_distribution"] = workload.blis_output_distribution.model_dump(mode="json")
     if workload.concurrency is not None:
         client["concurrency"] = workload.concurrency
         client["think_time_us"] = 0
@@ -144,6 +152,9 @@ class RuntimeProfile(Contract):
     limitations: list[str] = Field(default_factory=list)
 
 
+_RESULT_V1_DEPRECATION = "BLIS Result v1 is deprecated; configure a BLIS Result v4 runtime"
+
+
 def baseline_profile(*, binary: Path, inputs: Path, complete_catalog: bool = False) -> RuntimeProfile:
     """Opt in to the Step 1 lock; paths must be supplied by provisioning code."""
     return RuntimeProfile(
@@ -168,7 +179,11 @@ def baseline_profile(*, binary: Path, inputs: Path, complete_catalog: bool = Fal
         ),
         catalog_model="muse-spark-open-816b-a42b-nvfp4",
         catalog_hardware="h100",
-        hardware_aliases={"h100-sxm": "h100", "nvidia-a100-80gb-sxm4": "a100-sxm"},
+        hardware_aliases={
+            "h100-sxm": "h100",
+            "nvidia-a100-80gb-sxm4": "a100-sxm",
+            "nvidia-a100-80gb-pcie": "a100-pcie",
+        },
         catalog_fabric="roce-200g",
         catalog_execution=True,
         native_result_version=1,
@@ -238,6 +253,36 @@ def baseline_profile(*, binary: Path, inputs: Path, complete_catalog: bool = Fal
     )
 
 
+MANAGED_SOURCE_REVISION = "a4207bedc7ecc372391f4bc81620793387300b02"
+
+
+def managed_source_profile(
+    *, binary: Path, inputs: Path, binary_digest: str, revision: str, engine_version: str, revisions: dict[str, str]
+) -> RuntimeProfile:
+    profile = baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
+    profile.verified_request.configuration.engine_version = engine_version
+    return profile.model_copy(
+        update={
+            "id": f"blis-{revision[:8]}-managed-source-experimental",
+            "binary_digest": binary_digest,
+            "inputs_digest": tree_digest(inputs),
+            "catalog_digest": tree_digest(inputs / "catalog"),
+            "registry_digest": tree_digest(inputs / "registry"),
+            "native_result_version": 4,
+            "disagg_enabled": True,
+            "explicit_placement_enabled": True,
+            "kernel_construction": "unknown",
+            "result_digest": None,
+            "revisions": revisions,
+            "limitations": [
+                "Experimental local build; integration evidence is not prediction accuracy validation.",
+                "Explicit P/D placement requires PP=DP=1 and TP contained within one physical node.",
+                "CPU KV offload is not verified for this build.",
+            ],
+        }
+    )
+
+
 def provisioned_profile(*, binary: Path, inputs: Path) -> RuntimeProfile:
     """Select only a known input lock; availability still verifies every artifact."""
     complete = baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
@@ -294,6 +339,69 @@ def configured_profile(
     )
 
 
+_MODEL_VARIANTS = {
+    "qwen3.5-397b-a17b": (
+        ("qwen3.5-397b-a17b", "bf16", "none", "bfloat16"),
+        ("qwen3.5-397b-a17b-fp8", "fp8", "fp8_block", "fp8_block"),
+        ("qwen3.5-397b-a17b-nvfp4", "bf16", "nvfp4", "nvfp4"),
+        ("qwen3.5-397b-a17b-nvfp4-v2", "bf16", "mixed_precision", None),
+    ),
+    "qwen3.8-27b": (
+        ("qwen3.8-27b", "bf16", "none", "bfloat16"),
+        ("qwen3.8-27b-int4", "int4", "compressed-tensors", None),
+    ),
+    "nemotron-3-ultra-550b-a55b": (
+        ("nemotron-3-ultra-550b-a55b-bf16", "bf16", "none", "bfloat16"),
+        ("nemotron-3-ultra-550b-a55b-fp8-block", "fp8", "fp8_block", "fp8_block"),
+        ("nemotron-3-ultra-550b-a55b-nvfp4", "bf16", "mixed_precision", None),
+    ),
+}
+
+
+def _model_variants(profile: RuntimeProfile) -> list[dict[str, JsonValue]]:
+    if not profile.catalog_execution:
+        return []
+    result: list[dict[str, JsonValue]] = []
+    for family, variants in _MODEL_VARIANTS.items():
+        for model_id, precision, quantization, gemm_dtype in variants:
+            directory = f"catalog/models/{model_id}"
+            if not (profile.inputs / directory / "graph.yaml").is_file():
+                continue
+            metadata = yaml.safe_load(_contained_input(profile.inputs, f"{directory}/model.yaml").read_text())
+            if not isinstance(metadata, dict) or metadata.get("name") != model_id:
+                raise ValueError("Invalid model variant catalog identity")
+            source = metadata.get("source", {})
+            repo = source.get("repo") if isinstance(source, dict) and source.get("provider") == "huggingface" else None
+            result.append(
+                {
+                    "family": family,
+                    "model_id": model_id,
+                    "precision": precision,
+                    "quantization": quantization,
+                    "source": repo,
+                    "aisimulate_gemm_dtype": gemm_dtype,
+                }
+            )
+    return result
+
+
+def _hardware_identities(profile: RuntimeProfile, profile_id: str, model: str) -> set[str]:
+    """Return normalized hardware IDs, profile aliases, and canonical system mappings."""
+    identity = "-".join(model.casefold().replace("_", "-").split())
+    identities = {identity}
+    if identity in profile.hardware_aliases:
+        identities.add(profile.hardware_aliases[identity].casefold())
+    with suppress(HardwareProfileNotFoundError):
+        hw_profile = get_profile(profile_id)
+        system = hw_profile.planning.aic_system_for_models([model.replace("_", " ")])
+        if system:
+            canonical = system.casefold().replace("_", "-")
+            identities.add(canonical)
+            if canonical in profile.hardware_aliases:
+                identities.add(profile.hardware_aliases[canonical].casefold())
+    return identities
+
+
 def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> RuntimeProfile | Problem:
     if not profile.catalog_execution:
         return profile
@@ -302,7 +410,33 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
     hardware = profile.catalog_hardware
     fabric = None
     try:
-        if request.model != expected.model:
+        family = request.model.name.casefold()
+        if family in _MODEL_VARIANTS and (
+            request.model.precision is not None
+            or request.model.quantization is not None
+            or not (profile.inputs / "catalog/models" / family / "graph.yaml").is_file()
+        ):
+            precision = (request.model.precision or "").casefold()
+            precision = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(precision, precision)
+            quantization = (request.model.quantization or "").casefold()
+            matches = [
+                variant
+                for variant in _model_variants(profile)
+                if variant["family"] == family
+                and (not precision or variant["precision"] == precision)
+                and (not quantization or variant["quantization"] == quantization)
+            ]
+            if len(matches) != 1:
+                return Problem(
+                    code="model_variant_ambiguous" if matches else "model_variant_unsupported",
+                    message=(
+                        "Select a specific BLIS model variant by catalog ID"
+                        if matches
+                        else "No locked BLIS model variant matches the requested precision and quantization"
+                    ),
+                )
+            model = str(matches[0]["model_id"])
+        elif request.model != expected.model:
             candidates = []
             for entry in sorted((profile.inputs / "catalog/models").iterdir()):
                 metadata = yaml.safe_load(
@@ -327,7 +461,6 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
                 )
             model = candidates[0]
             graph = yaml.safe_load(_contained_input(profile.inputs, f"catalog/models/{model}/graph.yaml").read_text())
-            config = json.loads(_contained_input(profile.inputs, f"catalog/models/{model}/config.json").read_bytes())
             if not isinstance(graph, dict) or graph.get("kind") != "ModelGraph" or graph.get("name") != model:
                 raise ValueError("Invalid model graph identity")
             dtype_aliases = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
@@ -337,25 +470,25 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
                 return Problem(
                     code="precision_mapping_missing", message="Requested precision differs from the locked model graph"
                 )
-            quant = config.get("quantization_config") or config.get("text_config", {}).get("quantization_config") or {}
-            declared_quant = str(quant.get("quant_algo") or quant.get("quant_method") or "none").casefold()
-            quantizations = {declared_quant}
-            if quant and dtype not in {"bf16", "fp16", "fp32", None}:
-                quantizations.add(dtype)
-            if request.model.quantization is not None and request.model.quantization.casefold() not in quantizations:
-                return Problem(
-                    code="precision_mapping_missing",
-                    message="Requested quantization differs from the locked model configuration",
-                )
+            if request.model.quantization is not None:
+                config_path = _contained_input(profile.inputs, f"catalog/models/{model}/config.json")
+                config = json.loads(config_path.read_bytes())
+                text_config = config.get("text_config", {})
+                quant = config.get("quantization_config") or text_config.get("quantization_config") or {}
+                quantizations = {str(quant.get("quant_algo") or quant.get("quant_method") or "none").casefold()}
+                if quant and dtype not in {"bf16", "fp16", "fp32", None}:
+                    quantizations.add(dtype)
+                if request.model.quantization.casefold() not in quantizations:
+                    return Problem(
+                        code="precision_mapping_missing",
+                        message="Requested quantization differs from the locked model configuration",
+                    )
         if request.hardware.profile_id != expected.hardware.profile_id:
             return Problem(
                 code="hardware_mapping_missing", message="Hardware profile is outside this runtime's catalog scope"
             )
         if request.hardware.model != expected.hardware.model:
-            identity = "-".join(request.hardware.model.casefold().replace("_", "-").split())
-            identities = {identity}
-            if identity in profile.hardware_aliases:
-                identities.add(profile.hardware_aliases[identity].casefold())
+            identities = _hardware_identities(profile, request.hardware.profile_id, request.hardware.model)
             hardware_ids = sorted(entry.stem for entry in (profile.inputs / "catalog/hardware").glob("*.yaml"))
             candidates = [hardware_id for hardware_id in hardware_ids if hardware_id.casefold() in identities]
             if len(candidates) != 1:
@@ -961,7 +1094,8 @@ def _result_metrics(result: _NativeResult) -> list[Metric]:
     for family, formula, population, statistics in (
         ("ttft", "ttft", "per_request", ("mean", "p50", "p90", "p95", "p99")),
         ("e2e", "e2el", "per_request", ("mean", "p50", "p90", "p95", "p99")),
-        ("tpot", "tpot_excl_first", "per_token_gap", ("mean", "p50", "p90", "p99")),
+        ("tpot", "tpot", "requests_min_2_output_tokens", ("mean", "p50", "p90", "p95", "p99")),
+        ("itl", "itl", "tokens", ("mean", "p50", "p90", "p95", "p99")),
     ):
         for statistic in statistics:
             expected[f"{family}_{statistic}_ms"] = (formula, statistic, population, None, "ms")
@@ -1424,8 +1558,10 @@ def _parse_result_v1(
         ):
             raise ValueError("Request counts do not conserve arrivals")
         metrics = _result_metrics_v1(result)
-        if request.workload.output_tokens < 2 and any(
-            metric.formula in {"tpot_excl_first", "interactivity", "user_tps"} for metric in metrics
+        if (
+            request.workload.distribution != "blis_native"
+            and request.workload.output_tokens < 2
+            and any(metric.formula in {"tpot_excl_first", "interactivity", "user_tps"} for metric in metrics)
         ):
             raise ValueError("TPOT and interactivity need requests with at least two output tokens")
         if "request_throughput" in result.metrics and not math.isclose(
@@ -1455,10 +1591,10 @@ def _parse_result_v1(
 
     record_revisions("native", result.revisions)
     warnings.extend(profile.limitations)
+    warnings.append(_RESULT_V1_DEPRECATION)
     warnings.append(
-        f"Native simulated measurement window: {result.window.start} to {result.window.stop}, "
-        f"{result.window.duration_s:g} seconds, {result.window.requests} measured completions; "
-        "percentiles use numpy_linear"
+        f"Native simulated measurement window: {result.window.duration_s:g} seconds, "
+        f"{result.window.requests} measured completions; percentiles use numpy_linear"
     )
     if not result.kernel:
         warnings.append("Native coefficient provenance is missing; prediction evidence remains unknown")
@@ -1642,6 +1778,8 @@ def _parse_result(
             if option.source != "command_line" or option.name in option_values:
                 raise ValueError("Result options are duplicated or not from the compiled command")
             option_values[option.name] = option.value
+        if "seed" not in option_values:
+            expected_options.pop("seed", None)
         if option_values != expected_options:
             raise ValueError("Result options differ from the compiled command")
         files = result.input.get("files")
@@ -1705,13 +1843,13 @@ def _parse_result(
         expected_revisions = {name: revision for name, revision in profile.revisions.items() if name != "vllm"}
         if not profile.operator_configured and result.revisions != expected_revisions:
             raise ValueError("Result module revisions differ from the locked runtime")
-    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as error:
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
         return Evaluation(
             **base,
             status="failed",
             error=Problem(
                 code="result_input_mismatch",
-                message=f"Result is not attributable to the locked bundle and request: {error}",
+                message="BLIS result does not match the compiled request.",
             ),
         )
     try:
@@ -1741,11 +1879,15 @@ def _parse_result(
         ):
             raise ValueError("Request counts do not conserve arrivals")
         metrics = _result_metrics(result)
-        if request.workload.output_tokens < 2 and any(
-            metric.formula in {"tpot_excl_first", "interactivity", "interactivity_of_mean_tpot", "user_tps"}
-            for metric in metrics
+        if (
+            request.workload.distribution != "blis_native"
+            and request.workload.output_tokens < 2
+            and any(
+                metric.formula in {"tpot", "itl", "interactivity", "interactivity_of_mean_tpot", "user_tps"}
+                for metric in metrics
+            )
         ):
-            raise ValueError("TPOT and interactivity need requests with at least two output tokens")
+            raise ValueError("TPOT, ITL and interactivity need requests with at least two output tokens")
         if "request_throughput" in result.metrics and not math.isclose(
             result.metrics["request_throughput"].value,
             result.window.requests / result.window.duration_s,
@@ -1773,11 +1915,8 @@ def _parse_result(
 
     record_revisions("native", result.revisions)
     warnings.extend(profile.limitations)
-    phases = result.frame.get("phases")
-    measured = phases.get("measured") if isinstance(phases, dict) else {}
     warnings.append(
-        f"Native simulated measurement window: {measured.get('start', 'unknown')} to "
-        f"{measured.get('stop', 'unknown')}, {result.window.duration_s:g} seconds, "
+        f"Native simulated measurement window: {result.window.duration_s:g} seconds, "
         f"{result.window.requests} measured completions ({result.window.start_us} to {result.window.end_us} us)"
     )
     reports = result.reports or {}
@@ -2178,10 +2317,11 @@ async def _search_joint(
     if len(set(variants)) != len(variants):
         return Problem(code="duplicate_configuration", message="Engine variants produce duplicate effective settings")
     tpot_family = "itl" if profile.native_result_version == 1 else "tpot"
+    tpot_formula = "tpot_excl_first" if profile.native_result_version == 1 else "tpot"
     targets = (
         (
             ("ttft", "ttft", request.space.ttft_statistic, request.space.ttft_target_ms),
-            (tpot_family, "tpot_excl_first", request.space.tpot_statistic, request.space.tpot_target_ms),
+            (tpot_family, tpot_formula, request.space.tpot_statistic, request.space.tpot_target_ms),
             ("e2e", "e2el", request.space.latency_statistic, request.space.latency_target_ms),
         )
         if isinstance(request, _JointSweepRequest)
@@ -2197,7 +2337,7 @@ async def _search_joint(
                     unit="ms",
                     statistic=statistic,
                     formula=formula,
-                    population="per_token_gap" if family == "tpot" else "per_request",
+                    population="requests_min_2_output_tokens" if family == "tpot" else "per_request",
                     window="simulated:first_arrival_after_warmup:last_completion",
                 ),
                 comparison="le",
@@ -2992,6 +3132,8 @@ def availability(profile: RuntimeProfile | None = None) -> ToolSupport:
     result.approved_inputs = [EffectiveConfiguration.from_request(profile.verified_request)]
     result.revisions = dict(profile.revisions)
     result.warnings = list(profile.limitations)
+    if profile.native_result_version == 1:
+        result.warnings.append(_RESULT_V1_DEPRECATION)
     try:
         if not profile.binary.is_file() or not os.access(profile.binary, os.X_OK):
             result.reason = Problem(
@@ -3006,11 +3148,12 @@ def availability(profile: RuntimeProfile | None = None) -> ToolSupport:
         ):
             result.reason = Problem(code="input_digest_mismatch", message="Managed BLIS inputs differ from their lock")
         else:
+            result.model_variants = _model_variants(profile)
             result.available = True
             result.status = "unknown"
             result.resolved_input_digest = profile.inputs_digest
             result.capabilities = capabilities(exact_enabled=profile.kernel_construction == "confirmed")
-    except (OSError, ValueError):
+    except (OSError, ValueError, yaml.YAMLError):
         result.reason = Problem(code="runtime_inputs_unreadable", message="Managed BLIS files are unreadable or unsafe")
     return result
 
@@ -3119,10 +3262,7 @@ async def estimate(request: EstimateRequest, profiles: tuple[RuntimeProfile, ...
     fields = {
         "tool": "blis",
         "strategy": "exact",
-        "runtime_profile": supported.runtime_profile,
         "configuration_fingerprint": EffectiveConfiguration.from_request(request).fingerprint,
-        "resolved_input_digest": supported.resolved_input_digest,
-        "revisions": supported.revisions,
         "evidence_maturity": supported.evidence_maturity,
         "warnings": supported.warnings,
     }
@@ -3141,17 +3281,44 @@ async def estimate(request: EstimateRequest, profiles: tuple[RuntimeProfile, ...
             directory = Path(scratch) / "bundle"
             execution = await _execute_bundle(request, profile, directory, asyncio.Event())
             if isinstance(execution, Problem):
-                return Evaluation(**fields, status="failed", error=execution)
-            return _parse_result(
-                request,
-                profile,
-                directory,
-                (directory / "stdout.log").read_bytes(),
-                returncode=execution.returncode,
-                execution_status=execution.status,
-                output_truncated=execution.output_truncated,
-            )
+                result = Evaluation(**fields, status="failed", error=execution)
+            else:
+                result = _parse_result(
+                    request,
+                    profile,
+                    directory,
+                    (directory / "stdout.log").read_bytes(),
+                    returncode=execution.returncode,
+                    execution_status=execution.status,
+                    output_truncated=execution.output_truncated,
+                )
     except OSError:
-        return Evaluation(
+        result = Evaluation(
             **fields, status="failed", error=Problem(code="execution_failed", message="BLIS output could not be read")
         )
+    return public_estimate_result(result, profile)
+
+
+def public_estimate_result(result: Evaluation, profile: RuntimeProfile) -> Evaluation:
+    run_id = uuid4().hex
+    logging.getLogger("uvicorn.error.blis_audit").log(
+        logging.INFO if result.status == "succeeded" else logging.WARNING,
+        "BLIS estimate run_id=%s binary_sha256=%s status=%s error_code=%s",
+        run_id,
+        profile.binary_digest,
+        result.status,
+        result.error.code if result.error else None,
+    )
+    return result.model_copy(
+        update={
+            "run_id": run_id,
+            "runtime_profile": None,
+            "revisions": {},
+            "coefficient_provenance": {},
+            "resolved_input_digest": None,
+            "metrics": [metric.model_copy(update={"window": "simulated"}) for metric in result.metrics],
+            "request_accounting": {
+                name: count for name, count in result.request_accounting.items() if not name.startswith("dropped.")
+            },
+        }
+    )

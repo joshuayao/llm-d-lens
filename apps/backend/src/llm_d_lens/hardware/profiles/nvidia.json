@@ -131,7 +131,14 @@
       { "pattern": "\\ba100\\b(?=.*pcie)", "system": "a100_pcie" },
       { "pattern": "\\ba100\\b(?!.*pcie)", "system": "a100_sxm" },
       { "pattern": "\\bh100\\b(?=.*pcie)", "system": "h100_pcie" },
-      { "pattern": "\\bh100\\b(?!.*pcie)", "system": "h100_sxm" }
+      { "pattern": "\\bh100\\b(?!.*pcie)", "system": "h100_sxm" },
+      { "pattern": "\\bh200\\b(?!.*pcie)", "system": "h200" },
+      { "pattern": "\\bb200\\b(?!.*pcie)", "system": "b200" },
+      { "pattern": "\\bb300\\b(?!.*pcie)", "system": "b300" },
+      { "pattern": "\\bgb200\\b(?!.*pcie)", "system": "gb200_nvl72" },
+      { "pattern": "\\bgb300\\b(?!.*pcie)", "system": "gb300" },
+      { "pattern": "\\bl40s\\b", "system": "l40s" },
+      { "pattern": "\\brtx\\s*6000\\s*pro\\b|\\brtx6000pro\\b", "system": "rtx6000pro_server" }
     ],
     "model_label_keys": ["nvidia.com/gpu.product", "nvidia.com/gpu.family"],
     "model_family_names": ["ampere"],

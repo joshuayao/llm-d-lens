@@ -1,5 +1,8 @@
-# Global build image override (shared across frontend stages).
+# Global build image override (shared across frontend and Go toolchain stages).
 ARG NODE_IMAGE=node:22-alpine
+ARG GO_IMAGE=golang:1.27.2-bookworm
+
+FROM ${GO_IMAGE} AS go-toolchain
 
 # ------------------------------------------------------------------------------
 # Stage 1: frontend-deps — Node 22 workspace dependencies (cached on manifests)
@@ -78,6 +81,8 @@ CMD ["sh", "-c", "if [ -f /opt/lens-frontend-deps.sha256 ] && ! sha256sum -c /op
 # ------------------------------------------------------------------------------
 FROM python:3.12-slim AS runtime-base
 
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 WORKDIR /app
@@ -142,7 +147,7 @@ RUN --mount=type=secret,id=pip_index_url \
         "setuptools>=69" \
         "wheel>=0.43"
 
-ENV PATH="/opt/lens-venv/bin:$PATH" \
+ENV PATH="/opt/lens-venv/bin:/usr/local/go/bin:$PATH" \
     PYTHON_BIN="/opt/lens-venv/bin/python" \
     LENS_DATA_DIR=/var/lib/lens \
     LENS_CACHE_DIR=/var/cache/lens \

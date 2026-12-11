@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import EstimateTools, { buildEstimateRequest, buildEstimateRequests, clusterEstimateHardware, editorEstimateContext, estimateCardCapacities, estimateCardSelection, estimateCardTopology, estimateHardwareOptions, estimateSemanticProblems, EstimateOutcome, prefillEstimateHardware, prefillEstimateSettings, selectedEstimateTools } from './EstimateTools.jsx';
 import { checkEstimateSupport, estimateConfiguration, loadEstimateTools } from './OptimizationWorkspace/configurationBackend.js';
 import { loadClusterOverview } from './OptimizationWorkspace/clusterBackend.js';
-import { canRunEstimate } from './EstimateTools.jsx';
+import { canRunEstimate, EstimateMetricComparison } from './EstimateTools.jsx';
 
 const context = { model: { name: 'test/model' }, hardware: { profile_id: 'test', model: 'device', nodes: 2, devices_per_node: 4 }, configuration: { mode: 'agg', engine: 'vllm', roles: [{ role: 'colocated', tp: 4, pp: 2, replicas: 1 }] } };
 const draft = { engineSettings: '{}', distribution: 'constant', inputTokens: '128', outputTokens: '32', prefixTokens: 0, includesPrefix: true, loadMode: 'rate', load: '2', seed: '42', numRequests: '8', horizon: '60', deadline: '30', timeout: '120' };
@@ -23,6 +23,32 @@ test('matched BLIS without prior execution evidence can run only when native exa
     }));
     assert.match(html, /succeeded/);
     assert.doesNotMatch(html, /execution_not_verified/);
+});
+
+test('estimate tools check the same model declarations without requiring a catalog variant in the form', () => {
+    const model = { name: 'Example/Family', precision: 'bf16', quantization: 'int8_wo' };
+    const effective = { ...context, model };
+    const discovery = [{ tool: 'blis', available: true, model_variants: [
+        { family: 'family', model_id: 'block-variant', source: model.name, precision: 'fp8', quantization: 'fp8_block' },
+    ] }];
+    for (const tools of [['aisimulate', 'blis'], ['blis'], ['aisimulate']]) {
+        const requests = buildEstimateRequests(effective, { tools }, draft, null, discovery);
+        for (const tool of tools) assert.deepEqual(requests[tool].model, model);
+        const form = renderToStaticMarkup(createElement(EstimateTools, { context: effective, initialSelection: { tools } }));
+        for (const field of ['precision', 'quantization']) {
+            assert.match(form, new RegExp(`<select[^>]*id="[^"]+-${field}"`));
+        }
+        assert.doesNotMatch(form, /BLIS model family|BLIS precision and quantization/);
+    }
+    const reason = { code: 'model_variant_unsupported', message: 'No locked BLIS model variant matches the requested precision and quantization' };
+    const support = { tool: 'blis', status: 'unsupported', reason };
+    const checked = renderToStaticMarkup(createElement(EstimateOutcome, { tool: 'blis', support }));
+    assert.ok(checked.includes(`${reason.code}: ${reason.message}`));
+    assert.equal(canRunEstimate(support), false);
+    const html = renderToStaticMarkup(createElement(EstimateOutcome, {
+        tool: 'blis', result: { status: 'succeeded', coefficient_provenance: { catalog_model: 'block-variant' } },
+    }));
+    assert.match(html, /BLIS model ID: <code>block-variant<\/code>/);
 });
 
 test('selection preserves independent tools and removes deselected profiles', () => {
@@ -47,18 +73,21 @@ test('request retains explicit workload, topology, run and selected tools', () =
 test('replay preserves shared prefixes and runtime settings while projecting BLIS-only run controls', () => {
     const deployment = { ...context, model: { name: 'test/model', precision: 'fp16', quantization: 'nvfp4' }, configuration: {
         ...context.configuration, engine_version: '1.0', engine_settings: { max_model_len: 4096 }, router_settings: { policy: 'custom' }, pod_placement: 'spread',
+        offload: { tiers: [{ tier: 'cpu_dram', bytes: 1073741824 }], connector: 'OffloadingConnector', spec: 'CPUOffloadingSpec', eviction_policy: 'lru' },
         roles: [{ role: 'colocated', tp: 4, pp: 2, dp: 2, replicas: 1, expert_parallel: true }],
     } };
     const original = JSON.stringify(deployment);
     const { aisimulate: request, blis } = buildEstimateRequests(deployment, { tools: ['aisimulate', 'blis'] }, { ...draft, prefixTokens: 16, includesPrefix: false }, {
-        engineSettings: '{"max_model_len":4096}', nativeRouterPolicy: 'round_robin',
+        engineSettings: '{"max_model_len":4096}',
     });
     assert.deepEqual(request.model, deployment.model);
     assert.equal(request.configuration.engine_version, null);
     assert.equal(blis.configuration.engine_version, null);
     assert.deepEqual(request.configuration.engine_settings, { max_model_len: 4096 });
-    assert.deepEqual(request.configuration.router_settings, { policy: 'round_robin' });
+    assert.deepEqual(request.configuration.router_settings, {});
     assert.equal(request.configuration.pod_placement, undefined);
+    assert.equal(request.configuration.offload, undefined);
+    assert.deepEqual(blis.configuration.offload, deployment.configuration.offload);
     assert.equal(deployment.configuration.pod_placement, 'spread');
     assert.deepEqual(request.configuration.roles, deployment.configuration.roles);
     assert.equal(request.workload.input_tokens, 128);
@@ -74,7 +103,7 @@ test('replay preserves shared prefixes and runtime settings while projecting BLI
     assert.equal(strict.configuration.engine_version, '1.0');
     assert.equal(strict.configuration.roles[0].pp, 2);
     assert.throws(() => buildEstimateRequest(deployment, { tools: ['aisimulate', 'blis'] }, draft, 'native_defaults'), /AISimulate-only/);
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialSelection: { tools: ['aisimulate'] } }));
     assert.doesNotMatch(html, /AISimulate options|AISimulate estimation mode|Native defaults: .* excluded/);
     assert.doesNotMatch(html, /Runtime capabilities and confirmed configurations|Native-default estimate, not verification|No additional deployment overrides/);
     assert.doesNotMatch(html, /AISimulate semantic incompatibility/);
@@ -105,7 +134,11 @@ test('randomized lengths are submitted only for an AISimulate estimate', () => {
     const { aisimulate } = buildEstimateRequests(context, { tools: ['aisimulate'] }, randomized);
     assert.equal(aisimulate.workload.distribution, 'native_random');
     assert.equal(aisimulate.workload.random_range_ratio, 0.75);
-    assert.throws(() => buildEstimateRequests(context, { tools: ['aisimulate', 'blis'] }, randomized), /only AISimulate/);
+    const dual = buildEstimateRequests(context, { tools: ['aisimulate', 'blis'] }, randomized);
+    assert.equal(dual.aisimulate.workload.distribution, 'constant');
+    assert.deepEqual(dual.aisimulate.workload, dual.blis.workload);
+    assert.equal(dual.aisimulate.workload.random_range_ratio, undefined);
+    assert.throws(() => buildEstimateRequests(context, { tools: ['aisimulate'] }, { ...randomized, randomRangeRatio: 1 }), /between 0 and 1/);
 });
 
 test('both tools receive the shared duration without a hardware system override', () => {
@@ -130,7 +163,7 @@ test('replay sends legacy batch settings for explicit refusal without offering b
     assert.deepEqual(requests.blis.configuration.engine_settings, settings);
     assert.deepEqual(buildEstimateRequests(context, { tools: ['aisimulate'] }, { ...draft, engineSettings: JSON.stringify(nativeSettings) }).aisimulate.configuration.engine_settings, nativeSettings);
     assert.deepEqual(buildEstimateRequests(pd, { tools: ['aisimulate'] }, draft).aisimulate.configuration.engine_settings, {});
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context: { ...pd, configuration: { ...pd.configuration, engine_settings: nativeSettings } } }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context: { ...pd, configuration: { ...pd.configuration, engine_settings: nativeSettings } }, initialSelection: { tools: ['aisimulate'] } }));
     assert.match(html, /does not support explicit batch sizes/);
     assert.match(html, /Clear batch sizes/);
     assert.doesNotMatch(html, /aria-label="(Prefill|Decode) batch size"/);
@@ -177,11 +210,16 @@ test('panel restores selection and has independent result slots and no synthetic
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /Check support/);
     assert.doesNotMatch(html, /Save declared simulation inputs/);
-    assert.doesNotMatch(html, /[0-9]+%|winner|ranking/i);
+    assert.doesNotMatch(html, />[^<>]*(?:[0-9]+%|winner|ranking)[^<>]*</i);
 });
 
 test('BLIS defaults include required controls while deadlines and execution timeout remain optional', () => {
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['blis'] } }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    assert.match(html, /BLIS[\s\S]*AISimulate/);
+    assert.match(html, /aria-label="blis estimate result"/);
+    assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
+    assert.match(html, /<select[^>]*aria-label="Accelerator"[^>]*>.*<option[^>]*selected="">device<\/option>/);
+    assert.doesNotMatch(html, /aria-label="Device model"|Unspecified model/);
     assert.match(html, /<option value="rate" selected="">Requests \/ second<\/option>/);
     for (const [label, value] of [['Requests', '100'], ['Simulation duration \\(s\\)', '300'], ['Requests / second', '1']]) {
         assert.match(html, new RegExp(`aria-label="${label}"[^>]*value="${value}"`));
@@ -189,7 +227,7 @@ test('BLIS defaults include required controls while deadlines and execution time
     for (const label of ['Request deadline \\(s\\)', 'Wall timeout \\(s\\)']) {
         assert.match(html, new RegExp(`aria-label="${label}"[^>]*value=""`));
     }
-    assert.match(html, /<legend[^>]*>Workload<\/legend>(?:(?!<\/fieldset>)[\s\S])*aria-label="Simulation duration \(s\)"/);
+    assert.match(html, /<legend[^>]*>Workload<\/legend>(?:(?!Runtime declarations)[\s\S])*aria-label="Simulation duration \(s\)"/);
     assert.doesNotMatch(html, /BLIS run controls/);
     assert.match(html, /role="tooltip"/);
     assert.match(html, /Blank disables request deadlines/);
@@ -200,7 +238,7 @@ test('BLIS defaults include required controls while deadlines and execution time
 });
 
 test('AISimulate-only exposes the shared workload without a duplicate topology or BLIS controls', () => {
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate'] } }));
     for (const label of ['Distribution', 'Wall timeout (s)', 'Random seed', 'Seed', 'Hardware profile ID']) {
         assert.ok(!html.includes(`aria-label="${label}"`), label);
     }
@@ -210,7 +248,8 @@ test('AISimulate-only exposes the shared workload without a duplicate topology o
         assert.ok(html.includes(`aria-label="${label}"`), label);
     }
     assert.doesNotMatch(html, /Mean (input|output) tokens|Effective model and topology|BLIS advanced workload controls|BLIS runtime declarations/);
-    assert.match(html, /AISimulate advanced workload controls<\/summary>(?:(?!<\/details>)[\s\S])*Randomize token lengths/);
+    assert.match(html, /Workload<\/legend>(?:(?!<\/fieldset>)[\s\S])*Randomize token lengths/);
+    assert.doesNotMatch(html, /AISimulate advanced workload controls<\/summary>(?:(?!<\/details>)[\s\S])*Randomize token lengths/);
     assert.doesNotMatch(html, /aria-label="Minimum length ratio"/);
 });
 
@@ -218,7 +257,7 @@ const profiles = [{ id: 'vendor', display_name: 'Readable accelerator', accelera
 const clusterHardware = { accelerators: [{ id: 'vendor', models: ['Chip PCIe'], gpuCount: 8 }], gpuNodes: 1 };
 
 test('cluster prefilling maps hardware identity and observed node capacity without guessing heterogeneity', () => {
-    assert.deepEqual(clusterEstimateHardware(clusterHardware, profiles), { profile_id: 'vendor', model: 'Chip PCIe', nodes: 1, devices_per_node: 8 });
+    assert.deepEqual(clusterEstimateHardware(clusterHardware, profiles), { profile_id: 'vendor', model: 'chip pcie', nodes: 1, devices_per_node: 8 });
     const multiNode = { ...clusterHardware, gpuNodes: 2, nodeSummaries: [{ gpuByProfile: { vendor: 4 } }, { gpuByProfile: { vendor: 4 } }] };
     assert.equal(clusterEstimateHardware(multiNode, profiles).devices_per_node, 4);
     assert.equal(clusterEstimateHardware(multiNode, profiles).nodes, 2);
@@ -258,12 +297,12 @@ test('only BLIS receives the version of its unique or selected managed profile',
 
 test('cluster prefilling distinguishes a device model from architecture labels', () => {
     const hardware = { ...clusterHardware, accelerators: [{ id: 'vendor', models: ['Chip PCIe', 'architecture'], gpuCount: 8 }] };
-    assert.equal(clusterEstimateHardware(hardware, profiles).model, 'Chip PCIe');
+    assert.equal(clusterEstimateHardware(hardware, profiles).model, 'chip pcie');
     const html = renderToStaticMarkup(createElement(EstimateTools, {
         context: { ...context, hardware: { profile_id: '', model: '', nodes: '', devices_per_node: '' } },
         clusterHardware: hardware, hardwareProfiles: profiles,
     }));
-    assert.match(html, /<option[^>]*selected=""[^>]*>Readable accelerator \/ Chip PCIe<\/option>/);
+    assert.match(html, /<option[^>]*selected=""[^>]*>Readable accelerator \/ chip pcie<\/option>/);
     assert.match(html, /aria-label="Card count"[^>]*value="8"/);
     assert.doesNotMatch(html, /aria-label="Nodes"|aria-label="Devices per node"/);
 });
@@ -297,12 +336,50 @@ test('BLIS prefills only required confirmed engine settings and preserves declar
     assert.deepEqual(requests.aisimulate.configuration.engine_settings, {});
 });
 
-test('hardware options are profile-driven and include observed and custom models', () => {
-    const options = estimateHardwareOptions(profiles, clusterHardware, { profile_id: 'vendor', model: 'Custom model' });
-    assert.ok(options.some(item => item.model === 'chip pcie' && item.label === 'Readable accelerator / chip pcie'));
-    assert.ok(options.some(item => item.model === 'Chip PCIe'));
+test('hardware options are profile-driven, canonicalized, and deduplicated across sources and casing', () => {
+    const options = estimateHardwareOptions(profiles, {
+        accelerators: [{ id: 'vendor', models: ['Chip PCIe', 'CHIP PCIE', 'ExtraChip', 'extrachip'] }],
+    }, { profile_id: 'vendor', model: 'Custom model' });
+    assert.deepEqual(
+        options.filter(item => item.model.toLowerCase() === 'chip pcie'),
+        [{ profile_id: 'vendor', model: 'chip pcie', label: 'Readable accelerator / chip pcie' }],
+    );
+    assert.deepEqual(
+        options.filter(item => item.model.toLowerCase() === 'extrachip'),
+        [{ profile_id: 'vendor', model: 'ExtraChip', label: 'Readable accelerator / ExtraChip' }],
+    );
     assert.ok(options.some(item => item.model === 'Custom model'));
     assert.deepEqual(estimateHardwareOptions([], clusterHardware), []);
+});
+
+test('native BLIS length distributions are projected only for a BLIS-only estimate', () => {
+    const input = { type: 'gaussian', params: { mean: 128, std_dev: 12, min: 96, max: 160 } };
+    const output = { type: 'empirical', params: { 8: 1, 32: 3 } };
+    const nativeDraft = {
+        ...draft, inputLengthType: 'gaussian', inputLengthParams: { ...input.params, mean: '128' },
+        outputLengthType: 'empirical', outputLengthParams: { bins: [{ tokens: '8', weight: 1 }, { tokens: 32, weight: '3' }] },
+    };
+    const blisWorkload = values => buildEstimateRequests(context, { tools: ['blis'] }, values).blis.workload;
+    const single = blisWorkload(nativeDraft);
+    assert.equal(single.distribution, 'blis_native');
+    assert.deepEqual(single.blis_input_distribution, input);
+    assert.deepEqual(single.blis_output_distribution, output);
+    assert.equal(single.prefix_tokens, 0);
+    const mixed = blisWorkload({ ...nativeDraft, outputLengthType: 'constant' });
+    assert.deepEqual(mixed.blis_output_distribution, { type: 'constant', params: { value: Number(draft.outputTokens) } });
+    assert.deepEqual(blisWorkload({ ...nativeDraft, inputLengthType: 'exponential', inputLengthParams: { mean: '128', min: '', max: '' } }).blis_input_distribution,
+        { type: 'exponential', params: { mean: 128 } });
+    assert.throws(() => blisWorkload({ ...nativeDraft, outputLengthParams: { bins: [{ tokens: 8, weight: 1 }, { tokens: '8', weight: 2 }] } }), /distinct positive whole token counts/);
+    const dual = buildEstimateRequests(context, { tools: ['aisimulate', 'blis'] }, nativeDraft);
+    assert.equal(dual.blis.workload.distribution, 'constant');
+    assert.deepEqual(dual.blis.workload, dual.aisimulate.workload);
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['blis'] } }));
+    for (const side of ['Input', 'Output']) {
+        assert.match(html, new RegExp(`aria-label="${side} length distribution"[^>]*><option value="constant" selected="">Fixed`));
+        assert.match(html, new RegExp(`aria-label="${side} tokens"`));
+    }
+    assert.match(html, /<option value="gaussian">Gaussian<\/option>/);
+    assert.doesNotMatch(html, /length distribution \(JSON\)|Randomize token lengths/);
 });
 
 test('dual selection uses native AISimulate inputs and preserves BLIS declarations', () => {
@@ -331,14 +408,13 @@ test('dual selection uses native AISimulate inputs and preserves BLIS declaratio
     assert.equal(html.match(/aria-label="Simulation duration \(s\)"/g)?.length, 1);
     assert.doesNotMatch(html, /aria-label="(?:Virtual time limit \(s\)|Random seed)"/);
     assert.doesNotMatch(html, /AISimulate hardware system ID/);
-    assert.match(html, /<input[^>]*type="checkbox"[^>]*disabled=""[^>]*aria-describedby="[^"]*random-length-note"[^>]*\/><span>Randomize token lengths<\/span>/);
-    assert.match(html, /Requires AISimulate-only selection\./);
-    assert.doesNotMatch(html, /aria-label="Minimum length ratio"/);
-    assert.match(html, /lg:grid-cols-2[^>]*aria-live="polite"/);
+    assert.doesNotMatch(html, /Randomize token lengths|aria-label="(?:Minimum length ratio|(?:Input|Output) length distribution)"/);
+    assert.match(html, /aria-live="polite"[^>]*><div[^>]*lg:grid-cols-2/);
     for (const label of ['Input tokens', 'Output tokens', 'Load target', 'Requests']) {
         assert.equal(html.split(`aria-label="${label}"`).length - 1, 1, label);
     }
     assert.doesNotMatch(html, /AISimulate runtime declarations/);
+    assert.doesNotMatch(html, /AISimulate routing policy/);
     assert.match(html, /Runtime declarations/);
     for (const tool of ['BLIS', 'AISimulate']) {
         assert.ok(html.includes(`aria-label="${tool} engine settings (JSON)"`));
@@ -444,18 +520,27 @@ test('both tools receive the same concurrency and request count, with BLIS contr
     assert.throws(() => buildEstimateRequests(nativeContext, selection, { ...scenario, horizon: '' }), /Simulation duration must be greater than zero/);
 });
 
-test('missing BLIS runtime prompts installation, registration and activation for support and estimates', () => {
+test('missing BLIS runtime prompts setup for support and estimates', () => {
     const reason = { code: 'runtime_not_configured', message: 'No managed BLIS runtime is configured' };
     for (const outcome of [{ support: { reason } }, { result: { status: 'unavailable', error: reason } }]) {
         const html = renderToStaticMarkup(createElement(EstimateOutcome, { tool: 'blis', ...outcome }));
-        assert.match(html, /install and register the managed BLIS runtime/);
-        assert.match(html, /restart the backend to activate it and check support again/);
+        assert.match(html, /install the managed runtime or configure a self-built runtime/);
+        assert.doesNotMatch(html, /restart the backend/);
         assert.match(html, /Selecting vLLM does not install BLIS/);
         assert.match(html, /runtime_not_configured/);
+        assert.doesNotMatch(html, /BLIS setup method/);
     }
+    const checked = renderToStaticMarkup(createElement(EstimateOutcome, { tool: 'blis', support: { reason }, explicitSupportCheck: true }));
+    assert.match(checked, /Install a Lens-managed BLIS runtime/);
+    assert.match(checked, /Configure a self-built BLIS v4 runtime/);
+    const radioNames = [...checked.matchAll(/<input[^>]*type="radio"[^>]*name="([^"]+)"/g)].map(([, name]) => name);
+    assert.equal(radioNames.length, 2);
+    assert.equal(radioNames[0], radioNames[1]);
+    assert.doesNotMatch(checked, /BLIS executable path/);
     for (const props of [{ tool: 'aisimulate', support: { reason } }, { tool: 'blis', support: { reason: { code: 'hardware_mapping_missing', message: 'Unsupported hardware' } } }]) {
-        const html = renderToStaticMarkup(createElement(EstimateOutcome, props));
-        assert.doesNotMatch(html, /BLIS installation and activation required/);
+        const html = renderToStaticMarkup(createElement(EstimateOutcome, { ...props, explicitSupportCheck: true }));
+        assert.doesNotMatch(html, /install the managed runtime or configure a self-built runtime/);
+        assert.doesNotMatch(html, /BLIS setup method/);
     }
 });
 
@@ -482,6 +567,36 @@ test('results hide runtime labels and unknown constraints but keep metrics and p
         for (const value of ['succeeded', '12', 'ms', 'mean', 'first - arrival', 'completed', 'simulation', 'locked', 'fingerprint']) assert.ok(html.includes(value), value);
         for (const value of ['Constraints:', strategy, runtime_profile, evidence_maturity]) assert.ok(!html.includes(value), value);
     }
+});
+
+test('dual metric comparison aligns aliases and keeps TPOT distinct from token gaps', () => {
+    const metric = (name, value, formula, statistic = 'mean', unit = 'ms') => ({ name, value, statistic, unit, formula, population: 'sample', window: 'window' });
+    const html = renderToStaticMarkup(createElement(EstimateMetricComparison, {
+        tools: ['aisimulate', 'blis'],
+        results: [
+            { tool: 'aisimulate', metrics: [metric('ttft_ms', 12, 'mean_ttft_ms'), metric('itl_p95_ms', 8, 'p95_itl_ms', 'p95'), metric('tpot_p95_ms', 9, 'p95_tpot_ms', 'p95')] },
+            { tool: 'blis', metrics: [metric('ttft_mean_ms', 14, 'ttft'), metric('itl_p95_ms', 10, 'itl', 'p95')] },
+        ],
+    }));
+    const rows = html.split('</tr>');
+    assert.match(rows[0], /AISimulate.*BLIS/);
+    assert.match(rows.find(row => row.includes('>ttft_mean_ms<')), /12 ms.*14 ms/);
+    assert.match(rows.find(row => row.includes('>itl_p95_ms<')), /8 ms.*10 ms/);
+    assert.match(rows.find(row => row.includes('>tpot_p95_ms<')), /9 ms.*Not reported/);
+});
+
+test('dual comparison shows BLIS Result v1 per-request legacy ITL under TPOT', () => {
+    const metric = { name: 'itl_p90_ms', value: 10, unit: 'ms', statistic: 'p90', formula: 'tpot_excl_first', population: 'per_request', window: 'window' };
+    const html = renderToStaticMarkup(createElement(EstimateMetricComparison, {
+        tools: ['aisimulate', 'blis'],
+        results: [
+            { tool: 'aisimulate', metrics: [{ ...metric, name: 'tpot_p90_ms', value: 9 }] },
+            { tool: 'blis', metrics: [metric, { ...metric, value: 6, population: 'per_token_gap' }] },
+        ],
+    }));
+    const rows = html.split('</tr>');
+    assert.match(rows.find(row => row.includes('>tpot_p90_ms<')), /9 ms.*10 ms.*itl_p90_ms/);
+    assert.match(rows.find(row => row.includes('>itl_p90_ms<')), /Not reported.*6 ms/);
 });
 
 test('planning overview skips telemetry and preserves cancellation', async (testContext) => {

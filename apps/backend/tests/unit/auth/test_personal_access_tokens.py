@@ -155,6 +155,7 @@ def test_routes_that_manage_credentials_are_session_only():
         ("POST", "/api/v1/model-service/tokens"),
         ("POST", "/api/v1/model-service/tokens/regenerate"),
         ("DELETE", "/api/v1/model-service/tokens/{token_id}"),
+        ("POST", "/api/v1/estimate-tools/blis/install"),
     }
 
 

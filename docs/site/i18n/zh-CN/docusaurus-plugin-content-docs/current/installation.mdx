@@ -206,23 +206,29 @@ API 和 MCP。Node 用于前端构建，不参与生产请求处理。
 
 ## 可选的 BLIS 精确估算运行时
 
-Lens 在安装、启动或处理 API 请求时不会下载或构建 BLIS。AISimulate 仍为默认工具。
+Lens 不会在启动或估算时自动下载或构建 BLIS。AISimulate 仍是默认估算工具。
+它的 `engine` 指被模拟的推理引擎：默认是 vLLM（`vllm`）；如果 AISimulate 支持所选模型和硬件组合，
+也可选择 SGLang（`sglang`）。
 旧版托管 BLIS 源码安装不会被加载或覆盖；安装已锁定的制品时，请选择新的缓存根目录。
 
-要在 POSIX 主机上安装 BLIS，请向管理员获取经过审计的二进制和完整输入树。下面记录的预编译基线
-是实验性的 `762f1605`，其二进制 SHA-256 必须为
-`c701b5577e06009157c268e19532c0d598576288c40d9f4a95ce515edc529d16`。
-推荐输入树包含 `blis-catalog` 提交
-`b5550f750cb51571498577fbdc1c68f78cda67db` 中的全部 42 个模型条目，catalog 摘要为
-`ce4886a01c27882c2481aea2f3cac13758d2fc3e3661b71b7ca25ee4dd985923`，完整输入树摘要为
-`98cf41670c054d2c98a666381dd57826862ea64a7e8e2dd611e34af9fbce2fd1`。
-原来的 24 模型输入树仍兼容，其完整输入树摘要为
-`28cc378251abb2bd6be3035bee5ac2c29c1cf42ee2e45afd57a297cfee88ee3a`。
-两套配置保留相同的二进制和 registry 锁。安装仅识别这两套已知输入锁，
-不会信任调用者自行提供的摘要。
-即使源码提交相同，摘要不同的构建也不会自动获准。
+要在 POSIX 主机上安装 BLIS，请向管理员获取经过审计的二进制和完整输入树。
+托管运行时基于实验性的 `f88ac149`，包含集群 TPOT P95 输出修复，并输出 Result v4。
+二进制 SHA-256 必须为
+`ee892182b2e9713cf77e30380ce7a77c0f8ac7a1382c9338ffc20a6177853335`，完整输入树摘要必须为
+`580dee30fea0c3aa9366341fe6ca5b5c2b7e25cf11c3e70cfbf61a6c186e5793`。
+旧 `762f1605` 缓存会保留，但此安装器不再使用。安装器不接受调用者自行提供的摘要，
+也不会自动接受其他构建。
 
-在已安装的 Lens 目录中执行：
+托管源码安装要求 POSIX 后端具备 Git、Go 1.27.2 或更新版本，并可访问 GitHub 和 Go 模块代理。
+当 **Check support** 报告 BLIS 未配置时，全局管理员可选中 **Install a Lens-managed BLIS runtime**，
+默认 **main** 对应已验证的官方快照 `a4207bed`，不会自动跟随远端最新提交。也可选择
+**Branch or commit**，输入其他官方分支，或该仓库公开分支历史中的完整 commit SHA。
+Lens 检出解析后的提交、本地编译、校验输入并运行基线，通过后才发布到托管缓存。
+网页安装成功后，Lens 自动激活运行时并重新检查支持情况，无需重启后端。
+管理员不必发布制品或配置下载地址。也可在 Lens 的 Python 环境中运行
+`python -m llm_d_lens.estimate_tools.blis.install download --ref main`，将 `main` 替换为分支名或完整 SHA 即可覆盖默认值。
+
+若使用相同的锁定制品离线安装，在已安装的 Lens 目录中执行：
 
 ```bash
 .venv/bin/python -m llm_d_lens.estimate_tools.blis.install install \
@@ -232,9 +238,9 @@ Lens 在安装、启动或处理 API 请求时不会下载或构建 BLIS。AISim
 ```
 
 安装命令校验摘要，将产物复制到私有暂存目录，真实执行已确认的八请求基线，
-验证结果后发布到 `$LENS_CACHE_DIR/estimate-tools/managed-blis-762f1605`
+验证结果后发布到 `$LENS_CACHE_DIR/estimate-tools/managed-blis-f88ac149-tpot-p95`
 （默认缓存根目录为 `~/.cache/lens`）。验证失败会清理暂存目录，已有安装不会被覆盖。
-复制的输入及安装记录属于可选缓存，不写入数据库。安装后重启后端：
+复制的输入及安装记录属于可选缓存，不写入数据库。通过命令行安装后需重启后端：
 源码用户执行 `hack/lens-local.sh restart backend`，打包安装用户通过 `lensctl.sh`
 停止并启动应用。运行时发现在进程内缓存。
 
@@ -245,6 +251,13 @@ Lens 记录可执行文件的实际摘要，若文件随后发生变化，会拒
 输出必须符合受支持的 Result schema（v1 或 v4）；`unsupported_result_schema`
 会报告收到的版本和支持的版本。可执行文件也必须支持所选配置的输入格式。
 `PATH` 和 `LENS_TEST_BLIS_*` 都不会启用产品执行。
+
+若使用管理员配置的 v4 运行时，还需将 `LENS_BLIS_INPUTS_SHA256` 设为输入目录树的摘要，
+并将 `LENS_BLIS_V4_ENGINE_VERSION` 设为该 BLIS 构建所模拟的 vLLM 版本。
+它不是 BLIS 二进制的版本，也不会修改 AISimulate 的引擎选择。此配置默认启用动态目录执行、
+预填充与解码分离（P/D）以及显式放置。设置 `LENS_BLIS_V4_VALIDATE_PD=0` 并重启后端，
+即可同时关闭这三项功能。
+
 禁用时，停止后端，取消两个显式路径，将受管运行时目录移出上述发现位置，再启动后端。
 移动文件不会自动改变正在运行的进程。
 
@@ -266,9 +279,10 @@ A100/H100 PCIe 设备；不要为了通过检查而选择 SXM 身份。设备名
 任意厂商产品标签不会自动等同于 catalog ID。
 
 配置页的 **Exact estimates** 可选择 AISimulate、BLIS 或两者。
-仅选 AISimulate 时展示原生平均 token 长度与可读的加速器选项，通过硬件 profile 在内部映射。
-BLIS 增加显式工作负载、负载目标、前缀、运行参数和运行时声明。双选时区分公共输入与
-BLIS 控件，并明确报告 AISimulate 无法表达的语义，不会丢弃设置或改写负载来强行对齐工具。
+在 **Workload** 中，仅选 BLIS 时可独立选择输入和输出的长度分布，并填写对应参数。
+两者默认均为固定长度。只要一侧使用非固定分布，就不能同时使用共享前缀。
+仅选 AISimulate 时可开启 **Randomize token lengths**，并设置最小长度比例。
+双选时使用共同的固定 token 数；切回单选后，仍可继续使用之前的长度设置。
 连接的集群信息会预填无歧义的加速器型号和已知的均匀节点容量。未知或异构容量保持为空。
 保存的输入和用户手动修改优先于后续发现结果。这些仍是声明的仿真输入，不代表资源预留，
 也不代表已匹配模拟器。引擎版本是仿真声明值，不是检测到的集群版本。选择 BLIS 且版本为空时，
@@ -290,7 +304,7 @@ BLIS 控件，并明确报告 AISimulate 无法表达的语义，不会丢弃设
 
 运行时可用不代表请求受支持，编译支持也不代表精确输入执行证据或预测准确度验证。
 安装仍只验证参考用例，而不是每个目录组合。
-P/D、搜索、容量估算、回放和合并排名均未启用。不支持的输入按工具分别报告，
+固定基线不支持 P/D 或显式放置。BLIS 仍不支持搜索、容量估算、回放和合并排名。不支持的输入按工具分别报告，
 不会回退到 AISimulate。现有 AISimulate 推荐接口及 Agentic 推荐行为保持不变。
 ## 安装独立 `llmd` CLI
 

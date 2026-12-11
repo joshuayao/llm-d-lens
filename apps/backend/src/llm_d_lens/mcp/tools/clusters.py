@@ -13,6 +13,7 @@ from ..errors import ToolError
 from ..lens_api import LensApiError
 from ..models_cache import create_volume_advice, list_volumes, volume_view
 from ..registry import tool, upstream_error
+from ..server import server_info
 
 _ACTIVE_DEPLOYMENT = {"deploying", "ready", "rolling_back"}
 
@@ -87,7 +88,7 @@ async def _list_one(ctx: ToolContext, item: dict[str, Any]) -> dict[str, Any]:
 async def list_clusters(ctx: ToolContext, args: _NoArgs) -> dict[str, Any]:
     data = await ctx.api.request("GET", "/cluster/clusters")
     clusters = await asyncio.gather(*(_list_one(ctx, item) for item in data.get("items") or []))
-    return {"clusters": list(clusters), "profiles": sorted(ctx.scopes)}
+    return {"clusters": list(clusters), "profiles": sorted(ctx.scopes), "server": server_info(ctx.scopes)}
 
 
 async def _usage(ctx: ToolContext, cluster_id: str, summary: dict[str, Any]) -> dict[str, Any]:

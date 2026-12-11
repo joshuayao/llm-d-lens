@@ -377,6 +377,8 @@ import TabItem from '@theme/TabItem';
 
 扫描一个已就绪的 Lens 存储卷，查找 `<path>/hub/models--*` 下的模型文件，然后为任何已发现的模型自动注册 Model Cache 条目。请求会立即返回；请轮询状态端点获取进度和每个节点的结果。如果已有扫描正在运行，再次请求会返回相同的运行状态，而不会启动重复扫描。完成后的结果会在内存中保留五分钟。
 
+扫描也会核对已跟踪的条目。在共享的 NFS 卷上，文件已消失的 `ready` 条目会被标记为 `failed`，而陈旧的 `failed` 条目若在后续扫描中重新出现文件，会恢复为 `ready`。在 `local-disk` 卷上，只有当所有声明该条目的节点都扫描成功且都没有这些文件时，陈旧条目才会被标记为 `failed`；`local-disk` 条目不会被扫描自动修复（自愈）。
+
 <Tabs>
   <TabItem value="rest-api" label="REST API">
     **`POST /api/v1/storage/volumes/{volume_id}/scan-models`**

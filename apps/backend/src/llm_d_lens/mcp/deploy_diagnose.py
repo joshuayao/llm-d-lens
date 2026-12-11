@@ -52,6 +52,11 @@ LOG_RULES = (
 )
 EVENT_UNSCHEDULABLE = re.compile(r"FailedScheduling|Insufficient|didn't match Pod's node affinity|Unschedulable", re.I)
 EVENT_READINESS = re.compile(r"Readiness probe failed", re.I)
+EVENT_WARNING = re.compile(
+    r"\bWarning\b|FailedMount|FailedAttachVolume|FailedCreate|FailedKillPod|BackOff|ResourceClaim|Unhealthy|Evicted|FailedPull|ErrImage",
+    re.I,
+)
+MAX_WARNING_EVENTS = 8
 
 
 def _finding(code: str, severity: str, title: str, evidence: list[str], fix: str) -> dict[str, Any]:
@@ -92,9 +97,23 @@ async def _pod_logs(ctx: ToolContext, execution_id: str, pod: dict[str, Any]) ->
     return "\n".join(texts)
 
 
-def _excerpt(text: str, pattern: re.Pattern[str]) -> list[str]:
+def _excerpt(text: str, pattern: re.Pattern[str], limit: int = EXCERPT_LINES) -> list[str]:
     lines = [line.strip()[:EXCERPT_CHARS] for line in text.splitlines() if pattern.search(line)]
-    return lines[-EXCERPT_LINES:]
+    return lines[-limit:]
+
+
+async def recent_warning_events(ctx: ToolContext, ref: DeploymentRef, limit: int = MAX_WARNING_EVENTS) -> list[str]:
+    """Return recent scheduling or warning Kubernetes event lines for a deployment."""
+    events = await _events_text(ctx, ref)
+    if not events:
+        return []
+    combined: list[str] = []
+    seen: set[str] = set()
+    for line in _excerpt(events, EVENT_UNSCHEDULABLE, limit=limit) + _excerpt(events, EVENT_WARNING, limit=limit):
+        if line not in seen:
+            seen.add(line)
+            combined.append(line)
+    return combined[-limit:]
 
 
 def _pod_findings(pod: dict[str, Any], status: str, events: str) -> list[dict[str, Any]]:
@@ -196,8 +215,27 @@ async def diagnose(ctx: ToolContext, ref: DeploymentRef, view: dict[str, Any]) -
 
     for pod in pods:
         findings.extend(_pod_findings(pod, status, events))
+    scheduler_lines: list[str] = []
     if events and EVENT_UNSCHEDULABLE.search(events):
-        untrusted.append({"source": "scheduler_events", "lines": _excerpt(events, EVENT_UNSCHEDULABLE)})
+        scheduler_lines = _excerpt(events, EVENT_UNSCHEDULABLE)
+        untrusted.append({"source": "scheduler_events", "lines": scheduler_lines})
+    if events and EVENT_WARNING.search(events):
+        seen = set(scheduler_lines)
+        warning_lines = [line for line in _excerpt(events, EVENT_WARNING, limit=MAX_WARNING_EVENTS) if line not in seen]
+        if warning_lines:
+            untrusted.append({"source": "warning_events", "lines": warning_lines})
+            if (status != "ready" or any(not p["ready"] for p in pods)) and not any(
+                f["severity"] != "info" for f in findings
+            ):
+                findings.append(
+                    _finding(
+                        "warning_events",
+                        "warning",
+                        "Kubernetes reported warning events for this deployment.",
+                        ["recent namespace warning events are attached under untrusted_text"],
+                        "Inspect warning_events under untrusted_text for mount, image, DRA or scheduling errors.",
+                    )
+                )
 
     unhealthy = [p for p in pods if not p["ready"] and p["phase"] != "Pending"][:MAX_LOG_PODS]
     for pod in unhealthy:

@@ -3,10 +3,12 @@
 import asyncio
 
 from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
 
 from llm_d_lens.auth.access import current_principal, resource_readable
 from llm_d_lens.core.exceptions import ForbiddenError
 
+from .blis import install
 from .models import (
     BatchResult,
     EstimateRequest,
@@ -15,9 +17,14 @@ from .models import (
     RecommendationResult,
     ToolSupport,
 )
-from .service import default_estimator
+from .service import activate_managed_blis, default_estimator
 
 router = APIRouter(prefix="/api/v1/estimate-tools", tags=["estimate-tools"])
+_managed_install_lock = asyncio.Lock()
+
+
+class ManagedBlisInstallRequest(BaseModel):
+    source_ref: str = Field(default="main", min_length=1, max_length=200)
 
 
 async def _connected(request: Request, operation):
@@ -59,6 +66,31 @@ async def _connected(request: Request, operation):
 )
 async def discover_endpoint() -> list[ToolSupport]:
     return default_estimator().discover()
+
+
+@router.post(
+    "/blis/install",
+    response_model=ToolSupport,
+    operation_id="install_managed_blis",
+    summary="Build and install the selected official BLIS source revision.",
+    description="Global administrators only. Select validated main, a branch, or a full commit SHA.",
+)
+async def install_managed_blis_endpoint(request: Request, payload: ManagedBlisInstallRequest) -> ToolSupport:
+    if not current_principal(request).is_global_admin():
+        raise ForbiddenError("Only a global administrator can install managed BLIS")
+    if _managed_install_lock.locked():
+        raise HTTPException(status_code=409, detail="Managed BLIS installation is already in progress")
+    async with _managed_install_lock:
+        try:
+            profile = await install.install_from_source(payload.source_ref)
+        except install.PrerequisiteError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except OSError as error:
+            raise HTTPException(status_code=500, detail="Could not write the managed BLIS installation") from error
+        activate_managed_blis(profile)
+    return install.service.availability(profile)
 
 
 @router.post(

@@ -1341,3 +1341,106 @@ test('kubeconfig staging and direct mount messages clarify container-internal pa
     /Direct kubeconfig mount configured \(.* -> container path \/etc\/lens\/kube\/config:ro\)/,
   );
 });
+
+test('silent install runs BLIS setup by default and honors --no-blis and --blis-ref', t => {
+  const root = makeTempDir(t, 'lens-docker-blis-');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+
+  const badRef = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--silent', '--blis-ref', 'bad ref!'],
+    { encoding: 'utf8', env },
+  );
+  assert.notEqual(badRef.status, 0);
+  assert.match(badRef.stderr, /--blis-ref/);
+
+  const defaultDir = join(root, 'lens-blis-default');
+  const defaultInstall = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--silent',
+      '--no-start',
+      '--no-https',
+      '--install-dir', defaultDir,
+      '--pull', 'never',
+      '--blis-ref', 'main',
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(defaultInstall.status, 0, `${defaultInstall.stdout}\n${defaultInstall.stderr}`);
+  const defaultCalls = readFileSync(dockerLog, 'utf8');
+  assert.match(defaultCalls, /-m llm_d_lens\.estimate_tools\.blis\.install check/);
+
+  writeFileSync(dockerLog, '');
+  const skipDir = join(root, 'lens-blis-skip');
+  const skipInstall = spawnSync(
+    'bash',
+    [
+      INSTALLER_PATH,
+      '--silent',
+      '--no-start',
+      '--no-https',
+      '--no-blis',
+      '--install-dir', skipDir,
+      '--pull', 'never',
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(skipInstall.status, 0, `${skipInstall.stdout}\n${skipInstall.stderr}`);
+  const skipCalls = readFileSync(dockerLog, 'utf8');
+  assert.equal(skipCalls.includes('llm_d_lens.estimate_tools.blis.install'), false);
+});
+
+test('failed install rolls back partial files and --clean removes a prior partial install', t => {
+  const root = makeTempDir(t, 'lens-docker-clean-');
+  const dockerLog = join(root, 'docker.log');
+  const binDir = createMockBin(root, { dockerLogPath: dockerLog });
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+
+  // Simulate a prior failed install leaving .env, lensctl, and .lens-install.json behind.
+  const partialDir = join(root, 'lens-partial');
+  mkdirSync(partialDir);
+  writeFileSync(join(partialDir, '.env'), 'APP_PORT=3000\n');
+  writeFileSync(join(partialDir, 'lensctl'), '#!/usr/bin/env bash\nexit 1\n');
+  chmodSync(join(partialDir, 'lensctl'), 0o755);
+  writeFileSync(join(partialDir, '.lens-install.json'), '{"mode":"default"}\n');
+
+  const blocked = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--silent', '--no-start', '--no-https', '--install-dir', partialDir, '--pull', 'never'],
+    { encoding: 'utf8', env },
+  );
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /not empty/);
+  assert.match(blocked.stdout + blocked.stderr, /--clean/);
+
+  const cleaned = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--silent', '--no-start', '--no-https', '--clean', '--install-dir', partialDir, '--pull', 'never'],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(cleaned.status, 0, `${cleaned.stdout}\n${cleaned.stderr}`);
+
+  // Simulate mid-install failure during `docker compose pull` and verify rollback removes installDir.
+  const failBinDir = join(root, 'fail-bin');
+  mkdirSync(failBinDir);
+  copyFileSync(join(binDir, 'docker'), join(failBinDir, 'docker'));
+  const failingDocker = readFileSync(join(failBinDir, 'docker'), 'utf8').replace(
+    'up|stop|restart|down|pull|build|logs)',
+    'pull) exit 1 ;;\n    up|stop|restart|down|build|logs)',
+  );
+  writeFileSync(join(failBinDir, 'docker'), failingDocker);
+  chmodSync(join(failBinDir, 'docker'), 0o755);
+
+  const rollbackDir = join(root, 'lens-rollback');
+  const failed = spawnSync(
+    'bash',
+    [INSTALLER_PATH, '--silent', '--no-start', '--no-https', '--install-dir', rollbackDir, '--pull', 'always'],
+    { encoding: 'utf8', env: { ...process.env, PATH: `${failBinDir}:${process.env.PATH}` } },
+  );
+  assert.notEqual(failed.status, 0);
+  assert.equal(existsSync(rollbackDir), false, 'failed install must roll back newly created installDir');
+});

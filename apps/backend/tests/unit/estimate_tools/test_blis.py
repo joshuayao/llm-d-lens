@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -1668,6 +1669,7 @@ def result_case(bundle_profile, tmp_path):
             ("ttft_p99_ms", 15, 8),
             ("e2e_mean_ms", 20, 8),
             ("tpot_mean_ms", 2, 8),
+            ("itl_mean_ms", 1.5, 248),
             ("request_throughput", 2, 8),
         )
     }
@@ -1757,9 +1759,15 @@ def test_result_parser_preserves_native_metric_semantics_and_provenance(result_c
     assert result.request_accounting["completed"] == payload["requests"]["completed"]
     assert result.request_accounting["dropped"] == 0
     metrics = {metric.name: metric for metric in result.metrics}
-    assert metrics["tpot_mean_ms"].formula == "tpot_excl_first"
-    assert metrics["tpot_mean_ms"].statistic == "mean"
-    assert metrics["tpot_mean_ms"].population == "per_token_gap"
+    tpot = metrics["tpot_mean_ms"]
+    assert (tpot.formula, tpot.statistic, tpot.population, tpot.value) == (
+        "tpot",
+        "mean",
+        "requests_min_2_output_tokens",
+        2,
+    )
+    itl = metrics["itl_mean_ms"]
+    assert (itl.formula, itl.statistic, itl.population, itl.value) == ("itl", "mean", "tokens", 1.5)
     assert metrics["request_throughput"].statistic == "rate"
     assert metrics["request_throughput"].unit == "requests_per_s"
     assert metrics["ttft_p99_ms"].window == "simulated:first_arrival_after_warmup:last_completion"
@@ -1870,6 +1878,15 @@ def test_result_parser_refuses_tampered_bundle(result_case, relative):
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "failed"
     assert result.error.code == "result_input_mismatch"
+
+
+def test_result_parser_does_not_echo_validation_details(result_case):
+    request, profile, directory, payload = result_case
+    private_marker = "/private/blis/operator-bundle"
+    (directory / "manifest.json").write_text(json.dumps(private_marker))
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.error.code == "result_input_mismatch"
+    assert private_marker not in result.model_dump_json()
 
 
 @pytest.mark.parametrize(
@@ -2685,6 +2702,25 @@ def test_compile_workload_no_prefix_or_deadline_has_no_hidden_defaults():
     assert spec["horizon"] == 1
 
 
+def test_compile_workload_preserves_independent_native_blis_distributions():
+    input_lengths = {"type": "gaussian", "params": {"mean": 128, "std_dev": 12, "min": 96, "max": 160}}
+    output_lengths = {"type": "empirical", "params": {"8": 1, "32": 3}}
+    workload = Workload.model_validate(
+        {
+            "distribution": "blis_native",
+            "request_rate": 2,
+            "blis_input_distribution": input_lengths,
+            "blis_output_distribution": output_lengths,
+        }
+    )
+    spec = _compile_workload(workload, RunControls(seed=42, num_requests=8, horizon_s=60))
+    assert not isinstance(spec, Problem)
+    assert spec["clients"][0]["input_distribution"] == input_lengths
+    assert spec["clients"][0]["output_distribution"] == output_lengths
+    with pytest.raises(ValidationError, match="no shared prefix"):
+        Workload.model_validate({**workload.model_dump(), "prefix_tokens": 1})
+
+
 def test_compile_native_concurrency_has_no_rate_conversion():
     spec = _compile_workload(
         Workload(distribution="constant", concurrency=3),
@@ -2801,6 +2837,35 @@ def test_support_accepts_compilable_configuration_and_workload_changes(bundle_pr
     assert result.execution_confirmed is False
 
 
+def test_explicit_catalog_family_variants(bundle_profile):
+    bundle_profile.catalog_execution = True
+    (bundle_profile.inputs / "catalog/models/fixture-model/model.yaml").write_text("name: fixture-model\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    family = "qwen3.5-397b-a17b"
+    for model_id, dtype in ((family, "bf16"), (f"{family}-fp8", "fp8"), (f"{family}-nvfp4", "bf16")):
+        directory = bundle_profile.inputs / "catalog/models" / model_id
+        directory.mkdir()
+        (directory / "model.yaml").write_text(f"name: {model_id}\n")
+        (directory / "graph.yaml").write_text(
+            f"kind: ModelGraph\nname: {model_id}\nglobal: {{weight_dtype: {dtype}}}\n"
+        )
+
+    request.model.name = family
+    request.model.precision = "bf16"
+    request.model.quantization = None
+    assert _catalog_profile(request, bundle_profile).code == "model_variant_ambiguous"
+    request.model.quantization = "awq"
+    assert _catalog_profile(request, bundle_profile).code == "model_variant_unsupported"
+    request.model.precision = "fp8"
+    request.model.quantization = "fp8_block"
+    assert _catalog_profile(request, bundle_profile).catalog_model == f"{family}-fp8"
+    request.model.name = f"{family}-nvfp4"
+    request.model.precision = request.model.quantization = None
+    resolved = _catalog_profile(request, bundle_profile)
+    assert not isinstance(resolved, Problem), resolved
+    assert resolved.catalog_model == f"{family}-nvfp4"
+
+
 def test_catalog_mapping_compiles_source_alias_without_rewriting_request(bundle_profile, tmp_path):
     bundle_profile.catalog_execution = True
     model = bundle_profile.inputs / "catalog/models/another-model"
@@ -2890,6 +2955,45 @@ def test_catalog_a100_sxm4_alias_does_not_match_pcie(bundle_profile, device):
     else:
         assert not isinstance(result, Problem), result
         assert result.catalog_hardware == "a100-sxm"
+
+
+@pytest.mark.parametrize(
+    ("device", "expected_hardware"),
+    [
+        ("NVIDIA-A100-80GB-PCIe", "a100-pcie"),
+        ("a100 pcie", "a100-pcie"),
+        ("NVIDIA A100 SXM4", "a100-sxm"),
+        ("NVIDIA H100 SXM", "h100"),
+        ("NVIDIA H200 SXM", "h200"),
+        ("NVIDIA B200", "b200"),
+    ],
+)
+def test_catalog_hardware_uses_profile_canonical_system_mapping(bundle_profile, device, expected_hardware):
+    bundle_profile.catalog_execution = True
+    bundle_profile.verified_request.hardware.profile_id = "nvidia"
+    bundle_profile.hardware_aliases = baseline_profile(
+        binary=bundle_profile.binary, inputs=bundle_profile.inputs
+    ).hardware_aliases
+    for name in ("a100-pcie", "a100-sxm", "h100", "h200", "b200"):
+        (bundle_profile.inputs / f"catalog/hardware/{name}.yaml").write_text(f"name: {name}\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.profile_id = "nvidia"
+    request.hardware.model = device
+    result = _catalog_profile(request, bundle_profile)
+    assert not isinstance(result, Problem), result
+    assert result.catalog_hardware == expected_hardware
+
+
+def test_catalog_hardware_does_not_map_pcie_to_sxm_or_generic(bundle_profile):
+    bundle_profile.catalog_execution = True
+    bundle_profile.verified_request.hardware.profile_id = "nvidia"
+    (bundle_profile.inputs / "catalog/hardware/b200.yaml").write_text("name: b200\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.profile_id = "nvidia"
+    request.hardware.model = "NVIDIA B200 PCIe"
+    result = _catalog_profile(request, bundle_profile)
+    assert isinstance(result, Problem)
+    assert result.code == "hardware_mapping_missing"
 
 
 @pytest.mark.parametrize("device", ["fixture sxm", "FIXTURE_SXM", "fixture-sxm"])
@@ -3391,6 +3495,142 @@ def test_discovery_exposes_approved_settings_but_no_host_paths(profile):
     assert result[1].approved_inputs[0].configuration == profile.verified_request.configuration
     assert str(profile.binary) not in result[1].model_dump_json()
     assert str(profile.inputs) not in result[1].model_dump_json()
+    assert result[1].runtime_profile is None
+    assert result[1].resolved_input_digest is None
+    assert not result[1].revisions
+
+
+@pytest.mark.asyncio
+async def test_public_estimate_exposes_only_safe_evidence_and_opaque_run_ids(result_case, monkeypatch, caplog):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    request, profile, bundle, payload = result_case
+    private_path = "/private/blis/operator-build"
+    private_host = "blis-node.internal.invalid"
+    private_credential = "example-secret-marker"
+    payload["frame"]["phases"]["measured"]["start"] = private_path
+    payload["reports"] = {"kernel": {"node": private_host, "diagnostic": private_credential}}
+
+    async def execute(request, profile, directory, cancelled):
+        shutil.copytree(bundle, directory)
+        (directory / "stdout.log").write_text(json.dumps(payload))
+        (directory / "stderr.log").write_text(private_credential)
+        return blis._ExecutionResult(
+            status="failed" if failed else "exited",
+            returncode=7 if failed else 0,
+            stdout_bytes=0,
+            stderr_bytes=len(private_credential),
+            stderr_tail=private_credential,
+            output_truncated=False,
+        )
+
+    monkeypatch.setattr(
+        blis,
+        "support",
+        lambda *_: blis.ToolSupport(
+            tool="blis",
+            available=True,
+            status="supported",
+            matching="matched",
+            capabilities=blis.capabilities(exact_enabled=True),
+        ),
+    )
+    monkeypatch.setattr(blis, "_execute_bundle", execute)
+    caplog.set_level(logging.INFO, logger="uvicorn.error.blis_audit")
+    run_ids = set()
+    for failed in (False, True):
+        result = (await service.estimate(request, blis_profiles=(profile,))).evaluations[0]
+        assert result.status == ("failed" if failed else "succeeded")
+        assert result.run_id and len(result.run_id) == 32
+        run_ids.add(result.run_id)
+        serialized = result.model_dump_json()
+        for private_value in (private_path, private_host, private_credential, profile.binary_digest, profile.id):
+            assert private_value not in serialized
+        assert any(
+            result.run_id in record.message and profile.binary_digest in record.message for record in caplog.records
+        )
+
+    assert len(run_ids) == 2
+    for private_value in (private_path, private_host, private_credential):
+        assert private_value not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_public_estimate_audits_timeouts_and_exceptions(result_case, monkeypatch, caplog):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    request, profile, _bundle, _payload = result_case
+    monkeypatch.setattr(
+        blis,
+        "support",
+        lambda *_: blis.ToolSupport(
+            tool="blis",
+            available=True,
+            status="supported",
+            matching="matched",
+            capabilities=blis.capabilities(exact_enabled=True),
+        ),
+    )
+
+    async def raise_timeout(request, profile, directory, cancelled):
+        raise TimeoutError("timed out")
+
+    async def raise_unexpected(request, profile, directory, cancelled):
+        raise RuntimeError("/private/blis/unexpected")
+
+    caplog.set_level(logging.INFO, logger="uvicorn.error.blis_audit")
+    for impl, expected_status, expected_code in (
+        (raise_timeout, "timed_out", "execution_timed_out"),
+        (raise_unexpected, "failed", "tool_estimate_failed"),
+    ):
+        monkeypatch.setattr(blis, "_execute_bundle", impl)
+        result = (await service.estimate(request, blis_profiles=(profile,))).evaluations[0]
+        assert result.status == expected_status
+        assert result.error and result.error.code == expected_code
+        assert result.run_id and len(result.run_id) == 32
+        assert result.runtime_profile is None
+        assert "/private/blis/unexpected" not in result.model_dump_json()
+        assert any(
+            result.run_id in record.message
+            and profile.binary_digest in record.message
+            and f"error_code={expected_code}" in record.message
+            for record in caplog.records
+        )
+
+
+@pytest.mark.asyncio
+async def test_timeout_reuses_initial_blis_profile_without_rechecking_support(result_case, monkeypatch, caplog):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    request, profile, _bundle, _payload = result_case
+    swapped = profile.model_copy(update={"binary_digest": "f" * 64})
+    estimator = service.EstimateService(blis_profiles=(profile,))
+    support_calls = 0
+
+    def fake_support(*_):
+        nonlocal support_calls
+        support_calls += 1
+        return blis.ToolSupport(
+            tool="blis",
+            available=True,
+            status="supported",
+            matching="matched",
+            capabilities=blis.capabilities(exact_enabled=True),
+        )
+
+    async def swap_and_timeout(req, prof, directory, cancelled):
+        estimator.profiles = (swapped,)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(blis, "support", fake_support)
+    monkeypatch.setattr(blis, "_execute_bundle", swap_and_timeout)
+    caplog.set_level(logging.INFO, logger="uvicorn.error.blis_audit")
+
+    result = (await estimator.estimate(request)).evaluations[0]
+    assert result.status == "timed_out"
+    assert support_calls == 1
+    assert any(result.run_id in record.message and profile.binary_digest in record.message for record in caplog.records)
+    assert swapped.binary_digest not in caplog.text
 
 
 def test_multiple_profiles_require_explicit_selection(profile):

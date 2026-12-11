@@ -286,6 +286,33 @@ def sweep_stub(monkeypatch, *, used_gpus=4, topology=None, status="feasible", **
     return captured
 
 
+def test_replay_applies_virtual_time_cutoff_to_partial_report(monkeypatch):
+    captured = replay_stub(
+        monkeypatch,
+        num_requests=1,
+        completed_requests=0,
+        duration_ms=0,
+        num_ttft_samples=0,
+        num_tpot_samples=0,
+        output_throughput_tok_s=0,
+    )
+    result = service.estimate_sync(
+        estimate_request(
+            model_name="example/model",
+            scenario="inference_scheduling",
+            gpu_count=1,
+            num_requests=4,
+            max_virtual_time_s=0.001,
+        )
+    )
+    assert captured[0].workload["max_sim_time_ms"] == 1.0
+    assert result["replay_metrics"]["num_requests"] == 1
+    assert result["replay_metrics"]["completed_requests"] == 0
+    assert result["ttft_ms"] is None
+    assert result["tpot_ms"] is None
+    assert result["throughput_tokens_per_sec"] is None
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -310,12 +337,38 @@ def test_dual_tool_search_pins_aggregated_grid(monkeypatch):
     assert response.configs == []
     assert response.search_complete
     assert captured[0].search_space.deployment_mode == ["agg"]
+    assert captured[0].goal.sla.itl_ms == 30
     assert [(shape["tp"], shape["replicas"]) for shape in captured[0].search_space.parallel_configs] == [
         (1, 1),
         (1, 2),
         (2, 1),
         (2, 2),
     ]
+
+
+def test_recommend_capacity_uses_native_e2e_and_discrete_load_domain(monkeypatch):
+    captured = sweep_stub(
+        monkeypatch,
+        used_gpus=2,
+        topology={"deployment_mode": "agg", "tp": 2, "replicas": 1, "traffic_load": 64},
+        mean_e2e_latency_ms=200,
+        num_e2e_latency_samples=128,
+    )
+    request = service.AICRequest(model_name="model", aic_system_name="system")
+    response = service.search_sync(
+        request,
+        search_space={"deployment_mode": ["agg"], "parallel_configs": [{"tp": 2}]},
+        load_domain=("concurrency", [32, 64]),
+        e2e_target_ms=250,
+    )
+    (config,) = captured
+    assert config.goal.sla.e2e_ms == 250
+    assert config.goal.sla.ttft_ms is config.goal.sla.itl_ms is None
+    assert config.workload.load_search_field == "concurrency"
+    assert config.workload.load_choices == [32, 64]
+    assert config.workload.request_count == 128
+    assert response.configs[0]["load"] == 64
+    assert response.configs[0]["e2e_ms"] == 200
 
 
 def test_recommend_preserves_pd_worker_allocation(monkeypatch):
@@ -496,21 +549,6 @@ def test_estimate_rejects_zero_latency_samples(monkeypatch):
                 decode_replicas=1,
             )
         )
-
-
-def test_time_limited_replay_allows_missing_latency_samples(monkeypatch):
-    replay_stub(monkeypatch, completed_requests=0, num_ttft_samples=0, num_tpot_samples=0)
-    result = service.estimate_sync(
-        estimate_request(
-            scenario="inference_scheduling",
-            model_name="example/model",
-            gpu_count=1,
-            max_virtual_time_s=5,
-        )
-    )
-
-    assert result["ttft_ms"] is None
-    assert result["tpot_ms"] is None
 
 
 def test_estimate_without_targets_replays_disaggregation(monkeypatch):

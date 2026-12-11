@@ -1033,7 +1033,8 @@ The Configuration page's **Exact estimates** panel uses the tool-neutral API
 below. It does not replace the legacy AISimulate recommendation flow.
 
 The accelerator and observed node capacity are prefilled when the cluster reports
-an unambiguous device model and homogeneous node capacity. Architecture labels do
+an unambiguous device model and homogeneous node capacity. The Accelerator selector
+sets both the hardware profile and the device model. Architecture labels do
 not prevent selecting a uniquely profile-matched device model. Saved nonempty
 hardware declarations and manual edits are preserved; ambiguous fields remain blank.
 
@@ -1048,21 +1049,10 @@ Switching to an accelerator without matching cluster capacity preserves the
 displayed count as an editable custom declaration rather than leaving it blank.
 Capacity matching recognizes canonical system aliases through the selected hardware
 profile in every tool mode; PCIe and SXM remain distinct, and request model names are preserved.
-The form lets AISimulate infer its hardware system from the selected accelerator and device model.
-
-Under **Runtime declarations**, select `precision` and `quantization` from the
-dropdowns. **Default (no override)** leaves the field unspecified. BLIS uses
-the selected catalog model; AISimulate uses its native dtype settings unless
-you supply explicit engine settings. The estimate does not convert model weights.
-Select the shared **Engine** next to **Accelerator**. When no engine is
-declared, it defaults to vLLM. SGLang support depends on the selected runtime.
-The form does not ask for an engine version: BLIS uses the managed runtime
-profile's version, and AISimulate uses its default for the selected hardware
-and engine. The two estimates may model different engine versions.
 
 The **Runtime declarations** panel keeps per-role TP, PP, DP and replicas in
-vLLM replay requests. AISimulate and BLIS retain separate advanced engine
-settings. Both receive the declared shared prefix and input
+vLLM replay requests and provides separate engine settings and version fields
+for AISimulate and BLIS. Both receive the declared shared prefix and input
 length convention. Running an estimate does not change the saved deployment.
 Selecting both tools submits separate requests with the same shared workload
 and retains each result independently. Direct and saved-configuration APIs remain strict;
@@ -1078,16 +1068,23 @@ Result cards do not show strategy, runtime profile, or evidence maturity labels.
 aborts outstanding requests without discarding completed results.
 
 The shared scenario starts with fixed lengths of 4000 input and 1000 output
-tokens, 100 requests, and a load target of 1 request per second. These fields
-stay visible even when only one tool is selected. AISimulate-only estimates
+tokens, 100 requests, and a load target of 1 request per second. AISimulate-only estimates
 can use `workload.distribution: native_random` and a `random_range_ratio`
 strictly between 0 and 1. The simulator samples input and output lengths from
 the rounded-down ratio times the declared length through the declared length,
 inclusive. The input length after sampling must leave room for the shared
-prefix and at least one suffix token. Request rate and concurrency are mutually
-exclusive. **Simulation duration (s)** is shared by both tools and defaults to
-300 seconds in the form. Both requests use seed 42 without a seed input.
-These are form defaults, not API defaults or measured traffic. Results sit side by side on wide screens;
+prefix and at least one suffix token. BLIS-only estimates with a managed catalog
+runtime can use `workload.distribution: blis_native` with independent
+`blis_input_distribution` and `blis_output_distribution` declarations. Each
+takes a `type` and numeric `params`: `constant` (`value`), `gaussian` (`mean`,
+`std_dev`, `min`, `max`), `exponential` (`mean`, optional `min`, `max`),
+`lognormal` (`mu`, `sigma`, optional `min`, `max`), `pareto_lognormal` (`alpha`,
+`xm`, `mu`, `sigma`, `mix_weight`), or `empirical` (token counts mapped to
+positive weights). Shared prefixes are not supported in this mode. Comparisons
+with both tools still use fixed lengths. Request rate and concurrency are mutually
+exclusive. The seed defaults to 42 in the UI and is sent to both tools.
+The simulated duration (300 seconds) is sent to both tools. These are editable UI defaults, not
+API defaults or measured traffic. Results sit side by side on wide screens;
 expand **Submitted scenario** to inspect what each tool received. Similar metric
 names do not imply identical measurement windows or populations. BLIS managed
 router settings apply only to BLIS.
@@ -1109,7 +1106,8 @@ overrides are `gemm_dtype`, `moe_dtype`, `fmha_dtype`, `kv_cache_dtype`, and
 `fp8` or `int4_wo`. It does not declare the MoE or KV cache format. GPU counts
 include TP × PP × DP × prefill context size × replicas for each role. `configuration.engine_version`
 is passed to the native runtime, and `router_settings: {"policy": "round_robin"}`
-declares the runner's fixed placement policy. Other router policies remain
+declares the runner's fixed placement policy. The Exact Estimates form uses this
+native default without a routing selector. Other router policies remain
 unsupported. These settings apply to fixed estimates, not recommendation searches.
 
 For P/D, put common settings at the top level of `engine_settings` and use
@@ -1174,10 +1172,18 @@ Saving a configuration automatically retains the declared estimator model,
 hardware and inference settings, without a separate opt-in checkbox. Workload
 token lengths, load targets, run controls and estimate results are not saved.
 
-If Check support reports `runtime_not_configured` for BLIS, the result prompts
-an administrator to install and register the managed runtime, restart the backend
-to activate it, and check support again. Selecting vLLM does not install BLIS;
-support checks never install or activate runtimes automatically.
+If **Check support** reports `runtime_not_configured` for BLIS, choose one setup method:
+
+- **Install a Lens-managed BLIS runtime** lets a global administrator select the
+  validated `main` snapshot, another official branch, or a full commit SHA. Lens
+  builds and verifies the resolved commit on the backend before installation.
+  This option needs no administrator-published bundle or browser-supplied paths.
+- **Configure a self-built BLIS v4 runtime** drafts backend environment variables
+  from the backend-visible paths, input tree digest, and simulated vLLM version.
+
+After a successful managed installation from the page, Lens activates the runtime
+and automatically checks support again. For a self-built runtime, restart the
+backend after applying the generated environment, then check support again.
 
 Support checks establish input mappings and known constraints, not successful
 native execution. If AISimulate reports missing measured performance data for the
@@ -1211,17 +1217,40 @@ is retained only in backend logs, not exposed in API results.
     manifest model, topology and runtime arguments; declared hardware and version
     remain assumptions, not cluster measurements.
 
-    `RecommendationRequest` defaults to both tools and requires aggregated
-    topology, constant token lengths, one explicit QPS or concurrency target,
-    and a `space` with `mode: "find_configuration"`, `tensor_parallel` and
-    `replicas` grids. Supply a BLIS `objective` and a `budget` with at least two
+    `RecommendationRequest` uses both tools and constant token lengths.
+    Supply an `objective` for BLIS and a `budget` with at least two
     `max_evaluations`, two `parallelism` slots and `wall_duration_s`. The service
     caps attempts at 256 and splits them between the tools, giving BLIS any odd
     attempt. AISimulate uses one slot; BLIS uses up to four of the remaining slots.
-    `configuration` (apart from the engine name), `run` (apart from the overall
-    wall timeout), and metric constraints are BLIS-specific. AISimulate searches
-    the requested grid without guaranteeing exhaustive coverage and uses `aisimulate_ttft_target_ms`
-    and `aisimulate_tpot_target_ms` mean limits (defaults: 2000 and 30 ms).
+    AISimulate supports two search modes:
+
+    - `find_configuration`: set one workload QPS or concurrency target. Use
+      `tensor_parallel` and `replicas` for a shared grid, or `space.role_grids`
+      for role-specific axes: `tp`, `pp`, `dp`, `replicas`, and `expert_parallel`.
+      Use `colocated` for aggregated serving or `prefill` and `decode` for P/D.
+      Role axes override the shared grid; unspecified axes keep the role's
+      configured values. The native runtime decides which shapes are feasible.
+      The pinned AISimulate real-silicon search limits PP to 1; a PP value above
+      1 is expressible in the request but does not produce a candidate there.
+    - `find_capacity`: fix `configuration.roles` and supply exactly one grid,
+      `space.request_rates` or `space.concurrencies`. No separate workload load
+      is needed. The result reports the highest feasible load actually tested,
+      as `tested_request_rate` or `tested_concurrency`, not a capacity guarantee.
+
+    AISimulate uses `aisimulate_ttft_target_ms` and `aisimulate_tpot_target_ms`
+    (default means: 2000 and 30 ms) during the native search. Alternatively,
+    set `aisimulate_e2e_target_ms` for a mean end-to-end latency limit, without
+    specifying either of those two fields. Coverage is bounded, not exhaustive.
+
+    `configuration.engine_version`, vLLM `model.precision` or
+    `model.quantization`, and component settings such as `gemm_dtype` and
+    `kv_cache_dtype` are fixed inputs, not search axes. Scheduler settings such
+    as `max_num_seqs`, `max_num_batched_tokens`, and `gpu_memory_utilization`
+    can be set globally and overridden under `engine_settings.prefill` or
+    `engine_settings.decode`. BLIS recommendation still requires the original
+    aggregated TP/replica grid without PP, DP, or EP; other searches return a
+    separate BLIS `unsupported` result. Generic metric constraints and replay
+    run controls, apart from the overall wall timeout, remain BLIS-specific.
 
     Each candidate lists `generated_by` and separate tool `evaluations`. Only
     matching effective configurations merge; the same TP and replicas with a
@@ -1270,8 +1299,15 @@ The managed runtime accepts aggregated exact requests through locked catalog and
 compiler checks, rather than requiring equality with the installation baseline.
 Models resolve by catalog ID or the exact source repository declared in
 `model.yaml` (case-insensitive, without dropping repository owners). Explicit
-precision/quantization must agree with the catalog graph/configuration; omitted
-values use that catalog form, not a conversion. Hardware and fabric resolve by
+precision/quantization for a concrete model must agree with its catalog form.
+For registered model families, they can instead select a unique installed variant;
+ambiguous combinations require a concrete catalog ID. No weights are converted.
+Discovery returns the registered installed combinations in `model_variants`.
+Exact Estimates sends the current model and shared precision and quantization
+selections unchanged to each selected tool. Check Support reports each tool's
+compatibility and reason independently. A successful BLIS result shows the
+resolved catalog model ID.
+Hardware and fabric resolve by
 catalog ID (case-insensitive; underscores normalize to hyphens), within the
 runtime's hardware profile. Missing or ambiguous mappings are refused. For
 example, `h100` describes SXM hardware; the locked catalog has no `h100_pcie`
@@ -1286,16 +1322,17 @@ sets remain server-owned; the native kernel performs final construction,
 coefficient and memory checks during bounded execution. A successful support
 check does not guarantee execution, full workload completion or SLO satisfaction.
 `approved_inputs` records reference configurations, not an exhaustive catalog
-whitelist. A matching request with an available runtime and exact execution
-enabled is `supported` even without prior execution evidence.
-`execution_confirmed` is true only for the exact recorded baseline;
+whitelist. `execution_confirmed` is true only for the exact recorded baseline;
 other accepted requests remain unconfirmed until their own execution result.
 Results retain the declared configuration fingerprint and resolved catalog
 model/hardware/fabric plus native coefficient provenance. Artifact digests remain
 locked, and no request installs a runtime or modifies its catalog.
 
-BLIS P/D, search, capacity, replay and merged rankings remain unsupported. Independent exact
-Agentic evidence does not change recommendation scoring or authorize deployment.
+The managed BLIS baseline does not support P/D or explicit placement. Both are
+enabled by default for operator-configured v4 profiles, subject to runtime and
+request validation. BLIS search, capacity, replay and merged rankings remain
+unsupported. Independent exact Agentic evidence does not change recommendation
+scoring or authorize deployment.
 
 ### Search or size an AISimulate workload
 
@@ -1399,11 +1436,21 @@ AISimulate recommendations, including replica counts outside the ordinary candid
     The response includes `execution_mode: "engine_replay"`, `mode`, topology fields,
     mean `ttft_ms` and `tpot_ms`, and completed output tokens per simulated second
     as `throughput_tokens_per_sec`. `replay_metrics` includes completion/sample counts
-    and `duration_ms`. Incomplete or invalid replay reports fail without analytical
-    fallback. Estimates do not prove SLO compliance or real-world accuracy.
+    and `duration_ms`. Invalid reports fail without analytical fallback. A virtual-time
+    cutoff can return a partial report rather than requiring every request to finish.
+    Estimates do not prove SLO compliance or real-world accuracy.
     The shared Python estimate uses runtime profile `aisimulate-engine-replay-v1`,
-    accepts workload concurrency/request rate and `run.num_requests`, and rejects
-    the old `aisimulate-native` profile for estimates and recommendations.
+    accepts workload concurrency/request rate and `run.num_requests`, and accepts
+    `run.horizon_s` as a virtual-time cutoff. When a cutoff is set, request accounting
+    includes `planned`, `submitted`, `completed`, and `incomplete` counts. Estimates
+    and recommendations reject the old `aisimulate-native` profile.
+    Shared exact estimates expose reported native latency percentiles, including
+    ITL separately from TPOT, mean end-to-end latency (`e2e_mean_ms`), interactivity,
+    and request throughput. Missing statistics are omitted. Selecting both tools
+    aligns related statistics side by side and preserves each tool's metric definition.
+    BLIS Result v4 reports ITL over consecutive output-token gaps and TPOT as
+    the average time per output token after the first, calculated separately for
+    each request with at least two output tokens. They appear on separate rows.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -1420,6 +1467,14 @@ AISimulate recommendations, including replica counts outside the ordinary candid
 </Tabs>
 
 #### Shared estimate contracts (development)
+
+When an exact BLIS estimate is attempted, its result includes a random
+`run_id`. Operators can use it to correlate the result with the internal
+backend audit log, which records the selected binary SHA-256 and outcome.
+Keep that log restricted to operators. Public BLIS results omit build IDs,
+revisions, input digests, and raw native diagnostics. Metrics remain available
+with a generic `simulated` window label; drop counts are returned in aggregate.
+Failures report a structured error code without raw exception or stderr text.
 
 The separate shared Python contract in `llm_d_lens.estimate_tools.models`
 accepts an optional `Configuration.offload` block, for example
