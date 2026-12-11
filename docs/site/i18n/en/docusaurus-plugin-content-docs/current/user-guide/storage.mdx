@@ -137,7 +137,7 @@ Use [Model cache](/user-guide/model-cache) when you need to manage downloaded mo
 
 ### Scan for models
 
-When a ready volume has the **Model cache** purpose, its row shows a **Scan for models** action if you have `storage:volume:scan`. It starts the scan Jobs in the background and shows progress; when it finishes, the notice reports how many Model Cache entries were imported, or which node timed out. Lens looks for weights under `<path>/hub/models--*`. A scan also updates already-tracked entries: a `ready` entry whose files are gone becomes `failed`, and a stale `failed` entry is restored to `ready` if its files reappear.
+When a ready volume has the **Model cache** purpose, its row shows a **Scan for models** action if you have `storage:volume:scan`. It starts the scan Jobs in the background and shows progress; when it finishes, the notice reports how many Model Cache entries were imported, or which node timed out. Lens looks for weights under `<path>/hub/models--*`. A scan also updates already-tracked entries: a `ready` entry whose files are gone becomes `failed`. On shared volumes a stale `failed` entry is restored to `ready` if its files reappear; `local-disk` entries are only marked `failed` when every node that claimed them was scanned successfully and none still has the files, and are never auto-healed.
 
 ## Permissions
 

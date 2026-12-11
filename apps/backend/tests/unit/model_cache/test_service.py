@@ -74,6 +74,17 @@ def _request(**overrides) -> ModelCacheCreateRequest:
     return ModelCacheCreateRequest(**defaults)
 
 
+def _local_disk_entry_with_nodes(volume, *, repo_id: str, nodes: tuple[str, ...]) -> ModelCacheEntry:
+    return ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId=repo_id)),
+        cachePath=f"models--{repo_id.replace('/', '--')}",
+        status=ModelCacheEntryStatus.READY,
+        nodeProgress=[NodeDownloadStatus(node=node, status="ready") for node in nodes],
+    )
+
+
 @pytest.fixture()
 def service(tmp_path) -> ModelCacheService:
     return ModelCacheService(ModelCacheStore(tmp_path))
@@ -624,6 +635,168 @@ async def test_import_existing_models_marks_missing_ready_entries_failed_and_hea
     assert healed is not None
     assert healed.status == ModelCacheEntryStatus.READY
     assert healed.failure_detail is None
+
+
+@pytest.mark.asyncio
+async def test_import_existing_models_marks_local_disk_entry_failed_when_all_claiming_nodes_scanned_without_files(
+    monkeypatch, service
+):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
+    existing = _local_disk_entry_with_nodes(volume, repo_id="org/model", nodes=("node-a", "node-b"))
+    service._store.create(existing)
+
+    async def scan(volume, *, cluster_id):
+        return jobs_module.ModelScanResult(
+            found={},
+            nodes=(
+                jobs_module.NodeScanOutcome(node="node-a", status="ready"),
+                jobs_module.NodeScanOutcome(node="node-b", status="ready"),
+            ),
+        )
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", scan)
+    await service.import_existing_models(volume)
+
+    reconciled = service._store.get(existing.id)
+    assert reconciled is not None
+    assert reconciled.status == ModelCacheEntryStatus.FAILED
+    assert reconciled.failure_detail == "model files not found on storage volume during scan"
+
+
+@pytest.mark.asyncio
+async def test_import_existing_models_keeps_local_disk_entry_ready_when_a_claiming_node_was_not_scanned(
+    monkeypatch, service
+):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
+    existing = _local_disk_entry_with_nodes(volume, repo_id="org/model", nodes=("node-a", "node-b"))
+    service._store.create(existing)
+
+    async def scan(volume, *, cluster_id):
+        return jobs_module.ModelScanResult(
+            found={},
+            nodes=(jobs_module.NodeScanOutcome(node="node-a", status="ready"),),
+        )
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", scan)
+    await service.import_existing_models(volume)
+
+    reconciled = service._store.get(existing.id)
+    assert reconciled is not None
+    assert reconciled.status == ModelCacheEntryStatus.READY
+    assert reconciled.failure_detail is None
+
+
+@pytest.mark.asyncio
+async def test_import_existing_models_keeps_local_disk_entry_ready_when_files_found_on_a_claiming_node(
+    monkeypatch, service
+):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
+    existing = _local_disk_entry_with_nodes(volume, repo_id="org/model", nodes=("node-a", "node-b"))
+    service._store.create(existing)
+
+    async def scan(volume, *, cluster_id):
+        return jobs_module.ModelScanResult(
+            found={"org/model": ["node-a"]},
+            nodes=(
+                jobs_module.NodeScanOutcome(node="node-a", status="ready"),
+                jobs_module.NodeScanOutcome(node="node-b", status="ready"),
+            ),
+        )
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", scan)
+    await service.import_existing_models(volume)
+
+    reconciled = service._store.get(existing.id)
+    assert reconciled is not None
+    assert reconciled.status == ModelCacheEntryStatus.READY
+    assert reconciled.failure_detail is None
+
+
+@pytest.mark.asyncio
+async def test_import_existing_models_skips_reconciliation_when_no_node_scanned_successfully(monkeypatch, service):
+    volume = _volume(kind=StorageVolumeKind.NFS, localDisk=None)
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
+    existing = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/stale-model")),
+        cachePath="models--org--stale-model",
+        status=ModelCacheEntryStatus.READY,
+    )
+    service._store.create(existing)
+
+    async def scan(volume, *, cluster_id):
+        return jobs_module.ModelScanResult(
+            found={},
+            nodes=(
+                jobs_module.NodeScanOutcome(node="*", status="failed"),
+                jobs_module.NodeScanOutcome(node="node-a", status="timeout"),
+            ),
+        )
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", scan)
+    await service.import_existing_models(volume)
+
+    reconciled = service._store.get(existing.id)
+    assert reconciled is not None
+    assert reconciled.status == ModelCacheEntryStatus.READY
+    assert reconciled.failure_detail is None
+
+
+@pytest.mark.asyncio
+async def test_import_existing_models_skips_local_disk_reconciliation_when_all_claiming_nodes_failed_or_timed_out(
+    monkeypatch, service
+):
+    volume = _volume()
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
+    existing = _local_disk_entry_with_nodes(volume, repo_id="org/model", nodes=("node-a", "node-b"))
+    service._store.create(existing)
+
+    async def scan(volume, *, cluster_id):
+        return jobs_module.ModelScanResult(
+            found={},
+            nodes=(
+                jobs_module.NodeScanOutcome(node="node-a", status="failed"),
+                jobs_module.NodeScanOutcome(node="node-b", status="timeout"),
+            ),
+        )
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", scan)
+    await service.import_existing_models(volume)
+
+    reconciled = service._store.get(existing.id)
+    assert reconciled is not None
+    assert reconciled.status == ModelCacheEntryStatus.READY
+    assert reconciled.failure_detail is None
+
+
+@pytest.mark.asyncio
+async def test_import_existing_models_skips_reconciliation_for_dict_scan_result(monkeypatch, service):
+    volume = _volume(kind=StorageVolumeKind.NFS, localDisk=None)
+    monkeypatch.setattr(service_module, "_volume_and_cluster_are_live", lambda _volume: True)
+    existing = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/stale-model")),
+        cachePath="models--org--stale-model",
+        status=ModelCacheEntryStatus.READY,
+    )
+    service._store.create(existing)
+
+    async def scan(volume, *, cluster_id):
+        return {"org/new-model": ["*"]}
+
+    monkeypatch.setattr(jobs_module, "scan_existing_models", scan)
+    created = await service.import_existing_models(volume)
+
+    assert [entry.source.display_name() for entry in created] == ["org/new-model@main"]
+    reconciled = service._store.get(existing.id)
+    assert reconciled is not None
+    assert reconciled.status == ModelCacheEntryStatus.READY
+    assert reconciled.failure_detail is None
 
 
 @pytest.mark.asyncio
