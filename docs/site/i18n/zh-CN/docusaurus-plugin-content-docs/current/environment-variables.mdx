@@ -90,6 +90,7 @@ description: 用于配置 Lens 后端、数据库、模型服务网关、智能�
 | `SIMULATION_TASK_ROOT` | 模拟任务状态和轨迹的根目录。 | `~/.cache/llm-d-bench/simulations`（遗留导入回退路径） |
 | `SIMULATION_MAX_CONCURRENT_DOWNLOADS` | 限制模拟过程中并发下载轨迹/资源的数量上限。 | `1` |
 | `SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS` | 集群内部署模拟在发送流量前等待 Prometheus 抓取每个服务 Pod 的最长时间；超时会警告并继续。 | `90` |
+| `SIMULATION_INCLUSTER_STARTUP_TIMEOUT_SECONDS` | 集群内模拟 Pod 启动（包括镜像拉取）的最长等待时间，超过该时间运行即失败。 | `600` |
 | `AGENTIC_OPENAI_BASE_URL` / `AGENTIC_OPENAI_API_KEY` / `AGENTIC_OPENAI_MODEL` / `AGENTIC_OPENAI_TIMEOUT_SECONDS` | 当某次请求未选择特定提供方时，智能体式部署规划所使用的默认聊天模型。 | `AGENTIC_OPENAI_BASE_URL`：`""`<br />`AGENTIC_OPENAI_API_KEY`：`""`<br />`AGENTIC_OPENAI_MODEL`：`""`<br />`AGENTIC_OPENAI_TIMEOUT_SECONDS`：`30` |
 | `LLM_D_BENCHMARK_ROOT` / `LLM_D_BENCH_SPECIFICATION_FILE` | 用于驱动基准测试运行的 `llm-d-benchmark` 检出目录及其规格文件的位置。 | `LLM_D_BENCHMARK_ROOT`：`""`<br />`LLM_D_BENCH_SPECIFICATION_FILE`：基线/默认运行时为 `guides/optimized-baseline`；未设置时则根据所选指南计算得出 |
 

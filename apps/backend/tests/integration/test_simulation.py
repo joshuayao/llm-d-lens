@@ -2178,6 +2178,170 @@ def test_incluster_image_global_override_wins_over_aiperf_default(monkeypatch):
     assert incluster.incluster_image("other") == "example.com/custom/all:test"
 
 
+def _scripted_pod_runner(statuses, events=None):
+    """Fake ``scoped_runner`` returning scripted pod statuses for ``get pod`` calls.
+
+    The last scripted status repeats once the list is exhausted; ``get events``
+    returns ``events`` (none by default). Returns the runner and the recorded
+    argv list.
+    """
+    from types import SimpleNamespace
+
+    remaining = list(statuses)
+    calls = []
+
+    async def run(argv, **_kwargs):
+        calls.append(argv)
+        if "events" in argv:
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"items": list(events or [])}), stderr="")
+        status = remaining.pop(0) if len(remaining) > 1 else remaining[0]
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"status": status}), stderr="")
+
+    return SimpleNamespace(run=run), calls
+
+
+def test_incluster_startup_timeout_is_configurable(monkeypatch):
+    from llm_d_lens.simulation import incluster
+
+    monkeypatch.delenv(incluster._POD_STARTUP_TIMEOUT_ENV_VAR, raising=False)
+    assert incluster._pod_startup_timeout_seconds() == 600
+
+    monkeypatch.setenv(incluster._POD_STARTUP_TIMEOUT_ENV_VAR, "900")
+    assert incluster._pod_startup_timeout_seconds() == 900
+
+    for invalid in ("0", "-5", "abc"):
+        monkeypatch.setenv(incluster._POD_STARTUP_TIMEOUT_ENV_VAR, invalid)
+        assert incluster._pod_startup_timeout_seconds() == 600
+
+
+@pytest.mark.asyncio
+async def test_incluster_startup_timeout_reports_image_pull_state(monkeypatch):
+    from llm_d_lens.simulation import incluster
+
+    runner, _calls = _scripted_pod_runner(
+        [
+            {
+                "phase": "Pending",
+                "containerStatuses": [
+                    {
+                        "name": "runner",
+                        "state": {
+                            "waiting": {
+                                "reason": "ContainerCreating",
+                                "message": 'Pulling image "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0"',
+                            }
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+    monkeypatch.setattr(incluster, "scoped_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(incluster, "_pod_startup_timeout_seconds", lambda: 0)
+    monkeypatch.setattr(incluster, "_POD_STARTUP_POLL_SECONDS", 0)
+    logs = []
+    context = RunContext(asyncio.Event(), logs.append, lambda *_args: None)
+
+    with pytest.raises(SimulationExecutionError) as excinfo:
+        await incluster._wait_pod_running(incluster._PodHandle("test", "default", None), context)
+
+    message = str(excinfo.value)
+    assert "did not start within 0s" in message
+    assert "ContainerCreating" in message
+    assert "Pulling" in message
+    assert "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0" in message
+    assert any("Waiting up to 0s" in line for line in logs)
+    assert any("ContainerCreating" in line and "Pulling" in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_incluster_startup_waits_for_runner_container_running(monkeypatch):
+    from llm_d_lens.simulation import incluster
+
+    runner, calls = _scripted_pod_runner(
+        [
+            {"phase": "Running", "containerStatuses": [{"name": "runner", "state": {}}]},
+            {
+                "phase": "Running",
+                "containerStatuses": [{"name": "runner", "state": {"running": {"startedAt": "2026-01-01T00:00:00Z"}}}],
+            },
+        ]
+    )
+    monkeypatch.setattr(incluster, "scoped_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(incluster, "_POD_STARTUP_POLL_SECONDS", 0)
+    context = RunContext(asyncio.Event(), lambda _message: None, lambda *_args: None)
+
+    await incluster._wait_pod_running(incluster._PodHandle("test", "default", None), context)
+
+    assert sum(1 for argv in calls if "pod" in argv) == 2
+
+
+@pytest.mark.asyncio
+async def test_incluster_startup_diagnoses_unschedulable(monkeypatch):
+    from llm_d_lens.simulation import incluster
+
+    runner, _calls = _scripted_pod_runner(
+        [
+            {
+                "phase": "Pending",
+                "conditions": [
+                    {
+                        "type": "PodScheduled",
+                        "status": "False",
+                        "reason": "Unschedulable",
+                        "message": "0/3 nodes are available: 3 Insufficient cpu.",
+                    }
+                ],
+            }
+        ]
+    )
+    monkeypatch.setattr(incluster, "scoped_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(incluster, "_pod_startup_timeout_seconds", lambda: 0)
+    monkeypatch.setattr(incluster, "_POD_STARTUP_POLL_SECONDS", 0)
+    context = RunContext(asyncio.Event(), lambda _message: None, lambda *_args: None)
+
+    with pytest.raises(SimulationExecutionError) as excinfo:
+        await incluster._wait_pod_running(incluster._PodHandle("test", "default", None), context)
+
+    message = str(excinfo.value)
+    assert "PodScheduled=False" in message
+    assert "Unschedulable" in message
+    assert "0/3 nodes are available" in message
+
+
+@pytest.mark.asyncio
+async def test_incluster_startup_diagnoses_recent_events(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from llm_d_lens.simulation import incluster
+
+    ten_minutes_ago = (datetime.now(UTC) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    long_message = "Failed to pull image with --api-key=super-secret-value " + "x" * 200
+    runner, _calls = _scripted_pod_runner(
+        [{"phase": "Pending"}],
+        events=[
+            {"lastTimestamp": ten_minutes_ago, "message": 'Pulling image "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0"'},
+            {"eventTime": ten_minutes_ago, "message": "Failed to pull image"},
+            {"message": long_message},
+        ],
+    )
+    monkeypatch.setattr(incluster, "scoped_runner", lambda _cluster_id: runner)
+
+    diagnosis = await incluster._diagnose_pod_startup(
+        incluster._PodHandle("test", "default", None), {"phase": "Pending"}
+    )
+
+    assert '10m0s ago: Pulling image "nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0"' in diagnosis
+    # ``eventTime`` is used when ``lastTimestamp`` is absent.
+    assert diagnosis.count("10m0s ago:") == 2
+    assert "Failed to pull image" in diagnosis
+    assert "[REDACTED]" in diagnosis
+    assert "super-secret-value" not in diagnosis
+    # Per-event messages are bounded, and the outer diagnosis stays bounded too.
+    assert "x" * 160 not in diagnosis
+    assert len(diagnosis) <= 600
+
+
 def test_pod_manifest_runs_as_root_for_arbitrary_path_staging():
     from llm_d_lens.simulation.incluster import _pod_manifest
 
@@ -2428,8 +2592,9 @@ async def test_interrupted_simulation_native_files_marked_incomplete(simulation_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pod_started", [False, True])
 @pytest.mark.parametrize("copy_fails", [False, True])
-async def test_cancelled_pod_collects_evidence_before_cleanup(simulation_root, monkeypatch, copy_fails):
+async def test_cancelled_pod_collects_evidence_before_cleanup(simulation_root, monkeypatch, pod_started, copy_fails):
     from unittest.mock import AsyncMock
 
     from llm_d_lens.simulation import incluster
@@ -2437,7 +2602,16 @@ async def test_cancelled_pod_collects_evidence_before_cleanup(simulation_root, m
     events = []
     pod = incluster._PodHandle("test", "default", None)
     monkeypatch.setattr(incluster, "_create_pod", AsyncMock(return_value=pod))
-    monkeypatch.setattr(incluster, "_wait_pod_running", AsyncMock(side_effect=SimulationCancelledError("cancelled")))
+
+    async def wait_running(*_args):
+        if not pod_started:
+            raise SimulationCancelledError("cancelled")
+
+    async def cancel_during_staging(*_args, **_kwargs):
+        raise SimulationCancelledError("cancelled")
+
+    monkeypatch.setattr(incluster, "_wait_pod_running", wait_running)
+    monkeypatch.setattr(incluster, "_pod_mkdirs", cancel_during_staging)
 
     async def collect(*args):
         events.append("collect")
@@ -2462,9 +2636,50 @@ async def test_cancelled_pod_collects_evidence_before_cleanup(simulation_root, m
             timeout_seconds=30,
             context=context,
         )
-    assert events == ["collect", "delete"]
-    if copy_fails:
+    # A pod that never started has nothing to copy back, so cleanup alone runs.
+    assert events == (["collect", "delete"] if pod_started else ["delete"])
+    if pod_started and copy_fails:
         assert context.artifacts_incomplete
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pod_delete_runs_when_copy_out_is_cancelled(simulation_root, monkeypatch):
+    from llm_d_lens.simulation import incluster
+
+    events = []
+    pod = incluster._PodHandle("test", "default", None)
+    monkeypatch.setattr(incluster, "_create_pod", AsyncMock(return_value=pod))
+
+    async def wait_running(*_args):
+        return None
+
+    async def cancel_during_staging(*_args, **_kwargs):
+        raise SimulationCancelledError("cancelled")
+
+    async def collect_cancelled(*args):
+        events.append("collect")
+        raise asyncio.CancelledError
+
+    async def cleanup(*args):
+        events.append("delete")
+
+    monkeypatch.setattr(incluster, "_wait_pod_running", wait_running)
+    monkeypatch.setattr(incluster, "_pod_mkdirs", cancel_during_staging)
+    monkeypatch.setattr(incluster, "_copy_out_of_pod", collect_cancelled)
+    monkeypatch.setattr(incluster, "_delete_pod", cleanup)
+    context = RunContext(asyncio.Event(), lambda message: None, lambda *args: None)
+    with pytest.raises(asyncio.CancelledError):
+        await incluster.execute_command_in_pod(
+            namespace="default",
+            cluster_id=None,
+            task_dir=simulation_root,
+            executable="aiperf",
+            args=[],
+            artifact_dir=simulation_root / "artifacts",
+            timeout_seconds=30,
+            context=context,
+        )
+    assert events == ["collect", "delete"]
 
 
 @pytest.mark.asyncio

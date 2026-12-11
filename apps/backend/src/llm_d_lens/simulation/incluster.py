@@ -28,6 +28,7 @@ import re
 import shlex
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 
 from llm_d_lens.infrastructure.kubernetes import kubeconfig_environment, scoped_runner
@@ -51,8 +52,31 @@ _DEFAULT_AIPERF_VERSION = "0.14.0"
 # aiperf on top of a bare Python image on every pod launch.
 _DEFAULT_AIPERF_INCLUSTER_IMAGE = f"nvcr.io/nvidia/ai-dynamo/aiperf:{_DEFAULT_AIPERF_VERSION}"
 _POD_LABEL = "llm-d-lens-simulation-runner"
-_POD_STARTUP_TIMEOUT_SECONDS = 120
+_POD_CONTAINER_NAME = "runner"
+_POD_STARTUP_TIMEOUT_ENV_VAR = "SIMULATION_INCLUSTER_STARTUP_TIMEOUT_SECONDS"
+#: Pulling a cold multi-hundred-megabyte image (e.g. the official aiperf
+#: image) on a node without a registry mirror can take several minutes, so the
+#: default must be generous; a hard 120 s wait used to fail such runs.
+_DEFAULT_POD_STARTUP_TIMEOUT_SECONDS = 600
 _POD_STARTUP_POLL_SECONDS = 2
+_POD_EVENT_LIMIT = 3
+_POD_EVENT_MESSAGE_MAX_CHARS = 160
+_POD_DIAGNOSTIC_MAX_CHARS = 600
+
+
+def _pod_startup_timeout_seconds() -> int:
+    """The pod startup wait timeout, overridable with ``SIMULATION_INCLUSTER_STARTUP_TIMEOUT_SECONDS``.
+
+    Mirrors ``cluster/images.py``'s timeout parsing rather than reusing
+    ``simulation.service``'s ``_positive_environment``, which ``incluster``
+    cannot import without a cycle (``service`` imports this module).
+    """
+    raw = os.environ.get(_POD_STARTUP_TIMEOUT_ENV_VAR, "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_POD_STARTUP_TIMEOUT_SECONDS
+    return value if value > 0 else _DEFAULT_POD_STARTUP_TIMEOUT_SECONDS
 
 
 def incluster_image(tool_name: str | None = None) -> str:
@@ -199,7 +223,7 @@ def _pod_manifest(
     extra_env: Mapping[str, str] | None = None,
 ) -> dict:
     container: dict = {
-        "name": "runner",
+        "name": _POD_CONTAINER_NAME,
         "image": image,
         # Idle until we exec the real command in; bounded so a
         # leaked pod cannot run forever if cleanup fails.
@@ -279,24 +303,195 @@ async def _create_pod(
     return _PodHandle(name, namespace, cluster_id)
 
 
+async def _read_pod_status(pod: _PodHandle) -> dict | None:
+    """Return the pod's ``status`` object, or ``None`` when it cannot be read.
+
+    Diagnostics must never raise: a failed or unparsable read simply leaves the
+    caller without status detail.
+    """
+    try:
+        result = await scoped_runner(pod.cluster_id).run(
+            ["kubectl", "get", "pod", pod.name, "-n", pod.namespace, "-o", "json"],
+            timeout=15,
+        )
+        if result.returncode != 0:
+            return None
+        status = json.loads(result.stdout or "{}").get("status")
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        return None
+    return status if isinstance(status, dict) else None
+
+
+def _runner_container_status(status: Mapping | None) -> dict | None:
+    """Return this pod's ``runner`` container status entry, if reported."""
+    if not isinstance(status, Mapping):
+        return None
+    for container in status.get("containerStatuses") or []:
+        if isinstance(container, dict) and container.get("name") == _POD_CONTAINER_NAME:
+            return container
+    return None
+
+
+def _pod_started(status: Mapping | None) -> bool:
+    """True once the pod is ``Running`` *and* its runner container actually runs.
+
+    ``kubectl exec``/``kubectl cp`` only work once the container process exists,
+    so the phase alone is not enough: an image still being pulled leaves the pod
+    ``Pending``, but a ``Running`` phase can briefly precede the container.
+    """
+    if not isinstance(status, Mapping) or status.get("phase") != "Running":
+        return False
+    container = _runner_container_status(status)
+    if container is None:
+        return False
+    state = container.get("state")
+    return isinstance(state, Mapping) and bool(state.get("running"))
+
+
+def _waiting_reason_message(status: Mapping | None) -> tuple[str, str] | None:
+    """Return the runner container's ``(waiting reason, message)``, if waiting."""
+    container = _runner_container_status(status)
+    state = container.get("state") if isinstance(container, Mapping) else None
+    waiting = state.get("waiting") if isinstance(state, Mapping) else None
+    if not isinstance(waiting, Mapping):
+        return None
+    return (
+        str(waiting.get("reason") or "Waiting").strip(),
+        str(waiting.get("message") or "").strip(),
+    )
+
+
+def _waiting_state_description(status: Mapping | None) -> str:
+    """A short, loggable description of what the pod is currently waiting on."""
+    waiting = _waiting_reason_message(status)
+    if waiting is not None:
+        reason, message = waiting
+        return f"waiting ({reason}): {message}" if message else f"waiting ({reason})"
+    phase = status.get("phase") if isinstance(status, Mapping) else None
+    return f"phase {phase or 'unknown'}"
+
+
+def _format_event_age(seconds: float) -> str:
+    """Render an age in seconds as a short ``1m30s``/``2h5m`` duration."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m{secs}s"
+    hours, rest = divmod(minutes, 60)
+    return f"{hours}h{rest}m"
+
+
+async def _read_pod_events(pod: _PodHandle) -> list[dict]:
+    """Return the most recent events for ``pod`` (best effort, never raises)."""
+    try:
+        result = await scoped_runner(pod.cluster_id).run(
+            [
+                "kubectl",
+                "get",
+                "events",
+                "-n",
+                pod.namespace,
+                "--field-selector",
+                f"involvedObject.name={pod.name}",
+                "--sort-by=.lastTimestamp",
+                "-o",
+                "json",
+            ],
+            timeout=15,
+        )
+        if result.returncode != 0:
+            return []
+        items = json.loads(result.stdout or "{}").get("items")
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        return []
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)][-_POD_EVENT_LIMIT:]
+
+
+def _event_age_seconds(item: Mapping) -> float | None:
+    """Seconds since an event's last timestamp, or ``None`` when unparseable."""
+    raw = item.get("lastTimestamp") or item.get("eventTime") or item.get("firstTimestamp")
+    if not raw:
+        return None
+    try:
+        timestamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    now = datetime.now(timestamp.tzinfo)
+    return (now - timestamp).total_seconds()
+
+
+async def _diagnose_pod_startup(pod: _PodHandle, status: Mapping | None) -> str:
+    """Describe why a simulation pod is not up yet, for a failure message.
+
+    Combines the pod phase, the runner container's waiting reason/message, pod
+    conditions (e.g. ``PodScheduled=False`` for an unschedulable pod) and the
+    most recent events, because a failed image pull often shows only a
+    ``Pulling`` event and no error. Never raises.
+    """
+    parts: list[str] = []
+    if not isinstance(status, Mapping):
+        parts.append("pod status unavailable")
+    else:
+        parts.append(f"phase {status.get('phase') or 'unknown'}")
+        waiting = _waiting_reason_message(status)
+        if waiting is not None:
+            reason, message = waiting
+            detail = f'container "{_POD_CONTAINER_NAME}" waiting ({reason})'
+            parts.append(f"{detail}: {message}" if message else detail)
+        for condition in status.get("conditions") or []:
+            if not isinstance(condition, Mapping) or condition.get("status") != "False":
+                continue
+            condition_type = str(condition.get("type") or "condition")
+            reason = str(condition.get("reason") or "").strip()
+            message = str(condition.get("message") or "").strip()
+            if not reason and not message:
+                continue
+            detail = f"condition {condition_type}=False"
+            if reason:
+                detail += f" ({reason})"
+            parts.append(f"{detail}: {message}" if message else detail)
+    events = await _read_pod_events(pod)
+    if events:
+        described: list[str] = []
+        for item in events:
+            message = str(item.get("message") or item.get("reason") or "").strip()
+            message = redact_secret_text(message, max_len=_POD_EVENT_MESSAGE_MAX_CHARS) or ""
+            if not message:
+                continue
+            age = _event_age_seconds(item)
+            described.append(f"{_format_event_age(age)} ago: {message}" if age is not None else message)
+        if described:
+            parts.append("events: " + "; ".join(described))
+    return redact_secret_text("; ".join(parts), max_len=_POD_DIAGNOSTIC_MAX_CHARS) or ""
+
+
 async def _wait_pod_running(pod: _PodHandle, context: RunContext) -> None:
-    runner = scoped_runner(pod.cluster_id)
-    deadline = asyncio.get_running_loop().time() + _POD_STARTUP_TIMEOUT_SECONDS
+    timeout_seconds = _pod_startup_timeout_seconds()
+    context.log(f"Waiting up to {timeout_seconds}s for in-cluster simulation pod {pod.ref} to start")
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    last_waiting_state: str | None = None
     while True:
         if context.cancel_event.is_set():
             raise SimulationCancelledError("Simulation was cancelled")
-        result = await runner.run(
-            ["kubectl", "get", "pod", pod.name, "-n", pod.namespace, "-o", "jsonpath={.status.phase}"],
-            timeout=15,
-        )
-        phase = (result.stdout or "").strip()
-        if phase == "Running":
-            return
+        status = await _read_pod_status(pod)
+        phase = status.get("phase") if isinstance(status, Mapping) else None
         if phase in {"Failed", "Succeeded"}:
-            raise SimulationExecutionError(f"In-cluster simulation pod {pod.ref} exited early ({phase})")
+            diagnosis = await _diagnose_pod_startup(pod, status)
+            raise SimulationExecutionError(f"In-cluster simulation pod {pod.ref} exited early ({phase}): {diagnosis}")
+        if _pod_started(status):
+            return
+        waiting_state = _waiting_state_description(status)
+        if waiting_state != last_waiting_state:
+            last_waiting_state = waiting_state
+            context.log(f"In-cluster simulation pod {pod.ref} is not running yet: {waiting_state}")
         if asyncio.get_running_loop().time() >= deadline:
+            diagnosis = await _diagnose_pod_startup(pod, status)
             raise SimulationExecutionError(
-                f"In-cluster simulation pod {pod.ref} did not start within {_POD_STARTUP_TIMEOUT_SECONDS}s"
+                f"In-cluster simulation pod {pod.ref} did not start within {timeout_seconds}s: {diagnosis}"
             )
         await asyncio.sleep(_POD_STARTUP_POLL_SECONDS)
 
@@ -457,8 +652,13 @@ async def execute_command_in_pod(
     # sync) to build its error message; the outer ``finally`` must not copy
     # again and race that collection.
     final_collection_done = False
+    # Copying artifacts out only makes sense once the runner container exists.
+    # A pod that never started has nothing to collect, and ``kubectl cp`` would
+    # fail with "container not found", obscuring the real startup error.
+    pod_started = False
     try:
         await _wait_pod_running(pod, context)
+        pod_started = True
         context.log(f"In-cluster simulation pod {pod.ref} is running; staging task data")
         trace_root = BaseTrace.trace_root()
         tok_root = storage_path("cache", "tokenizers")
@@ -670,11 +870,12 @@ async def execute_command_in_pod(
                 context.process = None
     finally:
         try:
-            if not final_collection_done:
-                collected = await _copy_out_of_pod(pod, artifact_dir, artifact_dir, context)
-                context.artifacts_incomplete = context.artifacts_incomplete or not collected
-        except Exception as error:
-            context.artifacts_incomplete = True
-            context.log(f"Warning: final simulation artifact collection failed: {error}")
+            if pod_started and not final_collection_done:
+                try:
+                    collected = await _copy_out_of_pod(pod, artifact_dir, artifact_dir, context)
+                    context.artifacts_incomplete = context.artifacts_incomplete or not collected
+                except Exception as error:  # noqa: BLE001 - error reporting must still run
+                    context.artifacts_incomplete = True
+                    context.log(f"Warning: final simulation artifact collection failed: {error}")
         finally:
             await _delete_pod(pod, context)

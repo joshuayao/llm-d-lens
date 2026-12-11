@@ -90,6 +90,7 @@ These variables configure the standalone `llmd` engine CLI (`apps/lens`, package
 | `SIMULATION_TASK_ROOT` | Root directory for simulation task state and traces. | `~/.cache/llm-d-bench/simulations` (legacy import fallback) |
 | `SIMULATION_MAX_CONCURRENT_DOWNLOADS` | Caps concurrent trace/asset downloads during simulation. | `1` |
 | `SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS` | How long an in-cluster deployment simulation waits for Prometheus to scrape each serving Pod before sending traffic. A timeout warns and continues. | `90` |
+| `SIMULATION_INCLUSTER_STARTUP_TIMEOUT_SECONDS` | How long an in-cluster simulation pod may take to start (including image pull) before the run fails. | `600` |
 | `AGENTIC_OPENAI_BASE_URL` / `AGENTIC_OPENAI_API_KEY` / `AGENTIC_OPENAI_MODEL` / `AGENTIC_OPENAI_TIMEOUT_SECONDS` | Default chat model used by agentic deployment planning when no per-request provider is chosen. | `AGENTIC_OPENAI_BASE_URL`: `""`<br />`AGENTIC_OPENAI_API_KEY`: `""`<br />`AGENTIC_OPENAI_MODEL`: `""`<br />`AGENTIC_OPENAI_TIMEOUT_SECONDS`: `30` |
 | `LLM_D_BENCHMARK_ROOT` / `LLM_D_BENCH_SPECIFICATION_FILE` | Location of the `llm-d-benchmark` checkout and its specification file used to drive benchmark runs. | `LLM_D_BENCHMARK_ROOT`: `""`<br />`LLM_D_BENCH_SPECIFICATION_FILE`: `guides/optimized-baseline` for baseline/default runs; otherwise computed from the selected guide when unset |
 
