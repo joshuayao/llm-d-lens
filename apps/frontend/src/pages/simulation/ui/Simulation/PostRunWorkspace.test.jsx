@@ -21267,7 +21267,7 @@ function makeMultiPoolTelemetry() {
     };
 }
 
-test('Post-run workspace scope selector: hidden for single-pool runs, scopes every pool-level tab and labels client metrics', async (t) => {
+test('Post-run workspace scope selector: hidden for single-pool runs, fixed to the Model Service on Overview and scoping the other pool-level tabs', async (t) => {
     const task = makeRichTask({ id: 'sim-pool-1' });
     const multiPool = makeMultiPoolTelemetry();
     await withMountedDom(
@@ -21285,32 +21285,51 @@ test('Post-run workspace scope selector: hidden for single-pool runs, scopes eve
             await flush();
             await flush();
 
-            // Model Service scope: selector, pool split on Overview, bottleneck pool verdict.
+            // Overview is fixed to the Model Service scope: selector disabled, hint shown, pool split read-only.
             assert.ok(findButton(/^Model Service$/));
-            assert.ok(findButton(/^optimized-baseline · 56\.68%$/));
             assert.match(doc.body.textContent, /Model Service Pools/);
             assert.match(doc.body.textContent, /Pool pd-disaggregation \(43% of requests\): service verdict/);
             assert.doesNotMatch(doc.body.textContent, /Client metrics below cover the whole Model Service/);
+            assert.match(doc.body.textContent, /Overview covers the whole Model Service; pool scope applies to other tabs\./);
+            assert.equal(findButton(/^Model Service$/).getAttribute('aria-pressed'), 'true');
+            assert.equal(Boolean(reactProps(findButton(/^Model Service$/)).disabled), true);
+            assert.equal(Boolean(reactProps(findButton(/^optimized-baseline · 56\.68%$/)).disabled), true);
+            const overviewPoolRow = findElements(doc.body, (el) => el.getAttribute('data-pool-row') === 'ns-agg')[0];
+            assert.ok(overviewPoolRow, 'Expected the pool split row on Overview');
+            assert.equal(findElements(overviewPoolRow, (el) => el.tagName === 'BUTTON').length, 0);
 
-            // Selecting a pool swaps verdict/findings and labels client metrics as Model Service-wide.
+            // Bottlenecks still switches to one pool and keeps the whole-Model-Service banner.
+            await clickButton(/^Bottlenecks$/);
+            await flush();
+            assert.equal(Boolean(reactProps(findButton(/^Model Service$/)).disabled), false);
+            assert.doesNotMatch(doc.body.textContent, /pool scope applies to other tabs/);
             await clickButton(/^optimized-baseline · 56\.68%$/);
             await flush();
-            const text = doc.body.textContent;
+            let text = doc.body.textContent;
             assert.match(text, /baseline verdict reason/);
+            assert.match(text, /Baseline pool finding/);
+            assert.doesNotMatch(text, /Service-level PD finding/);
+            assert.match(text, /Pool: optimized-baseline/);
             assert.doesNotMatch(text, /Model Service Pools/);
-            assert.match(text, /Client metrics below cover the whole Model Service\./);
-            assert.match(text, /Request, latency and error metrics: Model Service-wide/);
             assert.match(text, /Pool optimized-baseline \(aggregated\): server telemetry, pods, nodes, accelerators, stage breakdown and diagnosis for this pool only/);
             assert.match(text, /EPP metrics were recorded only as a Model Service aggregate\./);
 
-            // Scope persists across tab switches.
+            // Overview drops the pool and returns to the Model Service even with a remembered choice.
+            await clickButton(/^Overview$/);
+            await flush();
+            text = doc.body.textContent;
+            assert.match(text, /Model Service Pools/);
+            assert.match(text, /Pool pd-disaggregation \(43% of requests\): service verdict/);
+            assert.doesNotMatch(text, /for this pool only|Model Service-wide|Client metrics below cover the whole Model Service/);
+            assert.equal(Boolean(reactProps(findButton(/^optimized-baseline · 56\.68%$/)).disabled), true);
+
+            // The remembered pool comes back on the other tabs.
             await clickButton(/^Bottlenecks$/);
             await flush();
             assert.match(doc.body.textContent, /Baseline pool finding/);
-            assert.doesNotMatch(doc.body.textContent, /Service-level PD finding/);
-            assert.match(doc.body.textContent, /Pool: optimized-baseline/);
+            assert.equal(Boolean(reactProps(findButton(/^optimized-baseline · 56\.68%$/)).disabled), false);
 
-            // Requests cannot be split: selector disabled, Model Service shown, pool choice remembered.
+            // Requests cannot be split either: selector disabled, Model Service shown, pool choice remembered.
             await clickButton(/^Requests$/);
             await flush();
             const disabledPool = findButton(/^optimized-baseline · 56\.68%$/);
@@ -21322,13 +21341,12 @@ test('Post-run workspace scope selector: hidden for single-pool runs, scopes eve
             assert.match(doc.body.textContent, /Baseline pool finding/);
             assert.equal(Boolean(reactProps(findButton(/^optimized-baseline · 56\.68%$/)).disabled), false);
 
-            // Back to Model Service restores the bottleneck-pool view.
+            // Back to the Model Service restores the bottleneck-pool view.
             await clickButton(/^Model Service$/);
-            await flush();
-            await clickButton(/^Bottlenecks$/);
             await flush();
             assert.match(doc.body.textContent, /Service-level PD finding/);
             assert.match(doc.body.textContent, /Model Service Pools/);
+            assert.doesNotMatch(doc.body.textContent, /Pool: optimized-baseline/);
         },
     );
 });
@@ -21375,7 +21393,7 @@ function withNodeLevelData(telemetry, { sharedNode = false } = {}) {
     };
 }
 
-test('System, Hardware and Overview power follow the pool scope; shared nodes are flagged, not split', () => {
+test('System and Hardware power follow the pool scope; shared nodes are flagged, not split', () => {
     const multi = withNodeLevelData(makeMultiPoolTelemetry());
     const pd = scopeTelemetryToPool(multi, 'ns-pd');
     const systemHtml = renderToStaticMarkup(<SystemTab telemetry={pd} />);
@@ -21385,14 +21403,6 @@ test('System, Hardware and Overview power follow the pool scope; shared nodes ar
     const hardwareHtml = renderToStaticMarkup(<HardwareTab task={makeRichTask()} telemetry={pd} />);
     assert.match(hardwareHtml, /smc-22/);
     assert.doesNotMatch(hardwareHtml, /smc-18/);
-
-    // Overview power card uses the same pool scope as the per-pod rows.
-    const overviewHtml = renderToStaticMarkup(<OverviewTab task={makeRichTask()} telemetry={pd} />);
-    assert.match(overviewHtml, /Power &amp; Energy · Pool pd-disaggregation/);
-    assert.match(overviewHtml, /241\.07 W/);
-    assert.doesNotMatch(overviewHtml, /723/);
-    const serviceOverview = renderToStaticMarkup(<OverviewTab task={makeRichTask()} telemetry={multi} />);
-    assert.doesNotMatch(serviceOverview, /Power &amp; Energy · Pool/);
 
     const shared = scopeTelemetryToPool(withNodeLevelData(makeMultiPoolTelemetry(), { sharedNode: true }), 'ns-agg');
     const sharedSystem = renderToStaticMarkup(<SystemTab telemetry={shared} />);

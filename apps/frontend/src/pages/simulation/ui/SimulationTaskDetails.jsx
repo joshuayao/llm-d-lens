@@ -2885,8 +2885,8 @@ export default function SimulationTaskDetails({ onNavigate, telemetryRetryDelays
     );
     // Multi-pool Model Services: one workspace-level scope (Model Service or one InferencePool).
     const telemetryPools = useMemo(() => resolveTelemetryPools(effectiveTelemetry), [effectiveTelemetry]);
-    // Requests, Workload and Logs cannot be split by pool: the scope is Model Service there, and the
-    // remembered pool choice comes back on the other tabs.
+    // Overview always shows the whole Model Service, and Requests, Workload and Logs cannot be split
+    // by pool; the remembered pool choice comes back on the other tabs.
     const serviceOnlyHint = telemetryPools.length > 1 ? (SERVICE_ONLY_POST_RUN_TABS[postTab] ?? null) : null;
     const activePool = serviceOnlyHint ? null : (telemetryPools.find((p) => p.id === poolScope) || null);
     const scopedTelemetry = useMemo(
@@ -3358,7 +3358,6 @@ export default function SimulationTaskDetails({ onNavigate, telemetryRetryDelays
                             analysisWindow={analysisWindow}
                             computing={telemetryComputing}
                             onSelectTab={handleSelectTab}
-                            onSelectPool={setPoolScope}
                             onOpenErrorInspector={(filter = 'all') => setErrorInspectorFilter(filter)}
                         />
                     )}

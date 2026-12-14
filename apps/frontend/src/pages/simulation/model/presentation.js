@@ -1087,8 +1087,10 @@ export function scopeTelemetryToPool(telemetry, poolId) {
     return { ...telemetry, server_telemetry: st, forensics, pool_scope: scope };
 }
 
-// Post-run tabs whose data cannot be attributed to a pool (client requests, workload, logs).
+// Post-run tabs that always show the whole Model Service: Overview by design, plus tabs whose data
+// cannot be attributed to a pool (client requests, workload, logs).
 export const SERVICE_ONLY_POST_RUN_TABS = Object.freeze({
+    overview: 'Overview covers the whole Model Service; pool scope applies to other tabs.',
     requests: 'Requests are not attributed to pools; showing Model Service.',
     workload: 'The workload is not attributed to pools; showing Model Service.',
     logs: 'Logs and configuration cover the whole run; showing Model Service.',

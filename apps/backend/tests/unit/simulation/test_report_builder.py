@@ -27942,11 +27942,28 @@ function findByAttr(root, key, val) {
     if (!svc.text.includes(needle)) throw new Error("service scope missing: " + needle);
   }
   if (!pageText("serving").text.includes("Model Service")) throw new Error("scope bar missing on serving page");
+  const ovInitial = pageText("overview");
+  const ovInitialPool = findByAttr(ovInitial.page, "data-pool-scope", "ns-agg");
+  if (!ovInitialPool || ovInitialPool.getAttribute("disabled") !== "disabled") {
+    throw new Error("overview scope must be disabled before any pool is selected");
+  }
+  const ovInitialService = findByAttr(ovInitial.page, "data-pool-scope", "service");
+  if (!ovInitialService || !String(ovInitialService.className).includes("active")) {
+    throw new Error("overview must default to the Model Service scope");
+  }
   const btn = findByAttr(svc.page, "data-pool-scope", "ns-agg");
   if (!btn) throw new Error("pool scope button missing");
   btn._listeners.click.forEach((fn) => fn({ target: btn }));
   const pool = pageText("bottlenecks");
   if (!pool.text.includes("Agg Verdict") || !pool.text.includes("optimized-baseline finding")) throw new Error("pool verdict not shown");
+  const ov = pageText("overview");
+  const ovBtn = findByAttr(ov.page, "data-pool-scope", "ns-agg");
+  if (!ovBtn || ovBtn.getAttribute("disabled") !== "disabled") throw new Error("overview scope must be disabled");
+  if (!ov.text.includes("Overview covers the whole Model Service; pool scope applies to other tabs.")) throw new Error("overview hint missing");
+  const ovSvc = findByAttr(ov.page, "data-pool-scope", "service");
+  if (!ovSvc || !String(ovSvc.className).includes("active")) throw new Error("overview must show Model Service");
+  if (!ov.text.includes("Pool pd-disaggregation: reason")) throw new Error("overview must show the whole-Model-Service verdict");
+  if (ov.text.includes("Pool optimized-baseline")) throw new Error("overview must not show pool metrics");
   const sys = pageText("system").text;
   if (!sys.includes("node-agg") || sys.includes("node-pd")) throw new Error("system page not filtered to pool nodes");
   const req = pageText("requests");

@@ -7998,12 +7998,9 @@
       summarySrv.energy_wh
     );
     const ovFullTokens = firstFinite(fullWin.total_output_tokens, fullWin.output_tokens_total);
-    // Pool scope: power, energy and tok/Wh are the pool's own (client tokens cover every pool).
-    const ovPoolScope = (state.data.forensics && state.data.forensics.pool_scope) || null;
-    const ovPoolSuffix = ovPoolScope ? ` · Pool ${ovPoolScope.name || ovPoolScope.id}` : "";
     const ovTokPerWh = firstFinite(
       energy.output_tokens_per_wh,
-      !ovPoolScope && ovEnergyWh !== null && ovEnergyWh > 0 && ovFullTokens !== null ? ovFullTokens / ovEnergyWh : null
+      ovEnergyWh !== null && ovEnergyWh > 0 && ovFullTokens !== null ? ovFullTokens / ovEnergyWh : null
     );
 
     const kpiGrid = el("div", { className: "grid-kpis grid-kpis-4" }, [
@@ -8014,7 +8011,7 @@
       kpiTile("Error Rate", pct(win.error_rate_pct), `Failed: ${intFmt(win.failed_requests)}`),
       kpiTile("Cached Input Token Share", cachedInputVal, cachedInputSub),
       kpiTile("Peak KV Cache Usage", pct(kvPeakPct), `Prefix Cache Hit Rate: ${pct(hitPct)}`),
-      kpiTile(`${hwLabel} Power (Avg / Peak)${ovPoolSuffix}`, `${num(ovAvgPowerW, 1)} W / ${num(ovPeakPowerW, 1)} W`, `Energy: ${num(ovEnergyWh, 2)} Wh (${num(ovTokPerWh, 1)} tok/Wh)`),
+      kpiTile(`${hwLabel} Power (Avg / Peak)`, `${num(ovAvgPowerW, 1)} W / ${num(ovPeakPowerW, 1)} W`, `Energy: ${num(ovEnergyWh, 2)} Wh (${num(ovTokPerWh, 1)} tok/Wh)`),
     ]);
     pageNode.appendChild(makeSection("o-kpis", "Summary KPIs", `Window: ${state.windowMode}`, kpiGrid));
 
@@ -8491,7 +8488,7 @@
           ? "Cluster total average vs peak power (W) and total energy"
           : "Per-pod average vs peak power (W) and total energy";
     const pwrHost = el("div", { className: "chart-box" });
-    pageNode.appendChild(makeSection("o-power", `${hwLabel} Power & Energy${ovPoolSuffix}`, pwrSubtitle, pwrHost));
+    pageNode.appendChild(makeSection("o-power", `${hwLabel} Power & Energy`, pwrSubtitle, pwrHost));
     if (!ovPowerRows.length && ovEnergyWh !== null) {
       pwrHost.replaceChildren(
         el("div", {
@@ -13756,8 +13753,10 @@
     renderAllPages();
   }
 
-  // Pages whose data cannot be attributed to a pool always show the Model Service.
+  // Pages that always show the whole Model Service: Overview by design, plus data that cannot be
+  // attributed to a pool.
   const SERVICE_ONLY_PAGES = {
+    overview: "Overview covers the whole Model Service; pool scope applies to other tabs.",
     requests: "Requests are not attributed to pools; showing Model Service.",
     workload: "The workload is not attributed to pools; showing Model Service.",
     config: "Logs and configuration cover the whole run; showing Model Service.",
@@ -21336,8 +21335,9 @@
       const div = el("div", { className: `report-page${state.page === p.id ? " active" : ""}`, "data-page": p.id });
       const scopeBar = renderPoolScopeBar(p.id);
       if (scopeBar) div.appendChild(scopeBar);
-      if (SERVICE_ONLY_PAGES[p.id] && state.baseData && state.data !== state.baseData) {
-        // Client-only pages render the Model Service data; the pool choice is kept for other pages.
+      if (SERVICE_ONLY_PAGES[p.id] && state.poolScope && state.baseData) {
+        // A pool is selected: service-only pages render the whole-Model-Service data;
+        // the pool choice is kept for other pages.
         const scoped = state.data;
         state.data = state.baseData;
         try {
