@@ -4671,7 +4671,9 @@ async def test_capture_server_telemetry_merges_multi_namespace_model_service_and
     assert {v["pool"]["attribution"] for v in merged["pools"]} == {"collected"}
     assert merged["pools"][1]["summary"]["request_rate_rps"]["mean"] == pytest.approx(3.0)
     assert [p["pod"] for p in merged["pools"][0]["per_pod"]] == ["vllm-a-0"]
+    # Pool views only carry node data when the source snapshot had it; these fixtures do not.
     assert "per_node" not in merged["pools"][0]
+    assert "per_node" not in merged["pools"][1]
 
     # Weighted GPU utilization by card count (2 cards @ 80% in ns-a, 1 card @ 20% in ns-b -> 60%)
     # and end-to-end collect_post_run_telemetry integration.
@@ -5131,6 +5133,63 @@ async def test_merge_observability_shared_and_partial_overlap_nodes_mixed_weight
     assert res_unavail_partial["status"] == "available"
     assert res_unavail_partial["summary"]["gpu_utilization_percent"]["mean"] == pytest.approx(65.0)
     assert any("ns-unavail" in w and "secret-xyz" not in w for w in res_unavail_partial["warnings"])
+
+
+def test_pool_views_keep_own_per_node_and_device_telemetry() -> None:
+    """Each collected pool view carries its own per_node/device_telemetry while the service merges them."""
+    ts0 = "2026-01-01T00:00:00Z"
+
+    def _snapshot(namespace: str, pod: str, allocated: int, pci_prefix: str) -> dict:
+        devices = [
+            {"node": "smc-18", "pci_bdf": f"0000:{pci_prefix}:{idx:02d}.0", "model": "Accel-A"}
+            for idx in range(allocated)
+        ]
+        return {
+            "status": "available",
+            "step_seconds": 5,
+            "window": {"start": ts0, "end": "2026-01-01T00:00:10Z"},
+            "namespace": namespace,
+            "topology_mode": "aggregated",
+            "nodes": ["smc-18"],
+            "hardware_profiles": [{"id": "prof", "allocated_accelerators": allocated, "models": ["Accel-A"]}],
+            "series": [{"timestamp": ts0, "gpu_utilization_percent": 50.0}],
+            "summary": {},
+            "per_pod": [{"pod": pod, "role": "worker", "node": "smc-18"}],
+            "per_node": [
+                {
+                    "node": "smc-18",
+                    "roles": ["worker"],
+                    "pods": [pod],
+                    "allocated_accelerators": allocated,
+                    "accelerator_capacity": 8,
+                }
+            ],
+            "per_node_series": {"smc-18": [{"timestamp": ts0, "gpu_utilization_percent": 50.0}]},
+            "device_telemetry": {"scope": "allocated-device", "devices": devices},
+        }
+
+    snap_a = _snapshot("ns-a", "vllm-a-0", 1, "3b")
+    snap_b = _snapshot("ns-b", "vllm-b-0", 2, "5e")
+    merged = telemetry_post._merge_observability_snapshots(
+        [snap_a, snap_b], start_iso=ts0, end_iso="2026-01-01T00:00:10Z"
+    )
+    merged["pools"] = [
+        telemetry_post.build_pool_view(snap_a, execution_id="exec-a"),
+        telemetry_post.build_pool_view(snap_b, execution_id="exec-b"),
+    ]
+    cleaned = telemetry_post.sanitize_server_telemetry(merged)
+    assert cleaned is not None
+
+    # Service-level merge contract is unchanged: shared node smc-18 sums allocated accelerators.
+    service_node = next(n for n in cleaned["per_node"] if n["node"] == "smc-18")
+    assert service_node["allocated_accelerators"] == 3
+
+    pools = cleaned["pools"]
+    assert [p["per_node"][0]["allocated_accelerators"] for p in pools] == [1, 2]
+    assert all(p["per_node"][0]["accelerator_capacity"] == 8 for p in pools)
+    assert [len(p["device_telemetry"]["devices"]) for p in pools] == [1, 2]
+    assert [p["device_telemetry"]["scope"] for p in pools] == ["allocated-device", "allocated-device"]
+    assert [p["per_node_series"]["smc-18"][0]["gpu_utilization_percent"] for p in pools] == [50.0, 50.0]
 
 
 def test_sanitize_and_merge_role_separated_observability_snapshots() -> None:
@@ -10764,16 +10823,24 @@ def test_v12_per_pod_restarts_phase_sanitization_and_merge_cache_config() -> Non
 
 
 @pytest.mark.asyncio
-async def test_capture_and_refresh_server_telemetry_prometheus_only_ksm_and_dra_zero_k8s_calls(
+async def test_capture_and_refresh_server_telemetry_prometheus_only_only_reads_resourceclaims(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """capture_server_telemetry & refresh_persisted_server_telemetry make zero K8s calls across KSM & DRA."""
+    """Prometheus-only capture keeps collectors K8s-free but may read namespace ResourceClaims for DRA."""
     from llm_d_lens.hardware.registry import get_profile
 
     async def _forbid_k8s(*_args, **_kwargs):
         raise AssertionError("Kubernetes API must not be called during post-run or persisted refresh")
 
     monkeypatch.setattr(profiling_service, "list_resources", _forbid_k8s)
+    claim_resources: list[str] = []
+
+    async def _record_claim_query(resource: str, **_kwargs):
+        claim_resources.append(resource)
+        return {"items": []}
+
+    monkeypatch.setattr(telemetry_post, "kubeconfig_environment", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(telemetry_post, "query_resource", _record_claim_query)
     if hasattr(profiling_service, "_discover_epp_service"):
         monkeypatch.setattr(profiling_service, "_discover_epp_service", _forbid_k8s)
     monkeypatch.setattr(
@@ -11144,6 +11211,56 @@ async def test_capture_and_refresh_server_telemetry_prometheus_only_ksm_and_dra_
     assert res_expired["per_pod"][0]["restarts"] == 4
     assert res_expired["per_pod"][0]["phase"] == "Running"
     assert res_expired["summary"]["request_rate_rps"]["mean"] == 9.0
+
+    # The only Kubernetes inventory read a capture may make is the namespace
+    # ResourceClaim lookup for DRA; collectors still never call pods/nodes/slices.
+    # Exercise one DRA-profile capture so a missing claim read cannot pass silently.
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(
+            return_value={
+                "status": "available",
+                "namespace": "ns-dra-claim",
+                "series": [{"timestamp": "2026-01-01T00:00:00Z", "request_rate_rps": 1.0}],
+                "summary": {},
+                "per_pod": [{"pod": "worker-0", "role": "worker", "node": "node-dra-1", "namespace": "ns-dra-claim"}],
+                "per_node": [
+                    {
+                        "node": "node-dra-1",
+                        "roles": ["worker"],
+                        "pods": ["worker-0"],
+                        "pod_count": 1,
+                        "allocated_accelerators": 1,
+                    }
+                ],
+                "hardware_profiles": [
+                    {
+                        "id": "intel-xpu",
+                        "display_name": "Intel GPU",
+                        "vendor": "intel",
+                        "models": [],
+                        "allocated_accelerators": 1,
+                        "allocation_join": "dra",
+                    }
+                ],
+                "device_telemetry": {"scope": "allocated-device", "devices": []},
+            }
+        ),
+    )
+    task_claims = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra-claim",
+    )
+    res_claims = await telemetry_post.capture_server_telemetry(
+        task_claims,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+    assert res_claims["device_telemetry"]["allocation"][0]["status"] == "empty"
+    assert claim_resources == ["resourceclaims.resource.k8s.io"]
 
 
 @pytest.mark.asyncio
@@ -15426,3 +15543,768 @@ async def test_post_run_verify_timeout_still_completes_with_warning(monkeypatch,
     assert task.id not in simulation_service.finalizing_tasks
     assert any("context verification timed out" in warning for warning in task.result.warnings)
     simulation_service.reset_service_state()
+
+
+def _dra_snapshot(*, per_pod=None, per_node=None, profiles=None, namespace="ns-dra"):
+    return {
+        "status": "available",
+        "namespace": namespace,
+        "window": {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:01:00Z"},
+        "nodes": ["node-a"],
+        "series": [{"timestamp": "2026-01-01T00:00:00Z", "request_rate_rps": 1.0}],
+        "summary": {"request_rate_rps": {"mean": 1.0}},
+        "per_pod": per_pod
+        if per_pod is not None
+        else [
+            {"pod": "pod-a", "role": "worker", "node": "node-a", "namespace": namespace},
+            {"pod": "pod-b", "role": "worker", "node": "node-a", "namespace": namespace},
+        ],
+        "per_node": per_node
+        if per_node is not None
+        else [
+            {
+                "node": "node-a",
+                "roles": ["worker"],
+                "pods": ["pod-a", "pod-b"],
+                "pod_count": 2,
+                "allocated_accelerators": 2,
+            }
+        ],
+        "hardware_profiles": profiles
+        if profiles is not None
+        else [
+            {
+                "id": "intel-xpu",
+                "display_name": "Intel GPU",
+                "vendor": "intel",
+                "models": ["model-a"],
+                "allocated_accelerators": 2,
+                "allocation_join": "dra",
+            }
+        ],
+        "device_telemetry": {"scope": "exporter-pod-labels", "devices": []},
+    }
+
+
+def _dra_claim(namespace, pod, count, driver="gpu.intel.com"):
+    return {
+        "metadata": {"namespace": namespace, "name": f"{pod}-claim"},
+        "status": {
+            "reservedFor": [{"resource": "pods", "name": pod}],
+            "allocation": {"devices": {"results": [{"driver": driver} for _ in range(count)]}},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_capture_backfills_exact_dra_claim_accelerator_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DRA ResourceClaims backfill per-Pod, per-Node and per-Profile exact accelerator counts."""
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(return_value=_dra_snapshot()),
+    )
+    claim_read_modes: list[bool] = []
+
+    async def _read_claims(cluster_id: str | None, namespace: str | None):
+        claim_read_modes.append(profiling_service._PROMETHEUS_ONLY_MODE.get())
+        return (
+            [
+                _dra_claim("ns-dra", "pod-a", 1),
+                _dra_claim("ns-dra", "pod-b", 2),
+            ],
+            "ok",
+        )
+
+    read_claims = AsyncMock(side_effect=_read_claims)
+    monkeypatch.setattr(telemetry_post, "_read_namespace_resource_claims", read_claims)
+    task = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+
+    read_claims.assert_awaited_once_with("c-1", "ns-dra")
+    assert claim_read_modes == [False]
+    pods = {pod["pod"]: pod for pod in res["per_pod"]}
+    assert pods["pod-a"]["allocated_accelerators"] == 1
+    assert pods["pod-b"]["allocated_accelerators"] == 2
+    assert pods["pod-a"]["allocated_accelerators_source"] == "dra-resource-claims"
+    assert pods["pod-b"]["allocated_accelerators_source"] == "dra-resource-claims"
+    assert res["per_node"][0]["allocated_accelerators"] == 3
+    assert res["per_node"][0]["allocated_accelerators_source"] == "dra-resource-claims"
+    assert res["hardware_profiles"][0]["allocated_accelerators"] == 3
+    assert res["hardware_profiles"][0]["allocated_accelerators_source"] == "dra-resource-claims"
+    allocation = res["device_telemetry"]["allocation"][0]
+    assert allocation["source"] == "dra-resource-claims"
+    assert allocation["status"] == "ok"
+    assert allocation["namespace"] == "ns-dra"
+    assert not any("resourceclaims.resource.k8s.io" in warning for warning in res.get("warnings") or ())
+
+
+@pytest.mark.asyncio
+async def test_capture_partial_claim_backfill_labels_uncovered_pods_and_node_as_probe_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pods without claims keep probe values labelled as probes, and the node total stays a lower bound."""
+    snapshot = _dra_snapshot(
+        per_pod=[
+            {"pod": "pod-a", "role": "worker", "node": "node-a", "namespace": "ns-dra"},
+            {
+                "pod": "pod-b",
+                "role": "worker",
+                "node": "node-a",
+                "namespace": "ns-dra",
+                "allocated_accelerators": 2,
+            },
+        ],
+        per_node=[
+            {
+                "node": "node-a",
+                "roles": ["worker"],
+                "pods": ["pod-a", "pod-b"],
+                "pod_count": 2,
+                "allocated_accelerators": 4,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(return_value=snapshot),
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "_read_namespace_resource_claims",
+        AsyncMock(return_value=([_dra_claim("ns-dra", "pod-a", 1)], "ok")),
+    )
+    task = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+
+    pods = {pod["pod"]: pod for pod in res["per_pod"]}
+    assert pods["pod-a"]["allocated_accelerators"] == 1
+    assert pods["pod-a"]["allocated_accelerators_source"] == "dra-resource-claims"
+    assert pods["pod-b"]["allocated_accelerators"] == 2
+    assert pods["pod-b"]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    assert res["per_node"][0]["allocated_accelerators"] == 3
+    assert res["per_node"][0]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    assert res["hardware_profiles"][0]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    allocation = res["device_telemetry"]["allocation"][0]
+    assert allocation["source"] == "pod-accelerator-probes"
+    assert allocation["status"] == "ok"
+    assert "partial coverage" in allocation["reason"].lower()
+
+
+def test_merge_per_node_entries_keeps_probe_lower_bound_on_mixed_sources() -> None:
+    """Merging mixed per-node sources keeps a probe lower-bound label instead of omitting it."""
+    merged = telemetry_post._merge_per_node_entries(
+        [
+            {
+                "per_node": [
+                    {
+                        "node": "node-a",
+                        "roles": ["worker"],
+                        "pods": ["pod-a"],
+                        "allocated_accelerators": 1,
+                        "allocated_accelerators_source": "dra-resource-claims",
+                    }
+                ]
+            },
+            {
+                "per_node": [
+                    {
+                        "node": "node-a",
+                        "roles": ["worker"],
+                        "pods": ["pod-b"],
+                        "allocated_accelerators": 2,
+                        "allocated_accelerators_source": "pod-accelerator-probes",
+                    }
+                ]
+            },
+        ]
+    )
+    assert len(merged) == 1
+    assert merged[0]["allocated_accelerators"] == 3
+    assert merged[0]["allocated_accelerators_source"] == "pod-accelerator-probes"
+
+
+@pytest.mark.parametrize("second_source", ["pod-accelerator-probes", None])
+def test_merge_observability_snapshots_merges_hardware_profile_sources_conservatively(
+    second_source: str | None,
+) -> None:
+    """Merging a DRA-sourced profile with a probe or unsourced profile keeps a lower-bound label."""
+    ts0 = "2026-01-01T00:00:00Z"
+    second_profile: dict[str, object] = {
+        "id": "intel-xpu",
+        "allocated_accelerators": 2,
+        "allocation_join": "dra",
+    }
+    if second_source is not None:
+        second_profile["allocated_accelerators_source"] = second_source
+    merged = telemetry_post._merge_observability_snapshots(
+        [
+            {
+                "status": "available",
+                "namespace": "ns-a",
+                "window": {"start": ts0, "end": "2026-01-01T00:01:00Z"},
+                "step_seconds": 5,
+                "hardware_profiles": [
+                    {
+                        "id": "intel-xpu",
+                        "allocated_accelerators": 1,
+                        "allocation_join": "dra",
+                        "allocated_accelerators_source": "dra-resource-claims",
+                    }
+                ],
+                "series": [{"timestamp": ts0, "running_requests": 1.0}],
+                "summary": {},
+            },
+            {
+                "status": "available",
+                "namespace": "ns-b",
+                "window": {"start": ts0, "end": "2026-01-01T00:01:00Z"},
+                "step_seconds": 5,
+                "hardware_profiles": [second_profile],
+                "series": [{"timestamp": ts0, "running_requests": 2.0}],
+                "summary": {},
+            },
+        ],
+        start_iso=ts0,
+        end_iso="2026-01-01T00:01:00Z",
+    )
+    assert len(merged["hardware_profiles"]) == 1
+    profile = merged["hardware_profiles"][0]
+    assert profile["allocated_accelerators"] == 3
+    assert profile["allocated_accelerators_source"] == "pod-accelerator-probes"
+
+
+@pytest.mark.parametrize("read_status", ["forbidden", "unavailable", "namespace-missing"])
+@pytest.mark.asyncio
+async def test_capture_unreadable_resourceclaims_keeps_probe_values_and_warns(
+    monkeypatch: pytest.MonkeyPatch,
+    read_status: str,
+) -> None:
+    """An unreadable ResourceClaim degrades honestly to probe values with an actionable warning."""
+    snapshot = _dra_snapshot(
+        per_pod=[
+            {
+                "pod": "pod-a",
+                "role": "worker",
+                "node": "node-a",
+                "namespace": "ns-dra",
+                "allocated_accelerators": 4,
+            },
+            {"pod": "pod-b", "role": "worker", "node": "node-a", "namespace": "ns-dra"},
+        ],
+        per_node=[
+            {
+                "node": "node-a",
+                "roles": ["worker"],
+                "pods": ["pod-a", "pod-b"],
+                "pod_count": 2,
+                "allocated_accelerators": 4,
+            }
+        ],
+        profiles=[
+            {
+                "id": "intel-xpu",
+                "display_name": "Intel GPU",
+                "vendor": "intel",
+                "models": ["model-a"],
+                "allocated_accelerators": 4,
+                "allocation_join": "dra",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(return_value=snapshot),
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "_read_namespace_resource_claims",
+        AsyncMock(return_value=([], read_status)),
+    )
+    task = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+
+    pods = {pod["pod"]: pod for pod in res["per_pod"]}
+    assert pods["pod-a"]["allocated_accelerators"] == 4
+    assert pods["pod-a"]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    assert "allocated_accelerators" not in pods["pod-b"]
+    assert res["per_node"][0]["allocated_accelerators"] == 4
+    assert res["per_node"][0]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    assert res["hardware_profiles"][0]["allocated_accelerators"] == 4
+    assert res["hardware_profiles"][0]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    allocation = res["device_telemetry"]["allocation"][0]
+    assert allocation["source"] == "pod-accelerator-probes"
+    assert allocation["status"] == read_status
+    assert any("ns-dra" in warning for warning in res["warnings"])
+    assert any("resourceclaims.resource.k8s.io" in warning for warning in res["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_capture_empty_resourceclaims_does_not_fabricate_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty ResourceClaim list keeps probe semantics and adds no permission warning."""
+    snapshot = _dra_snapshot(
+        per_pod=[
+            {"pod": "pod-a", "role": "worker", "node": "node-a", "namespace": "ns-dra"},
+            {"pod": "pod-b", "role": "worker", "node": "node-a", "namespace": "ns-dra"},
+        ],
+        per_node=[
+            {
+                "node": "node-a",
+                "roles": ["worker"],
+                "pods": ["pod-a", "pod-b"],
+                "pod_count": 2,
+                "allocated_accelerators": 1,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(return_value=snapshot),
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "_read_namespace_resource_claims",
+        AsyncMock(return_value=([], "empty")),
+    )
+    task = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+
+    for pod in res["per_pod"]:
+        assert "allocated_accelerators" not in pod
+    assert res["per_node"][0]["allocated_accelerators"] == 1
+    assert res["per_node"][0]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    assert res["hardware_profiles"][0]["allocated_accelerators"] == 2
+    assert res["hardware_profiles"][0]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    allocation = res["device_telemetry"]["allocation"][0]
+    assert allocation["source"] == "pod-accelerator-probes"
+    assert allocation["status"] == "empty"
+    assert not any("resourceclaims.resource.k8s.io" in warning for warning in res.get("warnings") or ())
+
+
+@pytest.mark.asyncio
+async def test_capture_non_dra_profile_does_not_read_resourceclaims(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-DRA profiles add no Kubernetes claim read to prometheus-only capture.
+
+    Known limitation: a plugin-mode profile inferred from a Prometheus/KSM fallback
+    keeps its profile-default ``allocation_join="dra"``, so it still issues one
+    bounded ResourceClaim read (restricted accounts get a harmless warning).
+    """
+    snapshot = _dra_snapshot(
+        profiles=[
+            {
+                "id": "nvidia",
+                "display_name": "NVIDIA GPU",
+                "vendor": "nvidia",
+                "models": ["model-a"],
+                "allocated_accelerators": 2,
+                "allocation_join": "none",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(return_value=snapshot),
+    )
+    read_claims = AsyncMock(side_effect=AssertionError("non-DRA capture must not read ResourceClaims"))
+    monkeypatch.setattr(telemetry_post, "_read_namespace_resource_claims", read_claims)
+    task = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+
+    read_claims.assert_not_awaited()
+    assert "allocation" not in res["device_telemetry"]
+    assert res["hardware_profiles"][0]["allocated_accelerators"] == 2
+
+
+def test_claim_read_status_from_error_classifies_k8s_failures() -> None:
+    from kubernetes.aio.client.exceptions import ApiException
+
+    assert telemetry_post._claim_read_status_from_error(ApiException(status=403, reason="forbidden")) == "forbidden"
+    assert (
+        telemetry_post._claim_read_status_from_error(
+            ApiException(status=404, reason="Kubernetes resource type is not served")
+        )
+        == "unavailable"
+    )
+    assert (
+        telemetry_post._claim_read_status_from_error(ApiException(status=404, reason="namespaces not found"))
+        == "namespace-missing"
+    )
+    assert telemetry_post._claim_read_status_from_error(TimeoutError("timed out")) == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_capture_dra_profiles_use_own_driver_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each DRA hardware profile counts only its own driver's exclusive devices."""
+    snapshot = _dra_snapshot(
+        profiles=[
+            {
+                "id": "intel-xpu",
+                "display_name": "Intel GPU",
+                "vendor": "intel",
+                "models": ["model-a"],
+                "allocated_accelerators": 3,
+                "allocation_join": "dra",
+            },
+            {
+                "id": "nvidia",
+                "display_name": "NVIDIA GPU",
+                "vendor": "nvidia",
+                "models": ["model-b"],
+                "allocated_accelerators": 3,
+                "allocation_join": "dra",
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(return_value=snapshot),
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "_read_namespace_resource_claims",
+        AsyncMock(
+            return_value=(
+                [
+                    _dra_claim("ns-dra", "pod-a", 1, driver="gpu.intel.com"),
+                    _dra_claim("ns-dra", "pod-b", 2, driver="gpu.nvidia.com"),
+                ],
+                "ok",
+            )
+        ),
+    )
+    task = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+
+    pods = {pod["pod"]: pod for pod in res["per_pod"]}
+    assert pods["pod-a"]["allocated_accelerators"] == 1
+    assert pods["pod-b"]["allocated_accelerators"] == 2
+    assert res["per_node"][0]["allocated_accelerators"] == 3
+    profiles = {profile["id"]: profile for profile in res["hardware_profiles"]}
+    assert profiles["intel-xpu"]["allocated_accelerators"] == 1
+    assert profiles["nvidia"]["allocated_accelerators"] == 2
+    assert profiles["intel-xpu"]["allocated_accelerators_source"] == "dra-resource-claims"
+    assert profiles["nvidia"]["allocated_accelerators_source"] == "dra-resource-claims"
+
+
+@pytest.mark.asyncio
+async def test_capture_resourceclaims_without_exclusive_devices_reports_no_exclusive_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = _dra_snapshot(
+        per_pod=[
+            {
+                "pod": "pod-a",
+                "role": "worker",
+                "node": "node-a",
+                "namespace": "ns-dra",
+                "allocated_accelerators": 4,
+            },
+            {
+                "pod": "pod-b",
+                "role": "worker",
+                "node": "node-a",
+                "namespace": "ns-dra",
+                "allocated_accelerators": 4,
+            },
+        ],
+        per_node=[
+            {
+                "node": "node-a",
+                "roles": ["worker"],
+                "pods": ["pod-a", "pod-b"],
+                "pod_count": 2,
+                "allocated_accelerators": 4,
+            }
+        ],
+        profiles=[
+            {
+                "id": "intel-xpu",
+                "display_name": "Intel GPU",
+                "vendor": "intel",
+                "models": ["model-a"],
+                "allocated_accelerators": 4,
+                "allocation_join": "dra",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(return_value=snapshot),
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "_read_namespace_resource_claims",
+        AsyncMock(
+            return_value=(
+                [_dra_claim("ns-dra", "pod-a", 1, driver="other.example.com")],
+                "ok",
+            )
+        ),
+    )
+    task = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+
+    pods = {pod["pod"]: pod for pod in res["per_pod"]}
+    assert pods["pod-a"]["allocated_accelerators"] == 4
+    assert pods["pod-a"]["allocated_accelerators_source"] == "pod-accelerator-probes"
+    assert res["per_node"][0]["allocated_accelerators"] == 4
+    assert res["hardware_profiles"][0]["allocated_accelerators"] == 4
+    allocation = res["device_telemetry"]["allocation"][0]
+    assert allocation["source"] == "pod-accelerator-probes"
+    assert allocation["status"] == "no-exclusive-claims"
+    assert "counted per Pod" not in allocation["reason"]
+    assert "no exclusive" in allocation["reason"].lower()
+    assert not any("resourceclaims.resource.k8s.io" in warning for warning in res.get("warnings") or ())
+
+
+@pytest.mark.asyncio
+async def test_capture_claim_backfill_aligns_device_allocated_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    node_a_devices = [
+        {"device_id": "0000:03:00.0", "pci_bdf": "0000:03:00.0", "allocated": True},
+        {"device_id": "0000:04:00.0", "pci_bdf": "0000:04:00.0", "allocated": True},
+        {"device_id": "0000:05:00.0", "pci_bdf": "0000:05:00.0", "allocated": True},
+    ]
+    node_b_devices = [
+        {"device_id": "0000:06:00.0", "pci_bdf": "0000:06:00.0", "allocated": True},
+    ]
+    snapshot = _dra_snapshot(
+        per_pod=[
+            {"pod": "pod-a", "role": "worker", "node": "node-a", "namespace": "ns-dra"},
+            {"pod": "pod-b", "role": "worker", "node": "node-b", "namespace": "ns-dra"},
+        ],
+        per_node=[
+            {
+                "node": "node-a",
+                "roles": ["worker"],
+                "pods": ["pod-a"],
+                "pod_count": 1,
+                "allocated_accelerators": 3,
+                "devices": node_a_devices,
+            },
+            {
+                "node": "node-b",
+                "roles": ["worker"],
+                "pods": ["pod-b"],
+                "pod_count": 1,
+                "allocated_accelerators": 1,
+                "devices": node_b_devices,
+            },
+        ],
+        profiles=[
+            {
+                "id": "intel-xpu",
+                "display_name": "Intel GPU",
+                "vendor": "intel",
+                "models": ["model-a"],
+                "allocated_accelerators": 4,
+                "allocation_join": "dra",
+            }
+        ],
+    )
+    snapshot["device_telemetry"]["devices"] = [{"node": "node-a", **dev} for dev in copy.deepcopy(node_a_devices)] + [
+        {"node": "node-b", **dev} for dev in copy.deepcopy(node_b_devices)
+    ]
+    monkeypatch.setattr(
+        telemetry_post,
+        "collect_namespace_observability",
+        AsyncMock(return_value=snapshot),
+    )
+    monkeypatch.setattr(
+        telemetry_post,
+        "_read_namespace_resource_claims",
+        AsyncMock(
+            return_value=(
+                [_dra_claim("ns-dra", "pod-a", 2), _dra_claim("ns-dra", "pod-b", 2)],
+                "ok",
+            )
+        ),
+    )
+    task = _make_task(
+        endpoint_mode="in-cluster",
+        endpoint_cluster_id="c-1",
+        endpoint_namespace="ns-dra",
+    )
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+    )
+
+    nodes = {node["node"]: node for node in res["per_node"]}
+    node_a = nodes["node-a"]
+    assert node_a["allocated_accelerators"] == 2
+    assert sum(1 for dev in node_a["devices"] if dev.get("allocated") is True) == 2
+    assert sum(1 for dev in node_a["devices"] if dev.get("allocated") is False) == 1
+    # Exact count exceeds observed identities: never fabricate extra allocated devices.
+    node_b = nodes["node-b"]
+    assert node_b["allocated_accelerators"] == 2
+    assert sum(1 for dev in node_b["devices"] if dev.get("allocated") is True) == 1
+
+    device_telemetry_devices = res["device_telemetry"]["devices"]
+    assert (
+        sum(1 for dev in device_telemetry_devices if dev.get("node") == "node-a" and dev.get("allocated") is True) == 2
+    )
+    assert (
+        sum(1 for dev in device_telemetry_devices if dev.get("node") == "node-b" and dev.get("allocated") is True) == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_capture_two_namespace_dra_pools_keep_own_node_and_profile_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _ns_snapshot(namespace: str, pod: str, prefix: str) -> dict:
+        devices = [
+            {
+                "device_id": f"0000:{prefix}:{idx:02d}.0",
+                "pci_bdf": f"0000:{prefix}:{idx:02d}.0",
+                "allocated": True,
+            }
+            for idx in range(2)
+        ]
+        snapshot = _dra_snapshot(
+            namespace=namespace,
+            per_pod=[{"pod": pod, "role": "worker", "node": "smc-18", "namespace": namespace}],
+            per_node=[
+                {
+                    "node": "smc-18",
+                    "roles": ["worker"],
+                    "pods": [pod],
+                    "pod_count": 1,
+                    "allocated_accelerators": 2,
+                    "devices": devices,
+                }
+            ],
+            profiles=[
+                {
+                    "id": "intel-xpu",
+                    "display_name": "Intel GPU",
+                    "vendor": "intel",
+                    "models": ["model-a"],
+                    "allocated_accelerators": 2,
+                    "allocation_join": "dra",
+                }
+            ],
+        )
+        snapshot["nodes"] = ["smc-18"]
+        snapshot["device_telemetry"]["devices"] = [{"node": "smc-18", **dev} for dev in copy.deepcopy(devices)]
+        return snapshot
+
+    async def _collect(_cluster_id, namespace, _start_iso, _end_iso, **_kwargs):
+        if namespace == "ns-a":
+            return _ns_snapshot("ns-a", "pool-a-worker-0", "3b")
+        return _ns_snapshot("ns-b", "pool-b-worker-0", "5e")
+
+    read_namespaces: list[str | None] = []
+
+    async def _read_claims(_cluster_id: str | None, namespace: str | None):
+        read_namespaces.append(namespace)
+        if namespace == "ns-a":
+            return [_dra_claim("ns-a", "pool-a-worker-0", 1)], "ok"
+        if namespace == "ns-b":
+            return [_dra_claim("ns-b", "pool-b-worker-0", 2)], "ok"
+        return [], "namespace-missing"
+
+    monkeypatch.setattr(telemetry_post, "collect_namespace_observability", _collect)
+    monkeypatch.setattr(telemetry_post, "_read_namespace_resource_claims", _read_claims)
+    task = _make_task(endpoint_mode="in-cluster", endpoint_cluster_id="c-1")
+
+    res = await telemetry_post.capture_server_telemetry(
+        task,
+        start_iso="2026-01-01T00:00:00Z",
+        end_iso="2026-01-01T00:01:00Z",
+        client_series={"duration_seconds": 60.0},
+        target_deployments=[
+            {"namespace": "ns-a", "cluster_id": "c-1"},
+            {"namespace": "ns-b", "cluster_id": "c-1"},
+        ],
+    )
+
+    assert read_namespaces == ["ns-a", "ns-b"]
+    service_node = next(node for node in res["per_node"] if node["node"] == "smc-18")
+    assert service_node["allocated_accelerators"] == 3
+    assert service_node["allocated_accelerators_source"] == "dra-resource-claims"
+    pools = res["pools"]
+    assert [pool["per_node"][0]["allocated_accelerators"] for pool in pools] == [1, 2]
+    assert [pool["hardware_profiles"][0]["allocated_accelerators"] for pool in pools] == [1, 2]
+    assert isinstance(res["device_telemetry"]["allocation"], list)
+    assert [entry["namespace"] for entry in res["device_telemetry"]["allocation"]] == ["ns-a", "ns-b"]
+    assert all(isinstance(pool["device_telemetry"]["allocation"], list) for pool in pools)

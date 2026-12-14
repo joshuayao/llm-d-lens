@@ -8404,6 +8404,7 @@ async def _collect_observability_window(
                 ),
                 "models": models,
                 "allocated_accelerators": alloc_count,
+                "allocation_join": profile.telemetry.allocation_join if profile.telemetry else None,
             }
         )
         if models:

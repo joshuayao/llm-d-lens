@@ -38,6 +38,7 @@ import {
     isLegacyPooledPd,
     isBenchmarkRunnerPod,
     mergePrometheusMetrics,
+    normalizeAllocationTelemetry,
     normalizeStageStackSeries,
     numberAt,
     resolveCachedInputTokenShare,
@@ -4680,6 +4681,7 @@ test('buildModelServicePoolSummary and scopeTelemetryToPool swap pool-level data
 
     const agg = scopeTelemetryToPool(telemetry, 'ns-agg');
     assert.equal(agg.pool_scope.name, 'baseline');
+    assert.equal(agg.pool_scope.hardware_attribution, 'pool');
     assert.equal(agg.forensics.verdict.code, 'healthy');
     assert.deepEqual(agg.forensics.findings, []);
     assert.equal(agg.forensics.service_summary, MULTI_POOL_FORENSICS.service_summary);
@@ -4721,6 +4723,19 @@ function makeTwoPoolNodeTelemetry({ sharedNode = false } = {}) {
         ? [nodeRow('node-a', ['base-worker', 'pd-decode'], 1500, 900)]
         : [nodeRow('node-a', ['base-worker'], 1400, 480), nodeRow('node-b', ['pd-decode'], 1600, 240)];
     const nodeSeries = (node, host) => [{ timestamp: '2026-01-01T00:00:00.130Z', host_power_watts: host, cpu_usage_percent: 10, gpu_power_watts: 480 }];
+    // Each collected pool view carries its own node rows, devices and hardware profile counts.
+    const poolNodeView = (node, pods, alloc, deviceCount) => {
+        const baseRow = perNode.find((r) => r.node === node);
+        const devices = Array.from({ length: deviceCount }, (_, i) => ({ node, pci_bdf: `${node}-${i}`, allocated: true }));
+        return {
+            nodes: [node],
+            per_node: [{ ...baseRow, pods, pod_count: pods.length, allocated_accelerators: alloc, accelerator_capacity: 8, devices }],
+            per_node_series: { [node]: nodeSeries(node, baseRow.host_power_watts.mean) },
+            device_telemetry: { scope: 'allocated-device', devices },
+            hardware_profiles: [{ id: 'accel', models: ['Accel-X'], allocated_accelerators: alloc }],
+            accelerator_summary: 'Accel-X',
+        };
+    };
     return {
         forensics: MULTI_POOL_FORENSICS,
         client_series: { windows: { full: { request_count: 92 } } },
@@ -4752,6 +4767,7 @@ function makeTwoPoolNodeTelemetry({ sharedNode = false } = {}) {
                         { pod: 'base-epp-abc12-xyz12', role: 'epp', namespace: 'ns-agg' },
                         { pod: 'base-worker', role: 'worker', namespace: 'ns-agg', node: 'node-a' },
                     ],
+                    ...poolNodeView('node-a', ['base-worker'], 1, 1),
                 },
                 {
                     pool: { id: 'ns-pd', name: 'pd', request_share_pct: 40 },
@@ -4759,6 +4775,7 @@ function makeTwoPoolNodeTelemetry({ sharedNode = false } = {}) {
                     summary: {},
                     series: [],
                     per_pod: [{ pod: 'pd-decode', role: 'decode', namespace: 'ns-pd', node: pdNode }],
+                    ...poolNodeView(pdNode, ['pd-decode'], 2, 2),
                 },
             ],
         },
@@ -4767,7 +4784,8 @@ function makeTwoPoolNodeTelemetry({ sharedNode = false } = {}) {
 
 test('scopeTelemetryToPool filters nodes, devices, power and energy to the pool', () => {
     const telemetry = makeTwoPoolNodeTelemetry();
-    const pd = scopeTelemetryToPool(telemetry, 'ns-pd').server_telemetry;
+    const pdScoped = scopeTelemetryToPool(telemetry, 'ns-pd');
+    const pd = pdScoped.server_telemetry;
     assert.deepEqual(pd.per_node.map((r) => r.node), ['node-b']);
     assert.deepEqual(Object.keys(pd.per_node_series), ['node-b']);
     assert.deepEqual(pd.nodes, ['node-b']);
@@ -4782,12 +4800,25 @@ test('scopeTelemetryToPool filters nodes, devices, power and energy to the pool'
     assert.equal(pd.energy.accelerator_avg_power_watts, 240);
     assert.equal(pd.energy.accelerator_energy_wh, 24);
     assert.equal(pd.energy.output_tokens_per_wh, (120 * 3600) / 240);
-    assert.equal(pd.hardware_profiles[0].allocated_accelerators, 1);
+    // Collected pool hardware wins over the merged baseline: this pool owns 2 of the node's 8 cards.
+    assert.equal(pd.hardware_profiles[0].allocated_accelerators, 2);
+    assert.equal(pd.per_node[0].allocated_accelerators, 2);
+    assert.equal(pd.per_node[0].accelerator_capacity, 8);
+    assert.equal(pd.device_telemetry.devices.length, 2);
+    assert.equal(pd.accelerator_summary, 'Accel-X');
     assert.equal(pd.series[0].host_power_watts, 1600);
-    const agg = scopeTelemetryToPool(telemetry, 'ns-agg').server_telemetry;
+    assert.equal(pdScoped.pool_scope.hardware_attribution, 'pool');
+    const aggScoped = scopeTelemetryToPool(telemetry, 'ns-agg');
+    const agg = aggScoped.server_telemetry;
     assert.deepEqual(agg.per_node.map((r) => r.node), ['node-a']);
     assert.equal(agg.summary.gpu_power_watts.mean, 480);
     assert.equal(agg.series[0].kv_cache_usage_percent, 20);
+    // The same shared capacity is reported per pool, with each pool's own allocated cards/devices.
+    assert.equal(agg.per_node[0].allocated_accelerators, 1);
+    assert.equal(agg.per_node[0].accelerator_capacity, 8);
+    assert.equal(agg.device_telemetry.devices.length, 1);
+    assert.equal(agg.hardware_profiles[0].allocated_accelerators, 1);
+    assert.equal(aggScoped.pool_scope.hardware_attribution, 'pool');
 });
 
 test('scopeTelemetryToPool keeps shared nodes whole and flags them instead of splitting node metrics', () => {
@@ -4802,4 +4833,176 @@ test('scopeTelemetryToPool keeps shared nodes whole and flags them instead of sp
     assert.deepEqual(st.device_telemetry.devices.map((d) => d.pci_bdf), ['node-a-0']);
     assert.equal(st.system.host_power_watts, 1500);
     assert.equal(st.summary.gpu_power_watts.mean, 480);
+    // Shared-node detection still uses the merged rows even though each pool has its own view.
+    assert.equal(scoped.pool_scope.hardware_attribution, 'pool');
+    assert.equal(st.per_node[0].allocated_accelerators, 1);
+    const pdScoped = scopeTelemetryToPool(telemetry, 'ns-pd');
+    assert.deepEqual(pdScoped.pool_scope.shared_nodes, ['node-a']);
+    assert.deepEqual(pdScoped.server_telemetry.per_node[0].shared_with_pools, ['baseline']);
+    assert.equal(pdScoped.server_telemetry.per_node[0].allocated_accelerators, 2);
+    assert.equal(pdScoped.server_telemetry.device_telemetry.devices.length, 2);
+});
+
+test('scopeTelemetryToPool reports merged hardware attribution when pool views carry no hardware fields', () => {
+    const telemetry = makeTwoPoolNodeTelemetry();
+    for (const view of telemetry.server_telemetry.pools) {
+        for (const key of ['nodes', 'per_node', 'per_node_series', 'device_telemetry', 'hardware_profiles', 'accelerator_summary']) {
+            delete view[key];
+        }
+    }
+    const scoped = scopeTelemetryToPool(telemetry, 'ns-pd');
+    assert.equal(scoped.pool_scope.hardware_attribution, 'merged');
+    // Hardware falls back to the merged Model Service rows/nodes filtered to this pool.
+    assert.deepEqual(scoped.server_telemetry.per_node.map((r) => r.node), ['node-b']);
+    assert.deepEqual(scoped.server_telemetry.nodes, ['node-b']);
+    assert.deepEqual(Object.keys(scoped.server_telemetry.per_node_series), ['node-b']);
+    assert.equal(scoped.server_telemetry.per_node[0].allocated_accelerators, 1);
+
+    // Without any source on the filtered rows, the merged profile's stale source is dropped.
+    telemetry.server_telemetry.hardware_profiles = [{
+        id: 'accel',
+        models: ['Accel-X'],
+        allocated_accelerators: 3,
+        allocated_accelerators_source: 'dra-resource-claims',
+    }];
+    const noSourceScoped = scopeTelemetryToPool(telemetry, 'ns-pd');
+    assert.equal(noSourceScoped.server_telemetry.hardware_profiles[0].allocated_accelerators, 1);
+    assert.equal('allocated_accelerators_source' in noSourceScoped.server_telemetry.hardware_profiles[0], false);
+
+    // Probe-derived filtered node rows must not inherit the merged profile's exact DRA source.
+    const probeTelemetry = makeTwoPoolNodeTelemetry();
+    for (const row of probeTelemetry.server_telemetry.per_node) {
+        row.allocated_accelerators_source = 'pod-accelerator-probes';
+    }
+    probeTelemetry.server_telemetry.hardware_profiles = [{
+        id: 'accel',
+        models: ['Accel-X'],
+        allocated_accelerators: 3,
+        allocated_accelerators_source: 'dra-resource-claims',
+    }];
+    for (const view of probeTelemetry.server_telemetry.pools) {
+        for (const key of ['nodes', 'per_node', 'per_node_series', 'device_telemetry', 'hardware_profiles', 'accelerator_summary']) {
+            delete view[key];
+        }
+    }
+    const probeScoped = scopeTelemetryToPool(probeTelemetry, 'ns-pd');
+    assert.equal(probeScoped.server_telemetry.hardware_profiles[0].allocated_accelerators, 1);
+    assert.equal(probeScoped.server_telemetry.hardware_profiles[0].allocated_accelerators_source, 'pod-accelerator-probes');
+});
+
+test('scopeTelemetryToPool treats empty pool per_node_series and nodes as missing while keeping pool per_node', () => {
+    const telemetry = makeTwoPoolNodeTelemetry();
+    const pdView = telemetry.server_telemetry.pools.find((p) => p.pool.id === 'ns-pd');
+    pdView.per_node_series = {};
+    pdView.nodes = [];
+    const scoped = scopeTelemetryToPool(telemetry, 'ns-pd');
+    assert.equal(scoped.pool_scope.hardware_attribution, 'pool');
+    assert.deepEqual(scoped.server_telemetry.nodes, ['node-b']);
+    assert.deepEqual(Object.keys(scoped.server_telemetry.per_node_series), ['node-b']);
+    assert.equal(scoped.server_telemetry.per_node_series['node-b'][0].host_power_watts, 1600);
+    // Pool-owned node allocation still wins over the merged row (2 cards, not merged 1).
+    assert.equal(scoped.server_telemetry.per_node[0].allocated_accelerators, 2);
+    assert.equal(scoped.server_telemetry.per_node[0].accelerator_capacity, 8);
+});
+
+test('buildHardwareTopologyModel highlights exact DRA allocated card count instead of stale device flags', () => {
+    const telemetry = {
+        server_telemetry: {
+            device_telemetry: {
+                allocation: [{ source: 'dra-resource-claims', status: 'ok', namespace: null, reason: null }],
+            },
+            per_node: [{
+                node: 'node-exact',
+                roles: ['worker'],
+                allocated_accelerators: 1,
+                allocated_accelerators_source: 'dra-resource-claims',
+                accelerator_capacity: 4,
+                devices: [
+                    { device_id: 'd0', allocated: true },
+                    { device_id: 'd1', allocated: true },
+                    { device_id: 'd2', allocated: true },
+                    { device_id: 'd3', allocated: true },
+                ],
+            }],
+        },
+    };
+    const topology = buildHardwareTopologyModel({}, telemetry);
+    assert.equal(topology.available, true);
+    const group = topology.groups[0];
+    assert.equal(group.allocatedAccel, 1);
+    assert.equal(group.devices.filter((device) => device.allocated).length, 1);
+    const rcAlloc = group.numaDomains
+        .flatMap((nd) => nd.rootComplexes)
+        .reduce((sum, rc) => sum + rc.allocCount, 0);
+    assert.equal(rcAlloc, 1);
+});
+
+test('normalizeAllocationTelemetry accepts backend lists, legacy objects, and missing values', () => {
+    assert.deepEqual(normalizeAllocationTelemetry(null), {
+        source: null,
+        status: null,
+        reason: null,
+        namespace: null,
+    });
+    assert.deepEqual(normalizeAllocationTelemetry(undefined), {
+        source: null,
+        status: null,
+        reason: null,
+        namespace: null,
+    });
+    assert.deepEqual(normalizeAllocationTelemetry([]), {
+        source: null,
+        status: null,
+        reason: null,
+        namespace: null,
+    });
+
+    // Backend contract: list with one entry.
+    assert.deepEqual(normalizeAllocationTelemetry([{
+        source: 'pod-accelerator-probes',
+        status: 'forbidden',
+        namespace: 'ns-pd',
+        reason: 'resourceclaims.resource.k8s.io get/list forbidden',
+    }]), {
+        source: 'pod-accelerator-probes',
+        status: 'forbidden',
+        namespace: 'ns-pd',
+        reason: 'resourceclaims.resource.k8s.io get/list forbidden',
+    });
+
+    // Exact DRA source still reads from the list shape.
+    assert.deepEqual(normalizeAllocationTelemetry([{
+        source: 'dra-resource-claims',
+        status: 'ok',
+        namespace: 'ns-pd',
+        reason: 'exclusive ResourceClaim results counted per Pod',
+    }]), {
+        source: 'dra-resource-claims',
+        status: 'ok',
+        namespace: 'ns-pd',
+        reason: 'exclusive ResourceClaim results counted per Pod',
+    });
+
+    // Legacy single-object snapshots remain supported.
+    assert.deepEqual(normalizeAllocationTelemetry({
+        source: 'dra-resource-claims',
+        status: 'ok',
+    }), {
+        source: 'dra-resource-claims',
+        status: 'ok',
+        namespace: null,
+        reason: null,
+    });
+
+    // Multiple entries: most demanding status wins, mixed sources flagged, reasons/namespaces joined.
+    const merged = normalizeAllocationTelemetry([
+        { source: 'dra-resource-claims', status: 'ok', namespace: 'ns-a', reason: 'ok reason' },
+        { source: 'pod-accelerator-probes', status: 'forbidden', namespace: 'ns-b', reason: 'forbidden reason' },
+        { source: 'pod-accelerator-probes', status: 'empty', namespace: 'ns-a', reason: 'empty reason' },
+    ]);
+    assert.equal(merged.source, 'mixed');
+    assert.equal(merged.status, 'forbidden');
+    assert.equal(merged.namespace, 'ns-a, ns-b');
+    assert.match(merged.reason, /ok reason/);
+    assert.match(merged.reason, /forbidden reason/);
 });

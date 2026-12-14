@@ -30,6 +30,8 @@ from llm_d_lens.hardware.telemetry import (
     _valid_pod_metric_key,
     build_prometheus_metrics_descriptor,
 )
+from llm_d_lens.infrastructure.kubernetes import kubeconfig_environment, validate_namespace
+from llm_d_lens.infrastructure.kubernetes.api import query_resource
 from llm_d_lens.infrastructure.storage.downloads import ensure_within_root
 from llm_d_lens.monitoring.profiling.service import (
     PER_POD_SERIES_FLOW_KEYS,
@@ -43,6 +45,7 @@ from llm_d_lens.monitoring.profiling.service import (
     integrate_rate_series,
     prometheus_only_observability,
 )
+from llm_d_lens.monitoring.profiling.xpu_metrics import claim_pod_device_counts
 from llm_d_lens.monitoring.service_links import resolve_direct_monitoring_links
 
 from .models import ArtifactRecord, SimulationTask
@@ -74,6 +77,17 @@ _SAFE_ACCOUNTING_KEYS = frozenset(
     }
 )
 _PROM_TOTAL_TIMEOUT_SECONDS = 30.0
+_CLAIM_READ_TIMEOUT_SECONDS = 15.0
+_DRA_CLAIM_SOURCE = "dra-resource-claims"
+_POD_PROBE_SOURCE = "pod-accelerator-probes"
+_CLAIM_STATUS_REASONS = {
+    "ok": "exclusive ResourceClaim results counted per Pod",
+    "no-exclusive-claims": "no exclusive ResourceClaim device results for the configured drivers",
+    "empty": "namespace has no ResourceClaims",
+    "forbidden": "resourceclaims.resource.k8s.io get/list forbidden",
+    "unavailable": "resourceclaims.resource.k8s.io read unavailable",
+    "namespace-missing": "namespace missing or ResourceClaims API not served",
+}
 #: One deployment-monitor scrape interval (monitoring/deployment/service.py
 #: SCRAPE_INTERVAL). A window shorter than this can contain no sample at all.
 _TELEMETRY_MIN_WINDOW_SECONDS = 5.0
@@ -101,12 +115,18 @@ _PCI_DOMAIN_RE = re.compile(r"^(?:0000([0-9a-f]{4}):|([0-9a-f]{4}):)?([0-9a-f]{2
 _PER_NODE_STRING_SPEC_KEYS = frozenset(
     {
         "accelerator_model",
+        "allocated_accelerators_source",
         "architecture",
         "cpu_model",
         "os_image",
         "kernel_version",
         "kubelet_version",
         "container_runtime",
+    }
+)
+_PER_POD_STRING_SPEC_KEYS = frozenset(
+    {
+        "allocated_accelerators_source",
     }
 )
 _PER_NODE_INT_SPEC_KEYS = frozenset(
@@ -676,6 +696,343 @@ def _resolve_hardware_profiles_from_telemetry(cleaned: Mapping[str, Any]) -> lis
     return profiles
 
 
+def _claim_read_status_from_error(error: BaseException) -> str:
+    """Classify a ResourceClaim read failure without exposing cluster internals."""
+    status = getattr(error, "status", None)
+    text = " ".join(str(getattr(error, attr, "") or "") for attr in ("reason", "body", "message")).lower()
+    if status == 403 or "forbidden" in text:
+        return "forbidden"
+    if status == 404:
+        if any(token in text for token in ("not served", "doesn't have a resource type", "no matches for kind")):
+            return "unavailable"
+        return "namespace-missing"
+    return "unavailable"
+
+
+async def _read_namespace_resource_claims(
+    cluster_id: str | None, namespace: str | None
+) -> tuple[list[dict[str, Any]], str]:
+    """Read namespace-scoped DRAResourceClaims, reporting a degradation status.
+
+    Returns ``(claims, status)`` where status is one of ``ok``, ``forbidden``,
+    ``unavailable``, ``namespace-missing`` or ``empty``. Never raises.
+    """
+    if not namespace:
+        return [], "namespace-missing"
+    try:
+        safe_namespace = validate_namespace(namespace)
+    except ValueError:
+        return [], "namespace-missing"
+    try:
+        environment = kubeconfig_environment(cluster_id, strict=True)
+        result = await asyncio.wait_for(
+            query_resource(
+                "resourceclaims.resource.k8s.io",
+                kubeconfig=environment.get("KUBECONFIG"),
+                namespace=safe_namespace,
+                timeout=_CLAIM_READ_TIMEOUT_SECONDS,
+            ),
+            timeout=_CLAIM_READ_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        logger.info("ResourceClaim read timed out for namespace %s", safe_namespace)
+        return [], "unavailable"
+    except Exception as error:  # noqa: BLE001 - every failure degrades to probe values
+        status = _claim_read_status_from_error(error)
+        logger.info("ResourceClaim read failed for namespace %s: %s", safe_namespace, status)
+        return [], status
+    items = result.get("items") if isinstance(result, Mapping) else None
+    if not isinstance(items, list):
+        return [], "unavailable"
+    claims = [item for item in items if isinstance(item, Mapping)]
+    return claims, ("ok" if claims else "empty")
+
+
+def _snapshot_dra_profiles(snapshot: Mapping[str, Any]) -> list[HardwareProfile]:
+    """Resolve profiles whose snapshot payload joined device counts by DRA claims.
+
+    Known limitation: a plugin-mode profile inferred from a Prometheus/KSM fallback
+    keeps its profile-default ``allocation_join`` ("dra") in the snapshot, so it
+    still triggers one bounded ResourceClaim read here. Restricted accounts get a
+    harmless warning with probe-derived counts; no other mode is misclassified.
+    """
+    raw_profiles = snapshot.get("hardware_profiles")
+    if not isinstance(raw_profiles, list):
+        return []
+    profiles: list[HardwareProfile] = []
+    for entry in raw_profiles:
+        if not isinstance(entry, Mapping) or entry.get("allocation_join") != "dra":
+            continue
+        profile_id = str(entry.get("id") or "").strip()
+        if not profile_id:
+            continue
+        try:
+            profiles.append(hardware_registry.get_profile(profile_id))
+        except HardwareProfileNotFoundError:
+            continue
+    return profiles
+
+
+def _profile_claim_drivers(profile: HardwareProfile) -> list[str]:
+    drivers = list(profile.device_classes or ())
+    allocation = profile.telemetry.allocation if profile.telemetry else None
+    if isinstance(allocation, Mapping):
+        drivers.extend(allocation.get("drivers") or ())
+    return sorted({driver for driver in drivers if isinstance(driver, str) and driver})
+
+
+def _claim_allocation_warning(namespace: str | None, status: str) -> str:
+    return (
+        f"DRA accelerator counts for namespace {namespace or '<unknown>'} could not be read ({status}); "
+        "per-Pod and per-Node values fall back to accelerator probes. Grant get/list on "
+        "resourceclaims.resource.k8s.io to restore exact counts."
+    )
+
+
+def _cap_device_allocated_flags(devices: Any, target: int) -> None:
+    """Demote excess ``allocated`` device entries without inventing device identities."""
+    if not isinstance(devices, list) or target < 0:
+        return
+    allocated = [dev for dev in devices if isinstance(dev, dict) and bool(dev.get("allocated"))]
+    if len(allocated) <= target:
+        return
+    for dev in allocated[target:]:
+        dev["allocated"] = False
+
+
+def _align_snapshot_device_allocations(
+    snapshot: dict[str, Any],
+    per_node: Any,
+    node_targets: Mapping[str, int],
+) -> None:
+    if isinstance(per_node, list):
+        for node_entry in per_node:
+            if not isinstance(node_entry, dict):
+                continue
+            node_name = str(node_entry.get("node") or "").strip()
+            if node_name in node_targets:
+                _cap_device_allocated_flags(node_entry.get("devices"), node_targets[node_name])
+    device_telemetry = snapshot.get("device_telemetry")
+    if not isinstance(device_telemetry, dict):
+        return
+    devices = device_telemetry.get("devices")
+    if not isinstance(devices, list):
+        return
+    by_node: dict[str, list[Any]] = defaultdict(list)
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        node_name = str(dev.get("node") or "").strip()
+        if node_name in node_targets:
+            by_node[node_name].append(dev)
+    for node_name, node_devices in by_node.items():
+        _cap_device_allocated_flags(node_devices, node_targets[node_name])
+
+
+def _apply_claim_allocations(
+    snapshot: dict[str, Any],
+    counts: Mapping[str, int],
+    status: str,
+    namespace: str | None,
+    *,
+    profile_counts: Mapping[str, Mapping[str, int]] | None = None,
+) -> None:
+    """Backfill exact per-Pod, per-Node and per-Profile counts from DRA claims.
+
+    ``counts`` must be non-empty only when the claims were read successfully.
+    Otherwise existing probe/extended-resource values are kept and labelled as
+    such; exact numbers are never fabricated. ``profile_counts`` holds each DRA
+    profile's own driver-scoped counts so profiles never inherit another
+    profile's devices.
+    """
+    if not isinstance(snapshot, dict):
+        return
+    clean_counts = {
+        str(pod): int(count)
+        for pod, count in (counts or {}).items()
+        if isinstance(pod, str) and pod and isinstance(count, int) and not isinstance(count, bool) and count > 0
+    }
+    effective_status = "no-exclusive-claims" if status == "ok" and not clean_counts else status
+    per_pod = snapshot.get("per_pod")
+    pod_node: dict[str, str] = {}
+    if isinstance(per_pod, list):
+        for entry in per_pod:
+            if not isinstance(entry, dict):
+                continue
+            pod = str(entry.get("pod") or "")
+            node = entry.get("node")
+            if pod and isinstance(node, str) and node:
+                pod_node[pod] = node
+
+    partial_claim_coverage = False
+    if clean_counts and isinstance(per_pod, list):
+        for entry in per_pod:
+            if not isinstance(entry, dict):
+                continue
+            pod = str(entry.get("pod") or "")
+            if not pod or pod in clean_counts:
+                continue
+            if _sanitize_nonneg_int(entry.get("allocated_accelerators")) is not None:
+                partial_claim_coverage = True
+                break
+
+    if clean_counts:
+        pod_alloc_values: dict[str, int] = {}
+        if isinstance(per_pod, list):
+            for entry in per_pod:
+                if not isinstance(entry, dict):
+                    continue
+                pod = str(entry.get("pod") or "")
+                if pod in clean_counts:
+                    entry["allocated_accelerators"] = clean_counts[pod]
+                    entry["allocated_accelerators_source"] = _DRA_CLAIM_SOURCE
+                elif entry.get("allocated_accelerators") is not None and not entry.get("allocated_accelerators_source"):
+                    entry["allocated_accelerators_source"] = _POD_PROBE_SOURCE
+                if pod and (clean_val := _sanitize_nonneg_int(entry.get("allocated_accelerators"))) is not None:
+                    pod_alloc_values[pod] = clean_val
+        for pod, count in clean_counts.items():
+            pod_alloc_values.setdefault(pod, count)
+        node_targets: dict[str, int] = {}
+        per_node = snapshot.get("per_node")
+        if isinstance(per_node, list):
+            for node_entry in per_node:
+                if not isinstance(node_entry, dict):
+                    continue
+                node_name = str(node_entry.get("node") or "")
+                node_pods = list(dict.fromkeys(str(p) for p in (node_entry.get("pods") or ()) if str(p or "")))
+                if not node_pods:
+                    node_pods = [pod for pod, node in pod_node.items() if node == node_name]
+                if not node_pods:
+                    continue
+                if all(pod in clean_counts for pod in node_pods):
+                    node_total = sum(clean_counts[pod] for pod in node_pods)
+                    node_source = _DRA_CLAIM_SOURCE
+                else:
+                    # Uncovered Pods keep their probe values; the node total mirrors
+                    # the backfilled per-Pod sum but stays labelled as probe-derived.
+                    node_total = sum(pod_alloc_values.get(pod, 0) for pod in node_pods)
+                    node_source = _POD_PROBE_SOURCE
+                node_entry["allocated_accelerators"] = node_total
+                node_entry["allocated_accelerators_source"] = node_source
+                node_targets[node_name] = node_total
+        _align_snapshot_device_allocations(snapshot, per_node, node_targets)
+        hardware_profiles = snapshot.get("hardware_profiles")
+        if isinstance(hardware_profiles, list):
+            total = sum(clean_counts.values())
+            for entry in hardware_profiles:
+                if isinstance(entry, dict) and entry.get("allocation_join") == "dra":
+                    profile_id = str(entry.get("id") or "").strip()
+                    profile_total = (
+                        sum(profile_counts[profile_id].values())
+                        if profile_counts is not None and profile_id in profile_counts
+                        else total
+                    )
+                    entry["allocated_accelerators"] = profile_total
+                    # Partial Pod coverage leaves uncovered Pods probe-derived, so the
+                    # profile total is a lower bound and cannot claim exact DRA counts.
+                    entry["allocated_accelerators_source"] = (
+                        _POD_PROBE_SOURCE if partial_claim_coverage else _DRA_CLAIM_SOURCE
+                    )
+    else:
+        if isinstance(per_pod, list):
+            for entry in per_pod:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("allocated_accelerators") is not None
+                    and not entry.get("allocated_accelerators_source")
+                ):
+                    entry["allocated_accelerators_source"] = _POD_PROBE_SOURCE
+        per_node = snapshot.get("per_node")
+        if isinstance(per_node, list):
+            for entry in per_node:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("allocated_accelerators") is not None
+                    and not entry.get("allocated_accelerators_source")
+                ):
+                    entry["allocated_accelerators_source"] = _POD_PROBE_SOURCE
+        hardware_profiles = snapshot.get("hardware_profiles")
+        if isinstance(hardware_profiles, list):
+            for entry in hardware_profiles:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("allocation_join") == "dra"
+                    and entry.get("allocated_accelerators") is not None
+                    and not entry.get("allocated_accelerators_source")
+                ):
+                    entry["allocated_accelerators_source"] = _POD_PROBE_SOURCE
+
+    device_telemetry = snapshot.get("device_telemetry")
+    if not isinstance(device_telemetry, dict):
+        device_telemetry = {}
+        snapshot["device_telemetry"] = device_telemetry
+    if partial_claim_coverage:
+        allocation_source = _POD_PROBE_SOURCE
+        allocation_reason = (
+            "exclusive ResourceClaim results cover only some Pods (partial coverage); "
+            "uncovered Pods keep accelerator probe lower bounds"
+        )
+    else:
+        allocation_source = _DRA_CLAIM_SOURCE if clean_counts else _POD_PROBE_SOURCE
+        allocation_reason = _CLAIM_STATUS_REASONS.get(effective_status, "ResourceClaims read failed")
+    device_telemetry["allocation"] = [
+        {
+            "source": allocation_source,
+            "status": effective_status,
+            "namespace": namespace,
+            "reason": allocation_reason,
+        }
+    ]
+    if effective_status in {"forbidden", "unavailable", "namespace-missing"}:
+        warning = _claim_allocation_warning(namespace, effective_status)
+        warnings = snapshot.get("warnings")
+        if not isinstance(warnings, list):
+            warnings = []
+            snapshot["warnings"] = warnings
+        if warning not in warnings:
+            warnings.append(warning)
+
+
+async def _apply_snapshot_claim_allocations(
+    snapshot: dict[str, Any],
+    *,
+    cluster_id: str | None,
+    namespace: str | None,
+    claim_cache: dict[tuple[str | None, str | None], tuple[list[dict[str, Any]], str]],
+) -> None:
+    """Read (once per cluster/namespace) and apply DRA claim counts to a snapshot."""
+    profiles = _snapshot_dra_profiles(snapshot)
+    if not profiles:
+        return
+    effective_namespace = str(snapshot.get("namespace") or namespace or "").strip() or None
+    drivers = sorted({driver for profile in profiles for driver in _profile_claim_drivers(profile)})
+    cache_key = (cluster_id, effective_namespace)
+    if cache_key not in claim_cache:
+        claim_cache[cache_key] = await _read_namespace_resource_claims(cluster_id, effective_namespace)
+    claims, status = claim_cache[cache_key]
+    counts = claim_pod_device_counts(claims, namespace=effective_namespace, drivers=drivers) if drivers else {}
+    profile_counts = {
+        profile.id: (
+            claim_pod_device_counts(
+                claims,
+                namespace=effective_namespace,
+                drivers=profile_drivers,
+            )
+            if profile_drivers
+            else {}
+        )
+        for profile in profiles
+        for profile_drivers in (_profile_claim_drivers(profile),)
+    }
+    _apply_claim_allocations(
+        snapshot,
+        counts,
+        status,
+        effective_namespace,
+        profile_counts=profile_counts,
+    )
+
+
 def _merge_prometheus_metrics_fallbacks(snapshots: list[Mapping[str, Any]]) -> dict[str, Any] | None:
     """Merge any ``prometheus_metrics`` descriptors across snapshots as fallback metadata."""
     profile_ids: list[str] = []
@@ -752,6 +1109,10 @@ def sanitize_server_telemetry(server_telemetry: dict[str, Any] | None) -> dict[s
                     clean_int = _sanitize_nonneg_int(v)
                     if clean_int is not None:
                         entry[key_str] = clean_int
+                elif key_str in _PER_POD_STRING_SPEC_KEYS:
+                    clean_str = _sanitize_spec_str(v)
+                    if clean_str is not None:
+                        entry[key_str] = clean_str
                 elif key_str in _PER_POD_FLOAT_SPEC_KEYS:
                     clean_flt = _sanitize_nonneg_float(v)
                     if clean_flt is not None:
@@ -1133,6 +1494,12 @@ _POOL_VIEW_KEYS = (
     "metric_sources",
     "cache_config",
     "ttft_window_summary",
+    "nodes",
+    "per_node",
+    "per_node_series",
+    "device_telemetry",
+    "hardware_profiles",
+    "accelerator_summary",
 )
 _POOL_VIEW_DROPPED_DERIVED_KEYS = frozenset({"role_series", "token_flow"})
 _POOL_META_STR_KEYS = ("id", "name", "display_name", "namespace", "execution_id", "topology_mode", "attribution")
@@ -7327,6 +7694,16 @@ def _merge_per_node_entries(snapshots: list[Mapping[str, Any]]) -> list[dict[str
             "pods": pods,
             "allocated_accelerators": sum(alloc_vals) if alloc_vals else 0,
         }
+        raw_alloc_sources = [str(e.get("allocated_accelerators_source") or "").strip() for e in entries]
+        alloc_sources = {source for source in raw_alloc_sources if source}
+        if alloc_sources:
+            # Preserve the source only when every merged entry agrees on it.
+            # Mixed or missing provenance cannot claim exact DRA counts, so keep
+            # the conservative probe lower-bound label instead of omitting it.
+            if len(alloc_sources) == 1 and all(raw_alloc_sources):
+                merged["allocated_accelerators_source"] = alloc_sources.pop()
+            else:
+                merged["allocated_accelerators_source"] = _POD_PROBE_SOURCE
         host_stat_keys = (
             "cpu_usage_percent",
             "memory_used_bytes",
@@ -8069,11 +8446,13 @@ def _merge_observability_snapshots(
     )
 
     hw_by_id: dict[str, dict[str, Any]] = {}
+    hw_alloc_sources: dict[str, list[str]] = defaultdict(list)
     for snap in snapshots:
         for prof in snap.get("hardware_profiles") or ():
             if not isinstance(prof, Mapping) or not prof.get("id"):
                 continue
             pid = str(prof["id"])
+            hw_alloc_sources[pid].append(str(prof.get("allocated_accelerators_source") or "").strip())
             existing_prof = hw_by_id.get(pid)
             if existing_prof is None:
                 hw_by_id[pid] = {
@@ -8090,6 +8469,18 @@ def _merge_observability_snapshots(
                     existing_prof["allocated_accelerators"] = (
                         prev_alloc if isinstance(prev_alloc, (int, float)) else 0
                     ) + int(new_alloc)
+    for pid, prof_entry in hw_by_id.items():
+        raw_sources = hw_alloc_sources[pid]
+        sources = {source for source in raw_sources if source}
+        if not sources:
+            prof_entry.pop("allocated_accelerators_source", None)
+        elif len(sources) == 1 and all(raw_sources):
+            # Preserve the source only when every merged profile agrees on it.
+            prof_entry["allocated_accelerators_source"] = next(iter(sources))
+        else:
+            # Mixed or missing provenance cannot claim exact DRA counts, so keep
+            # the conservative probe lower-bound label instead of the first source.
+            prof_entry["allocated_accelerators_source"] = _POD_PROBE_SOURCE
     merged_hw_profiles = list(hw_by_id.values())
     acc_parts = list(
         dict.fromkeys(
@@ -8418,7 +8809,17 @@ def _merge_observability_snapshots(
         merged["per_pod_series"] = merged_per_pod_series
     if merged_pods:
         merged["pods"] = merged_pods
-    if merged_devices:
+    merged_allocations: list[dict[str, Any]] = []
+    for snap in snapshots:
+        dev_tel = snap.get("device_telemetry")
+        if not isinstance(dev_tel, Mapping):
+            continue
+        raw_alloc = dev_tel.get("allocation")
+        if isinstance(raw_alloc, Mapping):
+            merged_allocations.append(dict(raw_alloc))
+        elif isinstance(raw_alloc, list):
+            merged_allocations.extend(dict(item) for item in raw_alloc if isinstance(item, Mapping))
+    if merged_devices or merged_allocations:
         dev_scopes = [
             str((snap.get("device_telemetry") or {}).get("scope") or "")
             for snap in snapshots
@@ -8429,7 +8830,10 @@ def _merge_observability_snapshots(
             if "allocated-device" in dev_scopes
             else next((s for s in dev_scopes if s and s != "unavailable"), "allocated-device")
         )
-        merged["device_telemetry"] = {"scope": merged_scope, "devices": merged_devices}
+        merged_device_telemetry: dict[str, Any] = {"scope": merged_scope, "devices": merged_devices}
+        if merged_allocations:
+            merged_device_telemetry["allocation"] = merged_allocations
+        merged["device_telemetry"] = merged_device_telemetry
     if merged_hardware:
         merged["hardware"] = merged_hardware
     if merged_ttft_window_summary is not None:
@@ -8576,22 +8980,28 @@ async def capture_server_telemetry(
         "summary": {},
         "warnings": [],
     }
+    partial_warnings: list[str] = []
     try:
+        captured: list[tuple[dict[str, Any], str | None, str | None]] = []
         with prometheus_only_observability():
             if len(targets) == 1:
                 q_cluster, q_ns, q_exec = targets[0]
                 if q_exec:
                     extra_kw = _build_collect_extra_kw(collect_benchmark_observability)
-                    server_telemetry = await asyncio.wait_for(
+                    snap = await asyncio.wait_for(
                         collect_benchmark_observability(q_exec, start_iso, end_iso, cluster_id=q_cluster, **extra_kw),
                         timeout=_PROM_TOTAL_TIMEOUT_SECONDS,
                     )
                 elif q_ns:
                     extra_kw = _build_collect_extra_kw(collect_namespace_observability)
-                    server_telemetry = await asyncio.wait_for(
+                    snap = await asyncio.wait_for(
                         collect_namespace_observability(q_cluster, q_ns, start_iso, end_iso, **extra_kw),
                         timeout=_PROM_TOTAL_TIMEOUT_SECONDS,
                     )
+                else:
+                    snap = None
+                if isinstance(snap, Mapping):
+                    captured.append((dict(snap), q_exec, q_cluster))
             elif len(targets) > 1:
 
                 async def _collect_target(
@@ -8611,8 +9021,7 @@ async def capture_server_telemetry(
                     *(_collect_target(t_cluster, t_ns, t_exec) for t_cluster, t_ns, t_exec in targets),
                     return_exceptions=True,
                 )
-                valid_snaps: list[tuple[str, dict[str, Any], str | None]] = []
-                partial_warnings: list[str] = []
+                valid_snaps: list[tuple[str, dict[str, Any], str | None, str | None]] = []
                 first_exc: Exception | None = None
                 for (t_cluster, t_ns, t_exec), res in zip(targets, raw_results, strict=True):
                     target_label = t_ns or t_exec or t_cluster or "target"
@@ -8639,15 +9048,12 @@ async def capture_server_telemetry(
                         if first_exc is None:
                             first_exc = res
                     elif isinstance(res, Mapping):
-                        valid_snaps.append((target_label, dict(res), t_exec))
+                        valid_snaps.append((target_label, dict(res), t_exec, t_cluster))
                 if not valid_snaps and first_exc is not None:
                     raise first_exc
-                available_snaps: list[dict[str, Any]] = []
-                available_execs: list[str | None] = []
-                for target_label, snap, snap_exec in valid_snaps:
+                for target_label, snap, snap_exec, snap_cluster in valid_snaps:
                     if snap.get("status") == "available" or snap.get("series"):
-                        available_snaps.append(snap)
-                        available_execs.append(snap_exec)
+                        captured.append((snap, snap_exec, snap_cluster))
                     else:
                         eff_label = str(snap.get("namespace") or target_label)
                         reason = redact_secret_text(str(snap.get("reason") or "")) or "unavailable"
@@ -8655,34 +9061,51 @@ async def capture_server_telemetry(
                         for warn in snap.get("warnings") or ():
                             if str(warn or "").strip():
                                 partial_warnings.append(redact_secret_text(str(warn)))
-                if len(available_snaps) > 1:
-                    server_telemetry = _merge_observability_snapshots(
-                        available_snaps,
-                        start_iso=start_iso,
-                        end_iso=end_iso,
-                    )
-                    target_names = {
-                        str(dep.get("execution_id")): str(dep.get("name") or "").strip() or None
-                        for dep in (target_deployments or ())
-                        if isinstance(dep, Mapping) and dep.get("execution_id")
-                    }
-                    server_telemetry["pools"] = [
-                        build_pool_view(
-                            snap,
-                            execution_id=snap_exec,
-                            display_name=target_names.get(snap_exec) if snap_exec else None,
-                        )
-                        for snap, snap_exec in zip(available_snaps, available_execs, strict=True)
-                    ]
-                elif len(available_snaps) == 1:
-                    server_telemetry = dict(available_snaps[0])
-                elif valid_snaps:
-                    server_telemetry = dict(valid_snaps[0][1])
-                if partial_warnings and (
-                    server_telemetry.get("status") == "available" or server_telemetry.get("series")
-                ):
-                    existing_warns = [str(w) for w in (server_telemetry.get("warnings") or ()) if str(w or "").strip()]
-                    server_telemetry["warnings"] = list(dict.fromkeys([*existing_warns, *partial_warnings]))
+                if not captured and valid_snaps:
+                    captured.append((valid_snaps[0][1], valid_snaps[0][2], valid_snaps[0][3]))
+
+        # Prometheus-only collection has returned; the DRA ResourceClaims read is the
+        # only inventory call, and it happens once per (cluster, namespace).
+        claim_cache: dict[tuple[str | None, str | None], tuple[list[dict[str, Any]], str]] = {}
+        for snap, _snap_exec, snap_cluster in captured:
+            try:
+                await _apply_snapshot_claim_allocations(
+                    snap,
+                    cluster_id=snap_cluster or eff_cluster_id,
+                    namespace=str(snap.get("namespace") or eff_namespace or "").strip() or None,
+                    claim_cache=claim_cache,
+                )
+            except Exception:
+                logger.warning(
+                    "Unable to backfill DRA ResourceClaim accelerator counts for task %s",
+                    task.id,
+                    exc_info=True,
+                )
+
+        if len(captured) > 1:
+            server_telemetry = _merge_observability_snapshots(
+                [snap for snap, _exec, _cluster in captured],
+                start_iso=start_iso,
+                end_iso=end_iso,
+            )
+            target_names = {
+                str(dep.get("execution_id")): str(dep.get("name") or "").strip() or None
+                for dep in (target_deployments or ())
+                if isinstance(dep, Mapping) and dep.get("execution_id")
+            }
+            server_telemetry["pools"] = [
+                build_pool_view(
+                    snap,
+                    execution_id=snap_exec,
+                    display_name=target_names.get(snap_exec) if snap_exec else None,
+                )
+                for snap, snap_exec, _cluster in captured
+            ]
+        elif len(captured) == 1:
+            server_telemetry = dict(captured[0][0])
+        if partial_warnings and (server_telemetry.get("status") == "available" or server_telemetry.get("series")):
+            existing_warns = [str(w) for w in (server_telemetry.get("warnings") or ()) if str(w or "").strip()]
+            server_telemetry["warnings"] = list(dict.fromkeys([*existing_warns, *partial_warnings]))
     except TimeoutError:
         server_telemetry = {
             "status": "unavailable",

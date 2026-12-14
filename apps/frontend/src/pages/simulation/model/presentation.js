@@ -773,7 +773,25 @@ export function verdictBadgeProps(verdict) {
 const POOL_SCOPED_TELEMETRY_KEYS = [
     'topology_mode', 'namespace', 'series', 'summary', 'summary_by_role', 'per_pod', 'per_endpoint',
     'per_pod_series', 'role_series', 'router', 'derived', 'metric_sources', 'cache_config', 'ttft_window_summary',
+    'nodes', 'per_node', 'per_node_series', 'device_telemetry', 'hardware_profiles', 'accelerator_summary',
 ];
+// Hardware fields that a collected per-pool view can carry directly; when none are present the
+// hardware figures fall back to the merged Model Service telemetry.
+const POOL_HARDWARE_TELEMETRY_KEYS = [
+    'nodes', 'per_node', 'per_node_series', 'device_telemetry', 'hardware_profiles', 'accelerator_summary',
+];
+// Empty collections in a pool view carry no hardware attribution; treat them as missing so the
+// view falls back to the merged Model Service telemetry.
+function hasHardwareTelemetryValue(view, key) {
+    if (!view || !Object.prototype.hasOwnProperty.call(view, key)) return false;
+    const value = view[key];
+    if (Array.isArray(value)) return value.length > 0;
+    if (key === 'per_node_series' || key === 'device_telemetry') {
+        return Boolean(value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0);
+    }
+    if (typeof value === 'string') return value.trim().length > 0;
+    return value !== null && value !== undefined;
+}
 const POOL_SCOPED_FORENSICS_KEYS = [
     'verdict', 'findings', 'stage_latency_breakdown', 'ttft_decomposition', 'routing_vs_cache',
     'pod_skew', 'timeline_buckets', 'nixl_bandwidth', 'rules_evaluated',
@@ -998,20 +1016,37 @@ function scopeNodeLevelTelemetry(baseSt, pool, allPools, poolSt) {
         }
     }
     const sharedNodes = [...sharedWith.keys()];
+    const annotateShared = (row) => (sharedWith.has(row.node) ? { ...row, shared_with_pools: sharedWith.get(row.node) } : row);
     const keepDevice = (dev) => dev && (!dev.node || nodes.has(dev.node)) && !(dev.pod && !podNames.has(dev.pod));
-    const rows = perNode.filter((r) => r?.node && nodes.has(r.node)).map((r) => {
-        const row = { ...r };
-        if (Array.isArray(r.pods)) {
-            row.pods = r.pods.filter((p) => podNames.has(p));
-            row.pod_count = row.pods.length;
-        }
-        if (Array.isArray(r.devices)) row.devices = r.devices.filter(keepDevice);
-        if (sharedWith.has(r.node)) row.shared_with_pools = sharedWith.get(r.node);
-        return row;
-    });
+    // A collected pool view carries its own node rows (allocated cards, devices, pods of this pool).
+    // Detection above stays on the merged rows so a node shared with another pool is still flagged.
+    const fromPoolView = (key) => Boolean(pool.view) && Object.prototype.hasOwnProperty.call(pool.view, key);
+    const poolPerNode = fromPoolView('per_node') && Array.isArray(poolSt.per_node)
+        ? poolSt.per_node.filter((r) => r?.node)
+        : null;
+    const rows = poolPerNode
+        ? poolPerNode.map(annotateShared)
+        : perNode.filter((r) => r?.node && nodes.has(r.node)).map((r) => {
+            const row = { ...r };
+            if (Array.isArray(r.pods)) {
+                row.pods = r.pods.filter((p) => podNames.has(p));
+                row.pod_count = row.pods.length;
+            }
+            if (Array.isArray(r.devices)) row.devices = r.devices.filter(keepDevice);
+            return annotateShared(row);
+        });
     const baseNodeSeries = baseSt.per_node_series && typeof baseSt.per_node_series === 'object' ? baseSt.per_node_series : {};
-    const perNodeSeries = Object.fromEntries(Object.entries(baseNodeSeries).filter(([node]) => nodes.has(node)));
-    const nodeSeries = aggregateNodeSeries(perNodeSeries, [...nodes]);
+    // An empty per_node_series object carries no samples; fall back to the merged node series
+    // filtered to this pool's nodes so shared-node host metrics do not disappear.
+    const poolNodeSeries = fromPoolView('per_node_series')
+        && poolSt.per_node_series
+        && typeof poolSt.per_node_series === 'object'
+        && !Array.isArray(poolSt.per_node_series)
+        && Object.keys(poolSt.per_node_series).length > 0
+        ? poolSt.per_node_series
+        : null;
+    const perNodeSeries = poolNodeSeries ?? Object.fromEntries(Object.entries(baseNodeSeries).filter(([node]) => nodes.has(node)));
+    const nodeSeries = aggregateNodeSeries(perNodeSeries, Object.keys(perNodeSeries));
     const servingPods = pods.filter(isServingPod);
     const accel = poolAccelSummary(servingPods);
     const system = poolSystemFromNodes(rows, nodeSeries, accel, sharedNodes);
@@ -1036,27 +1071,58 @@ function scopeNodeLevelTelemetry(baseSt, pool, allPools, poolSt) {
         : nodeSeries;
 
     const models = new Set(rows.map((r) => r.accelerator_model).filter(Boolean));
-    const profiles = Array.isArray(baseSt.hardware_profiles) ? baseSt.hardware_profiles : null;
-    const poolProfiles = profiles
-        ? profiles
-            .filter((prof) => !models.size || !Array.isArray(prof?.models) || prof.models.some((m) => models.has(m)))
-            .map((prof) => ({
-                ...prof,
-                allocated_accelerators: poolSum(rows.map((r) => poolFinite(r.allocated_accelerators)).filter((v) => v !== null)),
-            }))
-        : profiles;
-    const dt = baseSt.device_telemetry && typeof baseSt.device_telemetry === 'object' ? baseSt.device_telemetry : null;
+    const nodeAlloc = () => poolSum(rows.map((r) => poolFinite(r.allocated_accelerators)).filter((v) => v !== null));
+    // Derive the profile source from the same filtered node rows whose counts replace the
+    // profile count; never carry over the merged profile's own source.
+    const nodeAllocSource = () => {
+        const sources = rows
+            .filter((r) => poolFinite(r?.allocated_accelerators) !== null)
+            .map((r) => (typeof r?.allocated_accelerators_source === 'string' ? r.allocated_accelerators_source.trim() : ''));
+        if (!sources.some(Boolean)) return null;
+        if (sources.every((source) => source === 'dra-resource-claims')) return 'dra-resource-claims';
+        return 'pod-accelerator-probes';
+    };
+    const withDerivedProfileAllocation = (prof) => {
+        const next = { ...prof, allocated_accelerators: nodeAlloc() };
+        const source = nodeAllocSource();
+        if (source) next.allocated_accelerators_source = source;
+        else delete next.allocated_accelerators_source;
+        return next;
+    };
+    const poolProfilesSrc = fromPoolView('hardware_profiles') && Array.isArray(poolSt.hardware_profiles) ? poolSt.hardware_profiles : null;
+    const baseProfiles = Array.isArray(baseSt.hardware_profiles) ? baseSt.hardware_profiles : null;
+    // A collected pool view keeps its own allocated-accelerator count per profile; only a missing
+    // count is filled from the pool's node rows. The merged fallback derives it from filtered rows.
+    const poolProfiles = poolProfilesSrc
+        ? poolProfilesSrc.map((prof) => (
+            prof && typeof prof === 'object' && poolFinite(prof.allocated_accelerators) === null
+                ? withDerivedProfileAllocation(prof)
+                : prof
+        ))
+        : baseProfiles
+            ? baseProfiles
+                .filter((prof) => !models.size || !Array.isArray(prof?.models) || prof.models.some((m) => models.has(m)))
+                .map(withDerivedProfileAllocation)
+            : baseProfiles;
+    const baseDt = baseSt.device_telemetry && typeof baseSt.device_telemetry === 'object' ? baseSt.device_telemetry : null;
+    const poolDt = fromPoolView('device_telemetry') && poolSt.device_telemetry && typeof poolSt.device_telemetry === 'object' && !Array.isArray(poolSt.device_telemetry)
+        ? poolSt.device_telemetry
+        : null;
     return {
         per_pod: poolSt.per_pod ?? pods,
         per_node: rows,
         per_node_series: perNodeSeries,
-        nodes: (Array.isArray(baseSt.nodes) ? baseSt.nodes : [...nodes]).filter((n) => nodes.has(n)),
+        nodes: fromPoolView('nodes') && Array.isArray(poolSt.nodes) && poolSt.nodes.length > 0
+            ? poolSt.nodes
+            : (Array.isArray(baseSt.nodes) && baseSt.nodes.length > 0 ? baseSt.nodes : [...nodes]).filter((n) => nodes.has(n)),
         per_pod_accelerator: Array.isArray(baseSt.per_pod_accelerator)
             ? baseSt.per_pod_accelerator.filter((p) => podNames.has(p?.pod))
             : baseSt.per_pod_accelerator,
-        device_telemetry: dt ? { ...dt, devices: (Array.isArray(dt.devices) ? dt.devices : []).filter(keepDevice) } : dt,
+        device_telemetry: poolDt ?? (baseDt ? { ...baseDt, devices: (Array.isArray(baseDt.devices) ? baseDt.devices : []).filter(keepDevice) } : baseDt),
         hardware_profiles: poolProfiles,
-        accelerator_summary: models.size ? [...models].join(', ') : baseSt.accelerator_summary,
+        accelerator_summary: fromPoolView('accelerator_summary')
+            ? poolSt.accelerator_summary
+            : (models.size ? [...models].join(', ') : baseSt.accelerator_summary),
         system,
         energy: poolEnergy(baseSt.energy, accel, system, servingPods),
         summary,
@@ -1081,7 +1147,15 @@ export function scopeTelemetryToPool(telemetry, poolId) {
     }
     Object.assign(st, scopeNodeLevelTelemetry(baseSt, pool, pools, st));
     if (!st.topology_mode && pool.meta.topology_mode) st.topology_mode = pool.meta.topology_mode;
-    const scope = { ...pool.meta, caveat: pool.forensics.caveat ?? null, shared_nodes: st.system?.shared_nodes ?? [] };
+    const hardwareAttribution = pool.view && POOL_HARDWARE_TELEMETRY_KEYS.some((key) => hasHardwareTelemetryValue(pool.view, key))
+        ? 'pool'
+        : 'merged';
+    const scope = {
+        ...pool.meta,
+        caveat: pool.forensics.caveat ?? null,
+        shared_nodes: st.system?.shared_nodes ?? [],
+        hardware_attribution: hardwareAttribution,
+    };
     const forensics = { ...(telemetry.forensics || {}), pool_scope: scope };
     for (const key of POOL_SCOPED_FORENSICS_KEYS) forensics[key] = pool.forensics[key];
     return { ...telemetry, server_telemetry: st, forensics, pool_scope: scope };
@@ -7607,6 +7681,66 @@ function topoNonEmptyText(value) {
     return trimmed || null;
 }
 
+const ALLOCATION_STATUS_PRIORITY = Object.freeze({
+    forbidden: 4,
+    unavailable: 4,
+    'namespace-missing': 4,
+    'no-exclusive-claims': 3,
+    empty: 2,
+    ok: 1,
+});
+
+/**
+ * Normalize device_telemetry.allocation across both accepted shapes: the backend
+ * emits a list of per-source entries, while legacy snapshots stored a single object.
+ * Always returns `{ source, status, reason, namespace }` with null for missing fields.
+ */
+export function normalizeAllocationTelemetry(allocation) {
+    const entries = Array.isArray(allocation)
+        ? allocation.filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+        : (allocation && typeof allocation === 'object' && !Array.isArray(allocation) ? [allocation] : []);
+    if (entries.length === 0) {
+        return { source: null, status: null, reason: null, namespace: null };
+    }
+    const field = (entry, key) => topoNonEmptyText(entry?.[key]);
+    if (entries.length === 1) {
+        const entry = entries[0];
+        return {
+            source: field(entry, 'source'),
+            status: field(entry, 'status'),
+            reason: field(entry, 'reason'),
+            namespace: field(entry, 'namespace'),
+        };
+    }
+    const sources = [];
+    const namespaces = [];
+    const reasons = [];
+    let status = null;
+    let bestRank = -1;
+    for (const entry of entries) {
+        const source = field(entry, 'source');
+        if (source && !sources.includes(source)) sources.push(source);
+        const namespace = field(entry, 'namespace');
+        if (namespace && !namespaces.includes(namespace)) namespaces.push(namespace);
+        const reason = field(entry, 'reason');
+        if (reason && !reasons.includes(reason)) reasons.push(reason);
+        const entryStatus = field(entry, 'status');
+        if (entryStatus) {
+            const rank = ALLOCATION_STATUS_PRIORITY[entryStatus] ?? 1;
+            if (rank > bestRank) {
+                bestRank = rank;
+                status = entryStatus;
+            }
+        }
+    }
+    return {
+        source: sources.length === 0 ? null : (sources.length === 1 ? sources[0] : 'mixed'),
+        status,
+        reason: reasons.length === 0 ? null : reasons.join('; '),
+        namespace: namespaces.length === 0 ? null : namespaces.join(', '),
+    };
+}
+
 function topoPositiveFinite(...values) {
     for (const value of values) {
         const numeric = toFiniteNumber(value);
@@ -8184,9 +8318,11 @@ function buildSwitchBarTooltip(childCount, pciLinkGen, upstreamLanes, endpointLa
     return switchLabel;
 }
 
-function buildNodeTopologyLayout(row, accelLabel, fallbackAllocatedAccel, activeNics) {
+function buildNodeTopologyLayout(row, accelLabel, fallbackAllocatedAccel, activeNics, fallbackAllocationSource = null) {
     const capacityAccel = topoPositiveFinite(row?.accelerator_capacity, row?.accelerator_allocatable);
     const allocatedAccel = nonNegMetric(firstFiniteMetric(row?.allocated_accelerators, fallbackAllocatedAccel));
+    const allocationSource = topoNonEmptyText(row?.allocated_accelerators_source)
+        || topoNonEmptyText(fallbackAllocationSource);
     const nodeAccelModel = topoNonEmptyText(row?.accelerator_model);
 
     const rawDevices = Array.isArray(row?.devices)
@@ -8226,15 +8362,23 @@ function buildNodeTopologyLayout(row, accelLabel, fallbackAllocatedAccel, active
         || topoNaturalCompare(a.device_id, b.device_id)
     ));
 
-    // Reconcile explicit allocation count when host exporters lack pod labels
-    if (devices.length > 0 && allocatedAccel !== null && allocatedAccel > 0) {
-        let explicitAlloc = devices.filter((d) => d.allocated).length;
-        const targetAlloc = Math.min(devices.length, Math.round(allocatedAccel));
-        for (const dev of devices) {
-            if (explicitAlloc >= targetAlloc) break;
-            if (!dev.allocated) {
-                dev.allocated = true;
-                explicitAlloc += 1;
+    // Reconcile explicit allocation count when host exporters lack pod labels.
+    // Exact DRA claims give an authoritative card count, so device highlight follows that count
+    // instead of stale per-device allocated flags that may contradict it.
+    if (devices.length > 0 && allocatedAccel !== null) {
+        const targetAlloc = Math.min(devices.length, Math.max(0, Math.round(allocatedAccel)));
+        if (allocationSource === 'dra-resource-claims') {
+            devices.forEach((dev, idx) => {
+                dev.allocated = idx < targetAlloc;
+            });
+        } else if (targetAlloc > 0) {
+            let explicitAlloc = devices.filter((d) => d.allocated).length;
+            for (const dev of devices) {
+                if (explicitAlloc >= targetAlloc) break;
+                if (!dev.allocated) {
+                    dev.allocated = true;
+                    explicitAlloc += 1;
+                }
             }
         }
     }
@@ -8664,6 +8808,7 @@ export function buildHardwareTopologyModel(task, telemetry) {
         || topoNonEmptyText(hwProfile?.metric_group)
         || topoNonEmptyText(hwProfile?.display_name)
         || 'Accelerator';
+    const topologyAllocationSource = normalizeAllocationTelemetry(serverTelemetry?.device_telemetry?.allocation).source;
 
     const rawPerPod = Array.isArray(serverTelemetry?.per_pod) ? serverTelemetry.per_pod : [];
     const perPodRows = rawPerPod.filter((pod) => pod && typeof pod === 'object' && !isBenchmarkRunnerPod(pod));
@@ -8813,7 +8958,7 @@ export function buildHardwareTopologyModel(task, telemetry) {
             rcShape,
             allocatedAccel,
             capacityAccel,
-        } = buildNodeTopologyLayout(row, accelLabel, podAllocSum, activeNics);
+        } = buildNodeTopologyLayout(row, accelLabel, podAllocSum, activeNics, topologyAllocationSource);
 
         const effectiveThreads = cpuLogicalThreads ?? cpuCapCores;
         const fingerprint = JSON.stringify({

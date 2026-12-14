@@ -7,6 +7,7 @@ attribute every GPU on a model server's node to that model server.
 import math
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import datetime
 
 from llm_d_lens.hardware.telemetry import DEVICE_RESULT_KEYS, _selector, matches_device_metric_source
@@ -29,6 +30,59 @@ def _timestamp(value):
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except (AttributeError, ValueError, TypeError):
         return 0
+
+
+def claim_pod_device_counts(claims, *, namespace, drivers):
+    """Return ``{pod_name: device_count}`` from exclusive DRA ResourceClaims.
+
+    Counting devices per Pod needs only the namespace-scoped ResourceClaim; the
+    cluster-scoped ResourceSlice is not required. Only claims reserved by exactly
+    one Pod (``resource == "pods"``) whose results are exclusive (no
+    ``adminAccess``/``shareID``) and belong to a configured driver count. Several
+    claims for the same Pod add up. Malformed entries are skipped, never raised.
+    """
+    if not isinstance(namespace, str) or not namespace:
+        return {}
+    driver_set = {driver for driver in (drivers or ()) if isinstance(driver, str) and driver}
+    if not driver_set:
+        return {}
+    counts: dict[str, int] = {}
+    for claim in claims or ():
+        if not isinstance(claim, Mapping):
+            continue
+        metadata = claim.get("metadata")
+        if not isinstance(metadata, Mapping) or metadata.get("namespace") != namespace:
+            continue
+        status = claim.get("status")
+        if not isinstance(status, Mapping):
+            continue
+        reserved = status.get("reservedFor")
+        if not isinstance(reserved, list) or len(reserved) != 1:
+            continue
+        consumer = reserved[0]
+        if not isinstance(consumer, Mapping) or consumer.get("resource") != "pods":
+            continue
+        pod_name = consumer.get("name")
+        if not isinstance(pod_name, str) or not pod_name:
+            continue
+        allocation = status.get("allocation")
+        if not isinstance(allocation, Mapping):
+            continue
+        devices = allocation.get("devices")
+        if not isinstance(devices, Mapping):
+            continue
+        results = devices.get("results")
+        if not isinstance(results, list):
+            continue
+        for result in results:
+            if not isinstance(result, Mapping):
+                continue
+            if result.get("driver") not in driver_set:
+                continue
+            if result.get("adminAccess") or result.get("shareID"):
+                continue
+            counts[pod_name] = counts.get(pod_name, 0) + 1
+    return counts
 
 
 def device_allocations(pods, claims, slices, namespace, profile=None):

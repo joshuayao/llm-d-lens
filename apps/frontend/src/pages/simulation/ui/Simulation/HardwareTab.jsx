@@ -44,6 +44,7 @@ import {
     formatDecimal,
     isBenchmarkRunnerPod,
     isFiniteMetricValue,
+    normalizeAllocationTelemetry,
     numberAt,
     resolveDeviceMetric,
     resolveKvTierCapacityDisplay,
@@ -128,6 +129,48 @@ function sumFinite(items, getter) {
         }
     }
     return count > 0 ? total : null;
+}
+
+const ALLOCATION_SOURCE_EXACT = 'dra-resource-claims';
+const ALLOCATION_SOURCE_PROBE = 'pod-accelerator-probes';
+
+function rowAllocationSource(row, fallbackSource = null) {
+    return nonEmptyText(row?.allocated_accelerators_source)
+        || nonEmptyText(fallbackSource)
+        || null;
+}
+
+function summarizeAllocationRows(rows, getter, fallbackSource = null) {
+    let sum = 0;
+    let count = 0;
+    let exactCount = 0;
+    let probeCount = 0;
+    for (const row of Array.isArray(rows) ? rows : []) {
+        const raw = getter(row);
+        if (!isFiniteMetricValue(raw)) continue;
+        const numeric = Number(raw);
+        if (numeric < 0) continue;
+        sum += numeric;
+        count += 1;
+        const source = rowAllocationSource(row, fallbackSource);
+        if (source === ALLOCATION_SOURCE_EXACT) exactCount += 1;
+        else if (source === ALLOCATION_SOURCE_PROBE) probeCount += 1;
+    }
+    if (!count) return null;
+    return {
+        sum,
+        count,
+        allExact: probeCount === 0,
+        source: exactCount === count
+            ? ALLOCATION_SOURCE_EXACT
+            : (probeCount > 0 ? ALLOCATION_SOURCE_PROBE : nonEmptyText(fallbackSource) || null),
+    };
+}
+
+function formatAllocatedCount(value, source) {
+    if (!isFiniteMetricValue(value)) return null;
+    const text = formatCount(Number(value));
+    return source === ALLOCATION_SOURCE_PROBE ? `≥${text}` : text;
 }
 
 function legacyGbToBytes(gb) {
@@ -390,13 +433,63 @@ export function resolveHardwareSummary(task, telemetry) {
     const nodeCount = perNodeRows.length;
     const podCount = perPodRows.length > 0 ? perPodRows.length : manifestPodCount;
 
-    const totalAllocFromNodes = sumFinite(perNodeRows, (row) => row?.allocated_accelerators);
-    const totalAllocFromPods = sumFinite(perPodRows, (pod) => pod?.allocated_accelerators);
-    const totalAllocFromProfiles = sumFinite(hwProfiles, (profile) => profile?.allocated_accelerators);
-    const totalAlloc = totalAllocFromNodes
-        ?? totalAllocFromPods
-        ?? totalAllocFromProfiles
-        ?? firstFinite(hwProfile?.allocated_accelerators, hwProfile?.device_count);
+    const allocationMeta = normalizeAllocationTelemetry(serverTelemetry?.device_telemetry?.allocation);
+    const allocationStatus = allocationMeta.status;
+    const allocationReason = allocationMeta.reason;
+    const allocationNamespace = allocationMeta.namespace;
+    const globalAllocationSource = allocationMeta.source;
+
+    // Aggregate allocated cards preferring exact DRA ResourceClaim counts; probe-derived counts
+    // are lower bounds and never outrank an exact pod/profile total.
+    const nodeAllocation = summarizeAllocationRows(perNodeRows, (row) => row?.allocated_accelerators, globalAllocationSource);
+    const podAllocation = summarizeAllocationRows(perPodRows, (pod) => pod?.allocated_accelerators, globalAllocationSource);
+    const profileAllocation = summarizeAllocationRows(hwProfiles, (profile) => profile?.allocated_accelerators, globalAllocationSource);
+    const primaryProfileAlloc = firstFinite(hwProfile?.allocated_accelerators, hwProfile?.device_count);
+    const primaryProfileSource = rowAllocationSource(hwProfile, globalAllocationSource);
+
+    let totalAlloc = null;
+    let totalAllocSource = null;
+    let totalAllocLowerBound = false;
+    if (nodeAllocation?.allExact) {
+        totalAlloc = nodeAllocation.sum;
+        totalAllocSource = nodeAllocation.source;
+        totalAllocLowerBound = totalAllocSource === ALLOCATION_SOURCE_PROBE;
+    } else if (podAllocation?.allExact) {
+        totalAlloc = podAllocation.sum;
+        totalAllocSource = podAllocation.source;
+        totalAllocLowerBound = totalAllocSource === ALLOCATION_SOURCE_PROBE;
+    } else if (profileAllocation || primaryProfileAlloc !== null) {
+        totalAlloc = profileAllocation ? profileAllocation.sum : primaryProfileAlloc;
+        totalAllocSource = profileAllocation ? profileAllocation.source : primaryProfileSource;
+        totalAllocLowerBound = totalAllocSource === ALLOCATION_SOURCE_PROBE;
+    } else if (nodeAllocation) {
+        totalAlloc = nodeAllocation.sum;
+        totalAllocSource = nodeAllocation.source;
+        totalAllocLowerBound = true;
+    } else if (podAllocation) {
+        totalAlloc = podAllocation.sum;
+        totalAllocSource = podAllocation.source;
+        totalAllocLowerBound = true;
+    }
+
+    const allocationSourceHint = totalAllocSource === ALLOCATION_SOURCE_EXACT
+        ? 'Allocated from DRA ResourceClaims'
+        : totalAllocSource === ALLOCATION_SOURCE_PROBE
+            ? 'Lower bound from accelerator probes'
+            : '—';
+    const needsPermissionHint = totalAllocSource !== ALLOCATION_SOURCE_EXACT
+        && (
+            totalAllocSource === null
+            || ['forbidden', 'unavailable', 'namespace-missing'].includes(allocationStatus || '')
+        );
+    const allocationPermissionHint = needsPermissionHint
+        ? [
+            allocationReason
+                ? `DRA ResourceClaims unavailable (${allocationReason}).`
+                : 'Exact DRA ResourceClaims accelerator counts are unavailable.',
+            'Grant get/list on resourceclaims.resource.k8s.io to restore exact counts.',
+        ].join(' ')
+        : null;
 
     const totalAccelCap = sumFinite(perNodeRows, (row) => row?.accelerator_capacity);
     const totalAccelAllocatable = sumFinite(perNodeRows, (row) => row?.accelerator_allocatable);
@@ -479,6 +572,14 @@ export function resolveHardwareSummary(task, telemetry) {
         servingPodCount,
         roleBreakdownLabel,
         totalAlloc,
+        totalAllocSource,
+        totalAllocLowerBound,
+        allocationSource: globalAllocationSource,
+        allocationStatus,
+        allocationReason,
+        allocationNamespace,
+        allocationSourceHint,
+        allocationPermissionHint,
         totalAccelCap,
         totalAccelAllocatable,
         totalDeviceMemBytes,
@@ -1247,8 +1348,10 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
     const palette = useSimulationChartPalette();
     const topo = palette.topology;
     const info = useMemo(() => resolveHardwareSummary(task, telemetry), [task, telemetry]);
-    // Pool scope: nodes shared with other pools keep node-level (not per-pool) metrics.
+    // Pool scope: nodes shared with other pools keep node-level (not per-pool) metrics, while
+    // allocated cards and device ownership still belong to the selected pool.
     const sharedNodes = Array.isArray(telemetry?.pool_scope?.shared_nodes) ? telemetry.pool_scope.shared_nodes : EMPTY_ARR;
+    const hardwareAttribution = telemetry?.pool_scope?.hardware_attribution;
     const topologyModel = useMemo(() => buildHardwareTopologyModel(task, telemetry), [task, telemetry]);
     const deviceInfoExpr = resolveDeviceMetric(info.serverTelemetry, 'device_info');
     const deviceVramExpr = resolveDeviceMetric(info.serverTelemetry, 'vram');
@@ -1259,17 +1362,19 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
         || topologyModel.available;
 
     const allocatedCardValue = useMemo(() => {
-        if (info.totalAlloc !== null && info.totalAccelCap !== null && info.totalAccelCap > 0) {
-            return `${formatCount(info.totalAlloc)} / ${formatCount(info.totalAccelCap)}`;
+        const effectiveSource = info.totalAllocLowerBound ? ALLOCATION_SOURCE_PROBE : info.totalAllocSource;
+        const allocText = formatAllocatedCount(info.totalAlloc, effectiveSource);
+        if (allocText !== null && info.totalAccelCap !== null && info.totalAccelCap > 0) {
+            return `${allocText} / ${formatCount(info.totalAccelCap)}`;
         }
-        if (info.totalAlloc !== null) {
-            return `${formatCount(info.totalAlloc)} allocated`;
+        if (allocText !== null) {
+            return `${allocText} allocated`;
         }
         if (info.totalAccelCap !== null && info.totalAccelCap > 0) {
             return `${formatCount(info.totalAccelCap)} capacity`;
         }
-        return isComputing ? '—' : 'Not reported';
-    }, [info.totalAlloc, info.totalAccelCap, isComputing]);
+        return '—';
+    }, [info.totalAlloc, info.totalAllocLowerBound, info.totalAllocSource, info.totalAccelCap]);
 
     const nodeCapacityText = useMemo(() => {
         if (info.totalAccelCap !== null && info.totalAccelAllocatable !== null) {
@@ -1296,12 +1401,25 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
         : (info.serverTelemetry?.status === 'unavailable' || info.serverTelemetry?.available === false)
             ? 'Server-side cluster telemetry was disabled or unavailable during this run. Enable cluster telemetry collection to capture node specifications and serving pod hardware allocations.'
             : 'No per-node or per-pod hardware inventory was recorded in this legacy run snapshot. New cluster runs automatically capture node and pod hardware specifications.';
+    const sharedNodeDetail = hardwareAttribution === 'merged'
+        ? 'also runs pods of other pools; node capacity, allocated cards and accelerator data cover all pools.'
+        : 'also runs pods of other pools; node capacity and whole-machine utilization/power cover every pool on it, while allocated cards and device ownership belong only to this pool.';
 
     return (
         <div className="space-y-6">
+            {hardwareAttribution === 'merged' && (
+                <p className="text-xs text-theme-muted" data-pool-hardware-merged-note="true">
+                    {'This run has no per-pool hardware attribution; hardware figures are the merged Model Service view.'}
+                </p>
+            )}
             {sharedNodes.length > 0 && (
                 <p className="text-xs text-theme-muted" data-shared-node-note="true">
-                    {`Shared node${sharedNodes.length > 1 ? 's' : ''} ${sharedNodes.join(', ')}: ${'also runs pods of other pools, so node capacity, allocation and node-level accelerator data cover every pool on it.'}`}
+                    {`Shared node${sharedNodes.length > 1 ? 's' : ''} ${sharedNodes.join(', ')}: ${sharedNodeDetail}`}
+                </p>
+            )}
+            {info.allocationPermissionHint && (
+                <p className="text-xs text-theme-muted" data-allocation-permission-note="true">
+                    {info.allocationPermissionHint}
                 </p>
             )}
             {/* Section 1: Hardware Overview (5 StatCards) */}
@@ -1443,6 +1561,13 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
                                 value: nodeCapacityText,
                                 help: 'Aggregate node-level accelerator capacity and allocatable device slots sourced from cluster telemetry.',
                                 formula: 'Node_Cap = sum(kube_node_status_capacity);  Allocatable = sum(kube_node_status_allocatable)',
+                            },
+                            {
+                                label: 'Allocation Source',
+                                value: info.allocationSourceHint,
+                                help: info.allocationPermissionHint
+                                    || 'Exact per-pod counts come from DRA ResourceClaims when readable; otherwise counts are lower bounds from accelerator probes.',
+                                formula: 'Allocation_Source = dra-resource-claims ?? pod-accelerator-probes',
                             },
                         ]}
                     />
@@ -1612,6 +1737,7 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
                                             ? nonEmptyText(info.acceleratorModel)
                                             : null);
                                     const nodeAlloc = firstFinite(row?.allocated_accelerators);
+                                    const nodeAllocSource = rowAllocationSource(row, info.allocationSource);
                                     const nodeCap = firstFinite(row?.accelerator_capacity);
                                     const nodeAllocatable = firstFinite(row?.accelerator_allocatable);
 
@@ -1646,11 +1772,12 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
                                     const visibleNics = nics.slice(0, MAX_VISIBLE_NICS);
                                     const overflowNics = nics.length - visibleNics.length;
 
+                                    const nodeAllocText = formatAllocatedCount(nodeAlloc, nodeAllocSource);
                                     let allocLabel = '—';
-                                    if (nodeAlloc !== null && nodeCap !== null && nodeCap > 0) {
-                                        allocLabel = `${formatCount(nodeAlloc)} / ${formatCount(nodeCap)}`;
-                                    } else if (nodeAlloc !== null) {
-                                        allocLabel = `${formatCount(nodeAlloc)} allocated`;
+                                    if (nodeAllocText !== null && nodeCap !== null && nodeCap > 0) {
+                                        allocLabel = `${nodeAllocText} / ${formatCount(nodeCap)}`;
+                                    } else if (nodeAllocText !== null) {
+                                        allocLabel = `${nodeAllocText} allocated`;
                                     } else if (nodeCap !== null && nodeCap > 0) {
                                         allocLabel = `${formatCount(nodeCap)} capacity`;
                                     }
@@ -1885,6 +2012,8 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
                                     const podNode = nonEmptyText(pod?.node);
                                     const role = effectivePodRole(pod);
                                     const podAlloc = firstFinite(pod?.allocated_accelerators);
+                                    const podAllocSource = rowAllocationSource(pod, info.allocationSource);
+                                    const podAllocText = formatAllocatedCount(podAlloc, podAllocSource);
                                     const cpuReq = firstFinite(pod?.cpu_request_cores);
                                     const cpuLim = firstFinite(pod?.cpu_limit_cores);
                                     const memReq = firstFinite(pod?.memory_request_bytes);
@@ -1928,7 +2057,7 @@ export function HardwareTab({ task, telemetry, onSelectTab, computing = false, t
                                                 </Badge>
                                             </td>
                                             <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
-                                                {podAlloc !== null ? formatCount(podAlloc) : '—'}
+                                                {podAllocText ?? '—'}
                                             </td>
                                             <td className="px-3 py-2.5 text-right font-mono whitespace-nowrap">
                                                 {cpuText}

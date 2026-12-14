@@ -1971,12 +1971,28 @@ def test_html_report_v10_system_page_per_node_and_trimming(sim_env: Path) -> Non
                 ]
                 for i in range(60)
             },
+            "pools": [
+                {
+                    "pool": {"id": "ns-a"},
+                    "per_node_series": {
+                        f"node-{i:02d}": [
+                            {"timestamp": f"2026-01-01T00:{j // 60:02d}:{j % 60:02d}Z", "cpu_usage_percent": 10.0}
+                            for j in range(500)
+                        ]
+                        for i in range(60)
+                    },
+                }
+            ],
         }
     }
     compacted = report_builder._compact_report_payload(oversized, max_points=120, max_pod_series=16)
     assert len(compacted["server_telemetry"]["per_node"]) == 16
     assert len(compacted["server_telemetry"]["per_node_series"]) == 16
     assert all(len(pts) == 120 for pts in compacted["server_telemetry"]["per_node_series"].values())
+    # Pool views downsample their own per_node_series exactly like the service view.
+    pool_series = compacted["server_telemetry"]["pools"][0]["per_node_series"]
+    assert len(pool_series) == 16
+    assert all(len(pts) == 120 for pts in pool_series.values())
 
     # Verify template & charts JS contain all required System page v10 elements and HELP_TEXTS
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
@@ -27974,3 +27990,57 @@ function findByAttr(root, key, val) {
     assert proc.returncode == 0, (
         f"Multi-pool report runtime check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+def test_compact_report_payload_pool_per_node_limits_and_node_series_priority() -> None:
+    from llm_d_lens.simulation.reporting.builder import _compact_report_payload
+
+    ts0 = "2026-01-01T00:00:00Z"
+    pool_nodes = [
+        {
+            "node": f"pool-node-{i:02d}",
+            "devices": [{"device_id": f"dev-{j:02d}", "allocated": j == 0} for j in range(40)],
+            "network_interfaces": [
+                {
+                    "device": f"eth{j}",
+                    "rx_bytes_per_second": {"mean": float(20 - j), "max": float(20 - j)},
+                }
+                for j in range(20)
+            ],
+        }
+        for i in range(40)
+    ]
+    pool_series = {
+        "extra-node": [{"timestamp": ts0, "cpu_usage_percent": 5.0}],
+        **{
+            f"pool-node-{i:02d}": [
+                {
+                    "timestamp": f"2026-01-01T00:00:{j:02d}Z",
+                    "cpu_usage_percent": 10.0,
+                    "network_interfaces": {f"eth{k}": {"rx": 1.0, "tx": 1.0} for k in range(20)},
+                }
+                for j in range(300)
+            ]
+            for i in range(40)
+        },
+    }
+    payload = {
+        "server_telemetry": {
+            "pools": [
+                {
+                    "pool": {"id": "ns-a"},
+                    "per_node": pool_nodes,
+                    "per_node_series": pool_series,
+                }
+            ]
+        }
+    }
+    compacted = _compact_report_payload(payload, max_points=120, max_pod_series=16)
+
+    pool = compacted["server_telemetry"]["pools"][0]
+    assert len(pool["per_node"]) == 16
+    assert all(len(node["devices"]) == 32 for node in pool["per_node"])
+    assert all(len(node["network_interfaces"]) == 16 for node in pool["per_node"])
+    assert list(pool["per_node_series"]) == [f"pool-node-{i:02d}" for i in range(16)]
+    assert all(len(pts) == 120 for pts in pool["per_node_series"].values())
+    assert all(len(pt["network_interfaces"]) == 16 for pts in pool["per_node_series"].values() for pt in pts)

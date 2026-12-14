@@ -718,6 +718,78 @@ def _compact_series_point_nics(
     return points
 
 
+def _compact_per_node_entries(
+    per_node: Any,
+    max_nodes: int,
+) -> tuple[list[Any], dict[str, list[str]]]:
+    if not isinstance(per_node, list):
+        return [], {}
+    compacted_nodes = per_node[:max_nodes]
+    node_nic_orders: dict[str, list[str]] = {}
+    for node_entry in compacted_nodes:
+        if not isinstance(node_entry, dict):
+            continue
+        if isinstance(node_entry.get("devices"), list):
+            node_entry["devices"] = [dev for dev in node_entry["devices"] if isinstance(dev, dict)][:32]
+        if isinstance(node_entry.get("numa_memory_bytes"), list):
+            node_entry["numa_memory_bytes"] = [
+                val
+                for val in node_entry["numa_memory_bytes"]
+                if (isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0)
+            ][:16]
+        if isinstance(node_entry.get("network_interfaces"), list):
+            node_entry["network_interfaces"] = _compact_nic_summary_list(node_entry["network_interfaces"])
+            node_name_key = str(node_entry.get("node") or "").strip()
+            if node_name_key:
+                node_nic_orders[node_name_key] = [
+                    str(item.get("device") or item.get("ib_device")).strip()
+                    for item in node_entry["network_interfaces"]
+                    if isinstance(item, dict) and (item.get("device") or item.get("ib_device"))
+                ]
+    return compacted_nodes, node_nic_orders
+
+
+def _compact_per_node_series_map(
+    per_node_series: Any,
+    per_node: Any,
+    *,
+    max_pod_series: int,
+    max_points: int,
+    node_nic_orders: Mapping[str, list[str]],
+) -> Any:
+    if not isinstance(per_node_series, dict):
+        return per_node_series
+    kept_nodes: list[tuple[str, Any]] = []
+    if isinstance(per_node, list):
+        ordered_names = [str(item.get("node")) for item in per_node if isinstance(item, Mapping) and item.get("node")]
+        seen_names: set[str] = set()
+        for name in ordered_names:
+            if len(kept_nodes) >= max_pod_series:
+                break
+            if name in per_node_series and name not in seen_names:
+                kept_nodes.append((name, per_node_series[name]))
+                seen_names.add(name)
+        for name, pts in per_node_series.items():
+            if len(kept_nodes) >= max_pod_series:
+                break
+            if name not in seen_names:
+                kept_nodes.append((name, pts))
+                seen_names.add(name)
+    else:
+        kept_nodes = list(per_node_series.items())[:max_pod_series]
+    return {
+        node_name: (
+            _compact_series_point_nics(
+                _downsample_list(pts, max_points),
+                node_nic_orders.get(node_name),
+            )
+            if isinstance(pts, list)
+            else pts
+        )
+        for node_name, pts in kept_nodes[:max_pod_series]
+    }
+
+
 def _compact_report_payload(
     payload: dict[str, Any],
     *,
@@ -892,61 +964,16 @@ def _compact_report_payload(
         per_node = st.get("per_node")
         node_nic_orders: dict[str, list[str]] = {}
         if isinstance(per_node, list):
-            st["per_node"] = per_node[:max_pod_series]
-            for node_entry in st["per_node"]:
-                if not isinstance(node_entry, dict):
-                    continue
-                if isinstance(node_entry.get("devices"), list):
-                    node_entry["devices"] = [dev for dev in node_entry["devices"] if isinstance(dev, dict)][:32]
-                if isinstance(node_entry.get("numa_memory_bytes"), list):
-                    node_entry["numa_memory_bytes"] = [
-                        val
-                        for val in node_entry["numa_memory_bytes"]
-                        if (
-                            isinstance(val, (int, float))
-                            and not isinstance(val, bool)
-                            and math.isfinite(val)
-                            and val > 0
-                        )
-                    ][:16]
-                if isinstance(node_entry.get("network_interfaces"), list):
-                    node_entry["network_interfaces"] = _compact_nic_summary_list(node_entry["network_interfaces"])
-                    node_name_key = str(node_entry.get("node") or "").strip()
-                    if node_name_key:
-                        node_nic_orders[node_name_key] = [
-                            str(item.get("device") or item.get("ib_device")).strip()
-                            for item in node_entry["network_interfaces"]
-                            if isinstance(item, dict) and (item.get("device") or item.get("ib_device"))
-                        ]
+            st["per_node"], node_nic_orders = _compact_per_node_entries(per_node, max_pod_series)
         per_node_series = st.get("per_node_series")
         if isinstance(per_node_series, dict):
-            kept_nodes: list[tuple[str, Any]] = []
-            if isinstance(st.get("per_node"), list):
-                ordered_names = [
-                    str(item.get("node")) for item in st["per_node"] if isinstance(item, Mapping) and item.get("node")
-                ]
-                seen_names: set[str] = set()
-                for name in ordered_names:
-                    if name in per_node_series and name not in seen_names:
-                        kept_nodes.append((name, per_node_series[name]))
-                        seen_names.add(name)
-                for name, pts in per_node_series.items():
-                    if len(kept_nodes) >= max_pod_series:
-                        break
-                    if name not in seen_names:
-                        kept_nodes.append((name, pts))
-                        seen_names.add(name)
-            else:
-                kept_nodes = list(per_node_series.items())[:max_pod_series]
-            st["per_node_series"] = {
-                node_name: _compact_series_point_nics(
-                    _downsample_list(pts, max_points),
-                    node_nic_orders.get(node_name),
-                )
-                if isinstance(pts, list)
-                else pts
-                for node_name, pts in kept_nodes[:max_pod_series]
-            }
+            st["per_node_series"] = _compact_per_node_series_map(
+                per_node_series,
+                st.get("per_node"),
+                max_pod_series=max_pod_series,
+                max_points=max_points,
+                node_nic_orders=node_nic_orders,
+            )
         for pool_view in st.get("pools") or ():
             if not isinstance(pool_view, dict):
                 continue
@@ -955,6 +982,20 @@ def _compact_report_payload(
                     pool_view[key] = _downsample_list(pool_view[key], max_points)
             if isinstance(pool_view.get("per_pod"), list):
                 pool_view["per_pod"] = pool_view["per_pod"][:max_pod_series]
+            pool_nic_orders: dict[str, list[str]] = {}
+            if isinstance(pool_view.get("per_node"), list):
+                pool_view["per_node"], pool_nic_orders = _compact_per_node_entries(
+                    pool_view["per_node"], max_pod_series
+                )
+            pool_per_node_series = pool_view.get("per_node_series")
+            if isinstance(pool_per_node_series, dict):
+                pool_view["per_node_series"] = _compact_per_node_series_map(
+                    pool_per_node_series,
+                    pool_view.get("per_node"),
+                    max_pod_series=max_pod_series,
+                    max_points=max_points,
+                    node_nic_orders=pool_nic_orders,
+                )
 
     ss = compacted.get("sessions_summary")
     if isinstance(ss, dict) and isinstance(ss.get("lanes"), list):

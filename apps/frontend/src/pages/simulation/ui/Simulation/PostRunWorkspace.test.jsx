@@ -21361,6 +21361,24 @@ function withNodeLevelData(telemetry, { sharedNode = false } = {}) {
         { pod: 'pd-decode', role: 'decode', namespace: 'ns-pd', node: pdNode, gpu_power_watts: { mean: 241.07, max: 250.1 } },
     ];
     const st = telemetry.server_telemetry;
+    // Each collected pool view carries its own node rows, devices and hardware profile counts.
+    const poolHardware = (node, pods, alloc, deviceCount) => {
+        const baseRow = perNode.find((r) => r.node === node);
+        const devices = Array.from(
+            { length: deviceCount },
+            (_, i) => ({ node, pci_bdf: `${node}-${i}`, allocated: true, model: 'Accel-X' }),
+        );
+        return {
+            nodes: [node],
+            per_node: [{ ...baseRow, pods, pod_count: pods.length, allocated_accelerators: alloc, accelerator_capacity: 8, devices }],
+            per_node_series: {
+                [node]: [{ timestamp: '2026-01-01T00:00:00.000Z', host_power_watts: baseRow.host_power_watts.mean }],
+            },
+            device_telemetry: { scope: 'allocated-device', devices },
+            hardware_profiles: [{ id: 'accel', display_name: 'Accel', models: ['Accel-X'], allocated_accelerators: alloc }],
+            accelerator_summary: 'Accel-X',
+        };
+    };
     return {
         ...telemetry,
         server_telemetry: {
@@ -21370,7 +21388,15 @@ function withNodeLevelData(telemetry, { sharedNode = false } = {}) {
             per_pod: perPod,
             hardware_profiles: [{ id: 'accel', display_name: 'Accel', models: ['Accel-X'] }],
             energy: { accelerator_avg_power_watts: 723, accelerator_energy_wh: 72.3 },
-            pools: st.pools.map((v) => ({ ...v, per_pod: perPod.filter((p) => p.namespace === v.pool.id) })),
+            pools: st.pools.map((v) => {
+                const pods = perPod.filter((p) => p.namespace === v.pool.id);
+                const agg = v.pool.id === 'ns-agg';
+                return {
+                    ...v,
+                    per_pod: pods,
+                    ...poolHardware(agg ? 'smc-18' : pdNode, pods.map((p) => p.pod), agg ? 1 : 2, agg ? 1 : 2),
+                };
+            }),
         },
     };
 }
@@ -21385,6 +21411,138 @@ test('System, Hardware and Overview power follow the pool scope; shared nodes ar
     const hardwareHtml = renderToStaticMarkup(<HardwareTab task={makeRichTask()} telemetry={pd} />);
     assert.match(hardwareHtml, /smc-22/);
     assert.doesNotMatch(hardwareHtml, /smc-18/);
+    // Each pool view reports its own allocated cards against the node's 8-card capacity.
+    assert.match(hardwareHtml, /2 \/ 8/);
+    assert.doesNotMatch(hardwareHtml, /data-pool-hardware-merged-note/);
+    const aggHardwareHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask()} telemetry={scopeTelemetryToPool(multi, 'ns-agg')} />,
+    );
+    assert.match(aggHardwareHtml, /1 \/ 8/);
+    // Without per-pool hardware fields the tab falls back to merged Model Service figures.
+    const mergedHardwareHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask()} telemetry={scopeTelemetryToPool(makeMultiPoolTelemetry(), 'ns-pd')} />,
+    );
+    assert.match(mergedHardwareHtml, /data-pool-hardware-merged-note="true"/);
+    assert.match(mergedHardwareHtml, /hardware figures are the merged Model Service view/);
+
+    // Exact DRA attribution shows the exact count and KPI source hint.
+    const exactPd = scopeTelemetryToPool(multi, 'ns-pd');
+    const withAllocationSource = (source, allocation) => ({
+        ...exactPd,
+        server_telemetry: {
+            ...exactPd.server_telemetry,
+            per_node: exactPd.server_telemetry.per_node.map((row) => ({
+                ...row,
+                allocated_accelerators_source: source,
+            })),
+            per_pod: exactPd.server_telemetry.per_pod.map((pod) => ({
+                ...pod,
+                allocated_accelerators: pod.allocated_accelerators ?? 2,
+                allocated_accelerators_source: source,
+            })),
+            hardware_profiles: exactPd.server_telemetry.hardware_profiles.map((profile) => ({
+                ...profile,
+                allocated_accelerators_source: source,
+            })),
+            device_telemetry: {
+                ...exactPd.server_telemetry.device_telemetry,
+                allocation,
+            },
+        },
+    });
+    const exactHtml = renderToStaticMarkup(
+        <HardwareTab
+            task={makeRichTask()}
+            telemetry={withAllocationSource('dra-resource-claims', [{
+                source: 'dra-resource-claims',
+                status: 'ok',
+                namespace: 'ns-pd',
+                reason: 'exclusive ResourceClaim results counted per Pod',
+            }])}
+        />,
+    );
+    assert.match(exactHtml, /2 \/ 8/);
+    assert.match(exactHtml, /Allocated from DRA ResourceClaims/);
+
+    // Probe-derived allocation is a lower bound (≥N) with its source and permission hints.
+    const lowerBoundHtml = renderToStaticMarkup(
+        <HardwareTab
+            task={makeRichTask()}
+            telemetry={withAllocationSource('pod-accelerator-probes', [{
+                source: 'pod-accelerator-probes',
+                status: 'forbidden',
+                namespace: 'ns-pd',
+                reason: 'resourceclaims.resource.k8s.io get/list forbidden',
+            }])}
+        />,
+    );
+    assert.match(lowerBoundHtml, /≥2 \/ 8/);
+    assert.match(lowerBoundHtml, /Lower bound from accelerator probes/);
+    assert.match(lowerBoundHtml, /data-allocation-permission-note="true"/);
+    assert.match(lowerBoundHtml, /Grant get\/list on resourceclaims\.resource\.k8s\.io/);
+
+    // Missing allocation values stay as — with a permission hint instead of fabricating counts.
+    const noValueTelemetry = {
+        server_telemetry: {
+            status: 'available',
+            available: true,
+            per_node: [{ node: 'empty-node' }],
+            per_pod: [{ pod: 'empty-pod', role: 'worker', node: 'empty-node' }],
+        },
+    };
+    const noValueInfo = resolveHardwareSummary(makeRichTask(), noValueTelemetry);
+    assert.equal(noValueInfo.totalAlloc, null);
+    assert.equal(noValueInfo.allocationSourceHint, '—');
+    assert.ok(noValueInfo.allocationPermissionHint);
+    const noValueHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask({ endpoint_mode: 'deployment' })} telemetry={noValueTelemetry} />,
+    );
+    assert.match(noValueHtml, /Allocation Source:<\/span>/);
+    assert.match(noValueHtml, /class="font-mono[^"]*">—<\/span>/);
+    assert.match(noValueHtml, /data-allocation-permission-note="true"/);
+
+    // Merged hardware fallback on a shared node must not claim allocation belongs only to this pool.
+    const mergedSharedSource = withNodeLevelData(makeMultiPoolTelemetry(), { sharedNode: true });
+    for (const view of mergedSharedSource.server_telemetry.pools) {
+        for (const key of ['nodes', 'per_node', 'per_node_series', 'device_telemetry', 'hardware_profiles', 'accelerator_summary']) {
+            delete view[key];
+        }
+    }
+    const mergedSharedHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask()} telemetry={scopeTelemetryToPool(mergedSharedSource, 'ns-agg')} />,
+    );
+    assert.match(mergedSharedHtml, /data-pool-hardware-merged-note="true"/);
+    assert.match(mergedSharedHtml, /node capacity, allocated cards and accelerator data cover all pools/);
+    assert.doesNotMatch(mergedSharedHtml, /belong only to this pool/);
+
+    // Merged hardware fallback recomputes the profile source from the filtered node rows, so
+    // probe-derived node counts show as a lower bound instead of inheriting exact DRA claims.
+    const mergedProbeSource = withNodeLevelData(makeMultiPoolTelemetry());
+    mergedProbeSource.server_telemetry.per_node = mergedProbeSource.server_telemetry.per_node.map((row) => ({
+        ...row,
+        accelerator_capacity: 8,
+        allocated_accelerators_source: 'pod-accelerator-probes',
+    }));
+    mergedProbeSource.server_telemetry.hardware_profiles = mergedProbeSource.server_telemetry.hardware_profiles.map((profile) => ({
+        ...profile,
+        allocated_accelerators: 3,
+        allocated_accelerators_source: 'dra-resource-claims',
+    }));
+    for (const view of mergedProbeSource.server_telemetry.pools) {
+        for (const key of ['nodes', 'per_node', 'per_node_series', 'device_telemetry', 'hardware_profiles', 'accelerator_summary']) {
+            delete view[key];
+        }
+    }
+    const mergedProbeScoped = scopeTelemetryToPool(mergedProbeSource, 'ns-pd');
+    assert.equal(mergedProbeScoped.server_telemetry.hardware_profiles[0].allocated_accelerators_source, 'pod-accelerator-probes');
+    const mergedProbeSummary = resolveHardwareSummary(makeRichTask(), mergedProbeScoped);
+    assert.equal(mergedProbeSummary.totalAlloc, 1);
+    assert.equal(mergedProbeSummary.totalAllocLowerBound, true);
+    const mergedProbeHtml = renderToStaticMarkup(
+        <HardwareTab task={makeRichTask()} telemetry={mergedProbeScoped} />,
+    );
+    assert.match(mergedProbeHtml, /≥1 \/ 8/);
+    assert.match(mergedProbeHtml, /Lower bound from accelerator probes/);
 
     // Overview power card uses the same pool scope as the per-pod rows.
     const overviewHtml = renderToStaticMarkup(<OverviewTab task={makeRichTask()} telemetry={pd} />);

@@ -258,3 +258,54 @@ def test_preferred_match_on_intel_xpu_filters_sensor_locations_with_absent_label
     assert parsed_legacy is not None and parsed_legacy["device_count"] == 1
     assert parsed_legacy["devices"][0]["power_watts"] == pytest.approx(42.0)
     assert parsed_legacy["devices"][0]["temperature_celsius"] == pytest.approx(51.0)
+
+
+def test_claim_pod_device_counts_exclusive_claims_only() -> None:
+    """Count only exclusive Pod device results; shared/admin/malformed claims are ignored."""
+    from llm_d_lens.monitoring.profiling.xpu_metrics import claim_pod_device_counts
+
+    drivers = ["gpu.intel.com"]
+
+    def _claim(namespace, pod, results, *, consumers=None, allocation=True):
+        status = {"reservedFor": consumers if consumers is not None else [{"resource": "pods", "name": pod}]}
+        if allocation:
+            status["allocation"] = {"devices": {"results": results}}
+        return {"metadata": {"namespace": namespace}, "status": status}
+
+    shared_consumers = [
+        {"resource": "pods", "name": "pod-c"},
+        {"resource": "pods", "name": "pod-c2"},
+    ]
+    claims = [
+        _claim("ns-a", "pod-a", [{"driver": "gpu.intel.com"}, {"driver": "gpu.intel.com"}]),
+        _claim("ns-a", "pod-b", [{"driver": "gpu.intel.com"}]),
+        # A second claim for the same Pod adds to its count.
+        _claim("ns-a", "pod-b", [{"driver": "gpu.intel.com"}]),
+        # Shared claim (two consumers) is not exclusive Pod utilization evidence.
+        _claim("ns-a", "pod-c", [{"driver": "gpu.intel.com"}], consumers=shared_consumers),
+        # Admin access and shared device results are never counted.
+        _claim("ns-a", "pod-d", [{"driver": "gpu.intel.com", "adminAccess": True}]),
+        _claim("ns-a", "pod-e", [{"driver": "gpu.intel.com", "shareID": "share-1"}]),
+        # Other drivers and other namespaces are ignored.
+        _claim("ns-a", "pod-f", [{"driver": "gpu.nvidia.com"}]),
+        _claim("ns-b", "pod-g", [{"driver": "gpu.intel.com"}]),
+        # Consumer resource must be Pods.
+        _claim("ns-a", "pod-i", [{"driver": "gpu.intel.com"}], consumers=[{"resource": "services", "name": "svc"}]),
+        # Missing allocation/devices is skipped, not raised.
+        _claim("ns-a", "pod-j", None, allocation=True),
+        _claim("ns-a", "pod-k", None, allocation=False),
+        # Malformed entries and results are skipped, valid neighbours still count.
+        "not-a-claim",
+        {"metadata": None},
+        {"metadata": {"namespace": "ns-a"}, "status": "bad"},
+        _claim("ns-a", "pod-h", [None, "bad", {"driver": "gpu.intel.com"}]),
+    ]
+
+    assert claim_pod_device_counts(claims, namespace="ns-a", drivers=drivers) == {
+        "pod-a": 2,
+        "pod-b": 2,
+        "pod-h": 1,
+    }
+    assert claim_pod_device_counts(claims, namespace="ns-a", drivers=[]) == {}
+    assert claim_pod_device_counts(None, namespace="ns-a", drivers=drivers) == {}
+    assert claim_pod_device_counts(claims, namespace="", drivers=drivers) == {}
