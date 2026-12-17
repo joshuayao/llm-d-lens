@@ -935,7 +935,7 @@ def _rendered_result(run):
                         "spec": {
                             "containers": [server],
                             "volumes": [
-                                {"name": "model-cache", "persistentVolumeClaim": {"claimName": "registered-cache"}}
+                                {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}
                             ],
                         },
                     },

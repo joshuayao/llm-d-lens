@@ -412,23 +412,53 @@ def _validate_storage(
         raise ValueError(f"model server {deployment_name} {source} storage must be read-only")
     if source == "auto-cache" and mount.get("readOnly") is True:
         raise ValueError(f"model server {deployment_name} auto-cache storage must be writable")
-    if isinstance(pvc_name, str) and pvc_name:
-        actual_claim = (volume.get("persistentVolumeClaim") or {}).get("claimName")
-        if actual_claim != pvc_name:
-            raise ValueError(
-                f"model server {deployment_name} storage PVC is {actual_claim!r}; configuration requires {pvc_name!r}"
-            )
-    elif isinstance(host_path, str) and host_path:
-        actual_path = (volume.get("hostPath") or {}).get("path")
-        if actual_path != host_path:
+    present = [kind for kind in ("hostPath", "nfs", "persistentVolumeClaim") if volume.get(kind) is not None]
+    if len(present) != 1:
+        raise ValueError(f"model server {deployment_name} storage backing is absent or ambiguous")
+    kind = present[0]
+    if kind == "hostPath":
+        host_volume = volume.get("hostPath")
+        actual_path = host_volume.get("path") if isinstance(host_volume, dict) else None
+        if not isinstance(actual_path, str) or not actual_path:
+            raise ValueError(f"model server {deployment_name} storage hostPath path is missing")
+        if (
+            source in {"shared-path", "cached-readonly"}
+            and isinstance(host_path, str)
+            and host_path
+            and actual_path != host_path
+        ):
             raise ValueError(
                 f"model server {deployment_name} storage host path is {actual_path!r}; "
                 f"configuration requires {host_path!r}"
             )
-    elif storage_id and not (
-        isinstance(volume.get("hostPath"), dict) or isinstance(volume.get("persistentVolumeClaim"), dict)
-    ):
-        raise ValueError(f"model server {deployment_name} storage has no hostPath or PVC backing")
+        return
+    if kind == "nfs":
+        nfs = volume.get("nfs")
+        server = nfs.get("server") if isinstance(nfs, dict) else None
+        path = nfs.get("path") if isinstance(nfs, dict) else None
+        if not isinstance(server, str) or not server or not isinstance(path, str) or not path:
+            raise ValueError(f"model server {deployment_name} storage NFS server and path are required")
+        return
+    # Legacy namespace-local PVC carrying a deployment. An inline source
+    # ignores the deprecated claim metadata on the runtime.
+    claim = volume.get("persistentVolumeClaim")
+    actual_claim = claim.get("claimName") if isinstance(claim, dict) else None
+    if not isinstance(actual_claim, str) or not actual_claim:
+        raise ValueError(f"model server {deployment_name} storage PVC claimName is missing")
+    if isinstance(pvc_name, str) and pvc_name:
+        if actual_claim != pvc_name:
+            raise ValueError(
+                f"model server {deployment_name} storage PVC is {actual_claim!r}; configuration requires {pvc_name!r}"
+            )
+        return
+    if isinstance(host_path, str) and host_path:
+        raise ValueError(
+            f"model server {deployment_name} storage host path is absent; configuration requires {host_path!r}"
+        )
+    if storage_id:
+        raise ValueError(
+            f"model server {deployment_name} storage volume {storage_id!r} requires an inline hostPath or NFS backing"
+        )
 
 
 def _validate_kv_topic(tokens: list[str], deployment_name: str, expected_model: str | None, *, required: bool) -> None:

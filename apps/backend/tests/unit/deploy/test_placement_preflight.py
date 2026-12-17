@@ -1,3 +1,5 @@
+import pytest
+
 from llm_d_lens.deploy.placement_preflight import max_feasible_slices, node_matches, placement_preflight, slice_capacity
 
 
@@ -188,6 +190,111 @@ def test_node_matches_rejects_pressure_conditions_and_condition_taints():
         "status": {"conditions": [{"type": "Ready", "status": "True"}]},
     }
     assert node_matches({"tolerations": [{"operator": "Exists"}]}, taint_pressured_node) is False
+
+
+def _storage_document(volume: dict, *, container_name: str = "modelserver"):
+    workload = document(1)
+    role = workload["spec"]["roles"][0]
+    pod = role["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
+    pod["containers"] = [
+        {
+            "name": container_name,
+            "resources": {"requests": {"example.com/device": 1}},
+            "volumeMounts": [{"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}],
+        }
+    ]
+    pod["volumes"] = [{"name": "model-cache", **volume}]
+    return workload
+
+
+NFS_VOLUME = {"nfs": {"server": "nfs.example.com", "path": "/export/models"}}
+HOST_PATH_VOLUME = {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}}
+
+
+def test_inline_nfs_volume_is_marked_unmodeled():
+    report = placement_preflight([_storage_document(NFS_VOLUME)], [node("a1", "a", 6)], [])
+    assert "Volume placement and availability" in report["unmodeled"]
+
+
+def test_pod_security_baseline_allows_nfs_and_rejects_host_path():
+    nodes = [node("a1", "a", 6)]
+    allowed = placement_preflight(
+        [_storage_document(NFS_VOLUME)],
+        nodes,
+        [],
+        namespace="lens-deploy-1",
+        namespace_labels={"pod-security.kubernetes.io/enforce": "baseline"},
+    )
+    assert allowed["status"] == "pass"
+    assert not any(error["code"] == "POD_SECURITY_ENFORCE" for error in allowed["errors"])
+
+    rejected = placement_preflight(
+        [_storage_document(HOST_PATH_VOLUME)],
+        nodes,
+        [],
+        namespace="lens-deploy-1",
+        namespace_labels={"pod-security.kubernetes.io/enforce": "baseline"},
+    )
+    assert rejected["status"] == "fail"
+    assert any(error["code"] == "POD_SECURITY_ENFORCE" for error in rejected["errors"])
+
+
+@pytest.mark.parametrize("volume", [NFS_VOLUME, HOST_PATH_VOLUME])
+def test_pod_security_restricted_rejects_host_path_and_nfs(volume):
+    report = placement_preflight(
+        [_storage_document(volume)],
+        [node("a1", "a", 6)],
+        [],
+        namespace="lens-deploy-1",
+        namespace_labels={"pod-security.kubernetes.io/enforce": "restricted"},
+    )
+    assert report["status"] == "fail"
+    assert any(error["code"] == "POD_SECURITY_ENFORCE" for error in report["errors"])
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {"pod-security.kubernetes.io/enforce": "privileged"},
+        {"pod-security.kubernetes.io/enforce": "exempt"},
+        {},
+    ],
+)
+def test_pod_security_privileged_absent_and_exempt_allow_inline_storage(labels):
+    report = placement_preflight(
+        [_storage_document(HOST_PATH_VOLUME)],
+        [node("a1", "a", 6)],
+        [],
+        namespace="lens-deploy-1",
+        namespace_labels=labels,
+    )
+    assert report["status"] == "pass"
+    assert not any(error["code"] == "POD_SECURITY_ENFORCE" for error in report["errors"])
+
+
+def test_pod_security_unreadable_label_warns_without_failing_closed():
+    report = placement_preflight(
+        [_storage_document(NFS_VOLUME)],
+        [node("a1", "a", 6)],
+        [],
+        namespace="lens-deploy-1",
+        namespace_labels_unreadable=True,
+    )
+    assert report["status"] == "pass"
+    assert not any(error["code"] == "POD_SECURITY_ENFORCE" for error in report["errors"])
+    assert any("could not be read" in warning for warning in report["warnings"])
+
+
+def test_pod_security_check_is_scoped_to_serving_pods():
+    report = placement_preflight(
+        [_storage_document(HOST_PATH_VOLUME, container_name="router")],
+        [node("a1", "a", 6)],
+        [],
+        namespace="lens-deploy-1",
+        namespace_labels={"pod-security.kubernetes.io/enforce": "restricted"},
+    )
+    assert report["status"] == "pass"
+    assert not any(error["code"] == "POD_SECURITY_ENFORCE" for error in report["errors"])
 
 
 def test_placement_preflight_enriches_no_node_fits_pod_with_blocker_details():

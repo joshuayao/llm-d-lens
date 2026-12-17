@@ -502,7 +502,6 @@ async def test_pool_marker_from_an_old_identity_still_covers_epp_for_a_scoped_ed
         namespace_exists=True,
         marker=marker,
         epp_service_accounts=["optimized-baseline-epp"],
-        satellite_storage=None,
         epp_coverage=None,
     )
 
@@ -537,7 +536,6 @@ async def test_pool_bootstrap_marker_from_an_older_cluster_record_authorizes_dep
         namespace_exists=True,
         marker=marker,
         epp_service_accounts=["optimized-baseline-epp"],
-        satellite_storage=None,
         epp_coverage=None,
     )
     assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is False
@@ -570,11 +568,12 @@ async def test_pool_bootstrap_marker_from_an_older_cluster_record_authorizes_dep
 
 
 # ---------------------------------------------------------------------------
-# (d) satellites labelled with the retained volume's older id are accepted
+# (d) legacy satellites are tolerated but no longer created or detected
 # ---------------------------------------------------------------------------
 
 
-def test_satellite_storage_labelled_with_an_older_volume_id_is_accepted_via_owner_aliases():
+def test_legacy_satellite_owner_aliases_are_tolerated_without_active_satellites(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
     cluster = registry.create_cluster("satellite-alias", "", "kubeconfig: {}", draft=True)
     ClusterDao().mutate_component_detections(
         cluster.id,
@@ -584,127 +583,33 @@ def test_satellite_storage_labelled_with_an_older_volume_id_is_accepted_via_owne
         },
     )
     plan = _plan(cluster.id)
-    spec = next(
-        item
-        for item in component_detection.component_specs(plan, cluster_id=cluster.id)
-        if item.key == "storage-satellites:storage-new"
-    )
-    assert "storage-old" in spec.storage_owner_ids
-
-    class _SatelliteRunner:
-        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
-            namespace = str(argv[argv.index("--namespace") + 1])
-            return CommandResult(
-                tuple(str(item) for item in argv),
-                0,
-                json.dumps(
-                    {
-                        "items": [
-                            {
-                                "metadata": {
-                                    "name": spec.storage_pvc_name,
-                                    "namespace": namespace,
-                                    "labels": {"prism.ai/storage-volume-id": "storage-old"},
-                                },
-                                "status": {"phase": "Bound"},
-                            }
-                        ]
-                    }
-                ),
-                "",
-            )
-
-    result = asyncio.run(
-        component_detection.detect_component(
-            component_detection._Inventory(_SatelliteRunner()),
-            spec,
-        )
-    )
-    assert result.state == component_detection.COMPONENT_STATE_SKIPPED
+    specs = component_detection.component_specs(plan, cluster_id=cluster.id)
+    assert not any(spec.key.startswith("storage-satellites:") for spec in specs)
+    assert not any(spec.kind == "satellite-storage" for spec in specs)
+    operations = {operation.id: operation for operation in build_operations(plan, cluster_id=cluster.id)}
+    assert "storage.satellites" not in operations
+    legacy_record = {
+        "status": "complete",
+        "clusterId": cluster.id,
+        "component.storage-satellites-storage-old.state": "installed",
+        "op.storage.satellites.state": "done",
+        "satelliteStorage": "applied",
+    }
+    merged = component_detection.merge_admin_record_results({}, legacy_record, specs)
+    assert not any(key.startswith("storage-satellites:") for key in merged)
 
 
-def test_satellite_storage_generates_lens_names_and_still_detects_legacy_prism_names(tmp_path, monkeypatch):
-    import os
-    import subprocess
-
+def test_model_cache_storage_generates_lens_names_without_satellite_operations(monkeypatch):
     monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
     cluster = registry.create_cluster("satellite-legacy-name", "", "kubeconfig: {}", draft=True)
     plan = _plan(cluster.id)
-    spec = next(
-        item
-        for item in component_detection.component_specs(plan, cluster_id=cluster.id)
-        if item.key == "storage-satellites:storage-new"
-    )
-    assert spec.storage_pvc_name == "lens-storage-new"
-    assert spec.storage_pvc_aliases == ("prism-storage-storage-new",)
+    specs = component_detection.component_specs(plan, cluster_id=cluster.id)
+    assert not any(spec.key.startswith("storage-satellites:") for spec in specs)
 
-    # New generation uses lens-* names; only detection accepts the legacy name.
     operations = {operation.id: operation for operation in build_operations(plan, cluster_id=cluster.id)}
     assert operations["storage.pv"].apply.manifests[0]["metadata"]["name"] == "lens-storage-new"
     assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "lens-storage-new"
-    satellite_script = operations["storage.satellites"].apply.stdin or ""
-    assert "lens-storage-new" in satellite_script
-    assert "prism-storage-storage-new" not in satellite_script
-
-    class _LegacySatelliteRunner:
-        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
-            namespace = str(argv[argv.index("--namespace") + 1])
-            return CommandResult(
-                tuple(str(item) for item in argv),
-                0,
-                json.dumps(
-                    {
-                        "items": [
-                            {
-                                "metadata": {
-                                    "name": "prism-storage-storage-new",
-                                    "namespace": namespace,
-                                    "labels": {"prism.ai/storage-volume-id": "storage-new"},
-                                },
-                                "status": {"phase": "Bound"},
-                            }
-                        ]
-                    }
-                ),
-                "",
-            )
-
-    result = asyncio.run(
-        component_detection.detect_component(
-            component_detection._Inventory(_LegacySatelliteRunner()),
-            spec,
-        )
-    )
-    assert result.state == component_detection.COMPONENT_STATE_SKIPPED
-
-    fake_kubectl = tmp_path / "kubectl"
-    fake_kubectl.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        'if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 0; fi\n'
-        'if [[ "$1" == "get" && "$2" == "pvc" ]]; then\n'
-        '  if [[ "$3" == "prism-storage-storage-new" ]]; then printf "storage-new|Bound\\n"; exit 0; fi\n'
-        "  exit 1\n"
-        "fi\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    fake_kubectl.chmod(0o755)
-    script = (
-        "#!/usr/bin/env bash\nset -euo pipefail\n"
-        + "\n".join(component_detection.render_admin_detection_lines([spec]))
-        + "\nlens_detect_component 'storage-satellites:storage-new'\n"
-        + 'printf "STATE=%s\\n" "$LENS_DETECT_STATE"\n'
-    )
-    bash_result = subprocess.run(
-        ["/bin/bash", "-c", script],
-        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bash_result.returncode == 0, bash_result.stderr
-    assert "STATE=skipped-existing" in bash_result.stdout
+    assert "storage.satellites" not in operations
 
 
 # ---------------------------------------------------------------------------
@@ -3306,8 +3211,9 @@ def _strict_admin_chain_state(plan, old_cluster_id: str):
     )
     pvc_name = "prism-storage-storage-c37cec8b"
     pv_name = f"{pvc_name}-mnt-{STRICT_POOL_NAMESPACE}"
-    # Cluster A left its satellite PV behind without a PVC and with a stale
-    # claimRef; cluster B adopts the old home PV/PVC label and must reconcile it.
+    # Cluster A left a legacy satellite PV behind without a PVC and with a
+    # stale claimRef; cluster B adopts the old home PV/PVC label while the
+    # legacy satellite resources stay untouched as baseline.
     state["pvcs"].pop(f"{STRICT_POOL_NAMESPACE}/{pvc_name}", None)
     satellite_pv = state["pvs"][pv_name]
     satellite_pv["status"] = {"phase": "Released"}
@@ -3650,16 +3556,16 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
         for key in ("gateway.crds", "stack.crds", "lws.crds"):
             assert detected[key].state == component_detection.COMPONENT_STATE_SKIPPED
             assert detected[key].metadata["versionVerified"] is False
-        assert detected["storage-satellites:storage-80b3b205"].state == component_detection.COMPONENT_STATE_ABSENT
+        assert "storage-satellites:storage-80b3b205" not in detected
         assert detected["gateway.authz"].is_skipped
         assert registry.legacy_authz_cluster_ids(cluster.id) == (old_id,)
 
         initial_check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
         assert initial_check.status_code == 200, initial_check.text
         body = initial_check.json()
-        assert body["status"] == "admin_required"
-        assert body["sufficient"] is False
-        assert [entry["id"] for entry in body["adminOperations"]] == ["storage.satellites"]
+        assert body["status"] == "ready"
+        assert body["sufficient"] is True
+        assert body["adminOperations"] == []
         advisory = {entry["id"]: entry for entry in body["advisoryOperations"]}
         assert {"gateway.crds", "stack.crds", "lws.crds", "lws.controller"} <= set(advisory)
         assert all(entry["advisoryReason"] == "version-unverified" for entry in advisory.values())
@@ -3677,7 +3583,6 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
         generated = remediation_response.json()
         assert generated["marker"]["namespace"] == STRICT_LENS_NAMESPACE
         assert set(generated["adminOperations"]) == {
-            "storage.satellites",
             "gateway.crds",
             "stack.crds",
             "lws.crds",
@@ -3689,11 +3594,11 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
             "stack.crds",
             "lws.crds",
             "lws.controller",
-            "storage.satellites",
         ):
             assert f"# operation: {operation_id} -" in script
-        assert "ACCEPTED_STORAGE_VOLUME_IDS='storage-80b3b205 storage-c37cec8b'" in script
-        assert f"PVC_NAME={pvc_name}" in script
+        assert "storage.satellites" not in script
+        assert "ACCEPTED_STORAGE_VOLUME_IDS" not in script
+        assert f"PVC_NAME={pvc_name}" not in script
         assert "helm upgrade --install lws " in script
         assert "--version v1.1.0" in script
         assert "--skip-crds" in script and "--wait" in script
@@ -3731,24 +3636,28 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
             crd = final_state["crds"][name]
             assert version in (crd["metadata"].get("annotations") or {}).values()
 
-        satellite_pvc = final_state["pvcs"][f"{STRICT_POOL_NAMESPACE}/{pvc_name}"]
-        assert satellite_pvc["status"]["phase"] == "Bound"
-        assert satellite_pvc["metadata"]["labels"]["prism.ai/storage-volume-id"] == "storage-80b3b205"
-        assert satellite_pvc["metadata"]["labels"]["prism.ai/storage-mount-namespace"] == STRICT_POOL_NAMESPACE
-        satellite_pv = final_state["pvs"][pv_name]
-        assert satellite_pv["status"]["phase"] == "Bound"
-        assert satellite_pv["metadata"]["labels"]["prism.ai/storage-volume-id"] == "storage-80b3b205"
-        assert satellite_pv["metadata"]["labels"]["prism.ai/storage-mount-namespace"] == STRICT_POOL_NAMESPACE
+        # The legacy satellite PV/PVC is tolerated as baseline: no PVC is
+        # recreated and the released PV keeps its stale claimRef.
+        assert f"{STRICT_POOL_NAMESPACE}/{pvc_name}" not in final_state["pvcs"]
+        legacy_pv = final_state["pvs"][pv_name]
+        assert legacy_pv["status"]["phase"] == "Released"
+        assert legacy_pv["spec"]["claimRef"]["uid"] == "stale-satellite-uid"
         mutations = chain["mutation_log"]
-        assert f"patch PersistentVolume {pv_name}" in mutations
-        assert f"apply PersistentVolumeClaim {STRICT_POOL_NAMESPACE}/{pvc_name}" in mutations
-        assert "delete PersistentVolumeClaim" not in mutations
+        for verb_kind in (
+            "apply PersistentVolume ",
+            "apply PersistentVolumeClaim ",
+            "patch PersistentVolume ",
+            "delete PersistentVolume ",
+            "delete PersistentVolumeClaim ",
+        ):
+            assert verb_kind not in mutations
 
         marker_name = generated["marker"]["name"]
         marker_data = final_state["configmaps"][f"{STRICT_LENS_NAMESPACE}/{marker_name}"]["data"]
         assert marker_data["status"] == "complete"
         assert set(generated["adminOperations"]) <= set(marker_data["operations"].split(","))
-        assert marker_data["op.storage.satellites.state"] == "done"
+        assert "op.storage.satellites.state" not in marker_data
+        assert "component.storage-satellites-storage-80b3b205.state" not in marker_data
         assert marker_data["component.lws.state"] == "installed"
         assert marker_data["component.lws.namespace"] == "lws-system"
         assert marker_data["component.lws.version"] == "v1.1.0"
@@ -3756,7 +3665,8 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
         assert marker_data["component.lws.versionSource"] == "lens-apply"
         record_data = final_state["configmaps"][f"{STRICT_LENS_NAMESPACE}/lens-admin-verification"]["data"]
         assert record_data["status"] == "complete"
-        assert record_data["op.storage.satellites.state"] == "done"
+        assert "op.storage.satellites.state" not in record_data
+        assert "component.storage-satellites-storage-80b3b205.state" not in record_data
         assert record_data["component.lws.versionVerified"] == "true"
         assert record_data["component.lws.versionSource"] == "lens-apply"
         assert record_data["component.lws.namespace"] == "lws-system"
@@ -3781,7 +3691,7 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
         assert "Reused from the administrator verification" in (lws.detail or "")
         for key in ("gateway.crds", "stack.crds", "lws.crds"):
             assert merged[key].metadata["versionVerified"] is True
-        assert merged["storage-satellites:storage-80b3b205"].is_skipped
+        assert "storage-satellites:storage-80b3b205" not in merged
 
         verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
         assert verified.status_code == 200, verified.text
@@ -3792,7 +3702,7 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
         token = verification["token"]
         assert token
         recorded = execution.operations(cluster.id)
-        assert recorded["storage.satellites"] == "admin_done"
+        assert "storage.satellites" not in recorded
         assert recorded["lws.controller"] == "admin_done"
 
         recheck = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
@@ -3835,9 +3745,7 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
                 handoff_namespaces=(STRICT_LENS_NAMESPACE, STRICT_KUBECONFIG_NAMESPACE),
             )
         )
-        satellites = merged_after["storage-satellites:storage-80b3b205"]
-        assert satellites.state == component_detection.COMPONENT_STATE_SKIPPED
-        assert "Bound in all 1 deployment pool namespaces" in (satellites.detail or "")
+        assert "storage-satellites:storage-80b3b205" not in merged_after
 
         deploy_check = client.post(
             "/api/v1/deployments/permission-check",
@@ -3854,17 +3762,11 @@ def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(t
         assert deploy_body["status"] == "sufficient"
         assert deploy_body["sufficient"] is True
         assert deploy_body["adminOperations"] == []
+        assert deploy_body["usesStorage"] is True
+        assert deploy_body["usesPvcResources"] is False
+        assert deploy_body["storageVolumeId"] == "storage-80b3b205"
+        assert "satelliteStorage" not in deploy_body
         assert all(entry["id"] != "deploy.satellite_storage" for entry in deploy_body["adminOperations"])
-        satellite = deploy_body["satelliteStorage"]
-        assert satellite["volumeId"] == "storage-80b3b205"
-        assert satellite["pvcName"] == pvc_name
-        assert satellite["pvName"] == pv_name
-        assert satellite["pvcBound"] is True
-        assert satellite["pvcExists"] is True
-        assert satellite["pvNeedsReset"] is False
-        assert satellite["foreign"] is False
-        assert satellite["sourceUnknown"] is False
-        assert set(satellite["acceptedOwnerIds"]) == {"storage-80b3b205", "storage-c37cec8b"}
         assert deploy_body["marker"]["namespace"] == STRICT_POOL_NAMESPACE
         assert deploy_body["marker"]["verified"] is True
 

@@ -521,6 +521,12 @@ async def test_plan_needs_the_model_in_a_model_cache_volume_and_records_it(api, 
     plan_routes(api)
     payload, is_error = await call_tool(ctx, "deployment_plan", ARGS)
     assert not is_error and payload["resolved_configuration"]["storageVolumeId"] == "storage-1"
+    plan_body = api.called("POST", "/guide-planning/plan")[0]
+    assert plan_body["storageVolumeId"] == "storage-1"
+    assert "modelPvcClaimName" not in plan_body
+    render_body = api.called("POST", "/configurations/render")[0]
+    assert render_body["candidate_config"]["runtime"]["storageVolumeId"] == "storage-1"
+    assert "modelPvcClaimName" not in render_body["candidate_config"]["runtime"]
     api.on("GET", "/model-cache/entries", {"items": []})
     payload, is_error = await call_tool(ctx, "deployment_plan", ARGS)
     assert not is_error and payload["status"] == "invalid"

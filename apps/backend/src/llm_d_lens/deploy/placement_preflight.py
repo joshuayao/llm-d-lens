@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from llm_d_lens.configuration.disaggregated_set import resource_requests, workload_pods
@@ -21,6 +22,105 @@ PREFLIGHT_UNMODELED_DISCLAIMER = (
 )
 PREFLIGHT_UNMODELED_DRA = "DRA allocation"
 PREFLIGHT_UNMODELED_VOLUME = "Volume placement and availability"
+POD_SECURITY_ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
+_POD_SECURITY_LEVELS = {"baseline": 1, "restricted": 2}
+
+
+def _pod_security_level(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    level = value.strip().lower().split(":", 1)[0]
+    if not level or level in {"privileged", "exempt"}:
+        return None
+    return level if level in _POD_SECURITY_LEVELS else f"unsupported:{level}"
+
+
+def _is_serving_pod(pod: dict[str, Any]) -> bool:
+    from llm_d_lens.deploy.providers.shared_memory import _model_container
+
+    return any(isinstance(container, dict) and _model_container(container) for container in pod.get("containers") or [])
+
+
+def _inline_storage_kinds(pod: dict[str, Any]) -> list[str]:
+    kinds: list[str] = []
+    for volume in pod.get("volumes") or ():
+        if not isinstance(volume, dict):
+            continue
+        if volume.get("hostPath") is not None:
+            kinds.append("hostPath")
+        if volume.get("nfs") is not None:
+            kinds.append("nfs")
+    return kinds
+
+
+def pod_security_preflight(
+    documents: list[dict[str, Any]],
+    *,
+    namespace: str | None = None,
+    namespace_labels: Mapping[str, Any] | None = None,
+    planned_namespace_labels: Mapping[str, Any] | None = None,
+    namespace_labels_unreadable: bool = False,
+) -> dict[str, list]:
+    """Check inline model-cache storage against the target Pod Security standard.
+
+    Labels are only read here; namespace labels are never modified. An
+    unreadable label degrades to a warning instead of failing closed.
+    """
+    errors: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    driven: list[tuple[dict[str, Any], list[str]]] = []
+    for item in workload_pods(documents):
+        pod = item["pod"]
+        if not _is_serving_pod(pod):
+            continue
+        kinds = _inline_storage_kinds(pod)
+        if kinds:
+            driven.append((item, kinds))
+    if not driven:
+        return {"errors": errors, "warnings": warnings}
+    actual_level = _pod_security_level((namespace_labels or {}).get(POD_SECURITY_ENFORCE_LABEL))
+    planned_level = _pod_security_level((planned_namespace_labels or {}).get(POD_SECURITY_ENFORCE_LABEL))
+    if namespace_labels_unreadable:
+        target = namespace or "<target namespace>"
+        warnings.append(
+            f"Pod Security label {POD_SECURITY_ENFORCE_LABEL} for namespace {target} could not be read; "
+            "inline storage admission is unverified"
+        )
+    levels = [
+        level for level in (actual_level, planned_level) if isinstance(level, str) and level in _POD_SECURITY_LEVELS
+    ]
+    for level in (actual_level, planned_level):
+        if isinstance(level, str) and level.startswith("unsupported:"):
+            warnings.append(
+                f"Unrecognized Pod Security enforce value {level.split(':', 1)[1]!r} is subject to admission"
+            )
+    if not levels:
+        return {"errors": errors, "warnings": warnings}
+    effective = max(levels, key=lambda level: _POD_SECURITY_LEVELS[level])
+    seen: set[tuple[str, str, str]] = set()
+    for item, kinds in driven:
+        target_namespace = namespace or item["namespace"]
+        for kind in kinds:
+            if effective == "baseline" and kind != "hostPath":
+                continue
+            key = (target_namespace, str(item["workload"]), kind)
+            if key in seen:
+                continue
+            seen.add(key)
+            errors.append(
+                {
+                    "code": "POD_SECURITY_ENFORCE",
+                    "namespace": target_namespace,
+                    "workload": item["workload"],
+                    "level": effective,
+                    "volume": kind,
+                    "message": (
+                        f"Namespace {target_namespace} enforces Pod Security {effective}; serving workload "
+                        f"{item['workload']} uses inline {kind} storage"
+                    ),
+                }
+            )
+    return {"errors": errors, "warnings": warnings}
 
 
 def max_feasible_slices(capacity: dict[str, Any], policy: dict | None) -> int | None:
@@ -141,6 +241,10 @@ def placement_preflight(
     runtime_classes: list[dict] | None = None,
     search_limit: int = 20000,
     inventory_source: str = "kubernetes",
+    namespace: str | None = None,
+    namespace_labels: Mapping[str, Any] | None = None,
+    planned_namespace_labels: Mapping[str, Any] | None = None,
+    namespace_labels_unreadable: bool = False,
 ) -> dict[str, Any]:
     errors, warnings, unmodeled = [], [], set()
     report = {"status": "unknown", "errors": errors, "warnings": warnings, "unmodeled": [], "assignments": []}
@@ -151,6 +255,15 @@ def placement_preflight(
         report["unmodeled"] = sorted(unmodeled)
         return report
     demands = workload_pods(documents)
+    security = pod_security_preflight(
+        documents,
+        namespace=namespace,
+        namespace_labels=namespace_labels,
+        planned_namespace_labels=planned_namespace_labels,
+        namespace_labels_unreadable=namespace_labels_unreadable,
+    )
+    errors.extend(security["errors"])
+    warnings.extend(security["warnings"])
     classes = {item["metadata"]["name"]: item for item in runtime_classes or []}
     for item in demands:
         pod = item["pod"]
@@ -206,7 +319,10 @@ def placement_preflight(
             (pod.get("topologySpreadConstraints"), "Topology spread constraints"),
             (pod.get("schedulingGates"), "Scheduling gates"),
             (
-                any("persistentVolumeClaim" in volume or "hostPath" in volume for volume in pod.get("volumes", [])),
+                any(
+                    "persistentVolumeClaim" in volume or "hostPath" in volume or "nfs" in volume
+                    for volume in pod.get("volumes", [])
+                ),
                 PREFLIGHT_UNMODELED_VOLUME,
             ),
             (

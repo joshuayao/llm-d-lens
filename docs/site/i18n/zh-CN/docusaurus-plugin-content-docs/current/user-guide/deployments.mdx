@@ -46,7 +46,7 @@ Low latency 与可靠性目标在空闲独占域足够时使用 `ExclusiveTopolo
 推荐会遵循 Pod 放置：选择均匀分布或分散到不同节点时不推荐按节点放置 slice，要求单节点时只保留一个 slice。
 slice 面板会禁用冲突的拓扑键，显式冲突会在应用修改时报错。
 
-创建部署要求模型已在 [Model Cache](/user-guide/model-cache) 中注册。请选择同一集群上包含就绪模型及其修订版本的已注册缓存卷。高级配置编辑器仅提供 **Model Cache** 来源。对于本地磁盘存储，请在部署前同步新节点。常规 Provider 渲染会配置带只读缓存挂载的离线服务。请先在 Model Cache 中下载或修复缓存，然后再创建或重试部署。
+创建部署要求模型已在 [Model Cache](/user-guide/model-cache) 中注册。请选择同一集群上包含就绪模型及其修订版本的已注册缓存卷。高级配置编辑器仅提供 **Model Cache** 来源。serving Pod 会把缓存源内联挂载到 `/model-cache`（local-disk 使用 `hostPath`，或使用 NFS）；无需按命名空间的存储 claim 或绑定步骤。对于本地磁盘存储，Lens 不会把 Pod 固定到节点，因此同一目录必须存在于每个可调度节点；请在部署前同步新节点（推荐 NFS）。Pod Security admission 为 `baseline` 时阻止内联 hostPath，为 `restricted` 时同时阻止 hostPath 和 NFS；部署预检会检查命名空间标签且绝不修改它们。常规 Provider 渲染会配置带只读缓存挂载的离线服务。请先在 Model Cache 中下载或修复缓存，然后再创建或重试部署。
 
 缓存检查遵循当前启用的服务角色：P/D 会分别检查 Prefill 和 Decode；其他 Provider 使用 Decode。每个角色默认使用修订版本 `main`。显式指定的 tokenizer 也必须在同一缓存卷中处于就绪状态；除非提供了 `tokenizer-revision`，否则其修订版本默认与对应角色的模型修订版本一致。存在冲突的依赖参数会被拒绝。在继续部署前，渲染后的模型和 tokenizer 参数必须与已检查的依赖项匹配。
 
@@ -516,9 +516,9 @@ Overview 和 3D 分别展示每个角色的传输及本地 CPU 缓存。Agentic 
 
 - **管理员 kubeconfig**：当所有必需的命名空间、工作负载、RBAC 和 Lease 检查均通过时，部署直接继续，无需额外步骤。
 - **非管理员（`edit`）kubeconfig**：如果已声明的命名空间或其命名空间级 RBAC 缺失，Lens 会暂停在**编排平台管理员命名空间初始化**阶段，并生成一份自包含、幂等的 bash 初始化脚本（不包含任何明文密钥）。
-  1. 下载或复制该初始化脚本并交由编排平台管理员运行。脚本为命名空间授权：面向检测到的 kubeconfig 身份（或在无法自动检测时使用显式主体覆盖）创建命名空间级 `Role` 与 `RoleBinding`、按命名空间的 EPP `system:auth-delegator` `ClusterRoleBinding`、在配置存储时创建可选的静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及非密钥的 `lens-deployment-bootstrap` 标记 `ConfigMap`。RoleBinding 仅在不存在时创建，绝不会覆盖手工添加了额外主体的绑定。
+  1. 下载或复制该初始化脚本并交由编排平台管理员运行。脚本为命名空间授权：面向检测到的 kubeconfig 身份（或在无法自动检测时使用显式主体覆盖）创建命名空间级 `Role` 与 `RoleBinding`、按命名空间的 EPP `system:auth-delegator` `ClusterRoleBinding`，以及非密钥的 `lens-deployment-bootstrap` 标记 `ConfigMap`。RoleBinding 仅在不存在时创建，绝不会覆盖手工添加了额外主体的绑定。Model Cache 存储采用内联挂载，因此初始化脚本不创建存储 PV 或 PVC，Re-check 也不会等待按命名空间的 claim。
   2. 点击 **Re-check & Deploy** 验证初始化标记与权限。
-  3. 验证通过后，Lens 会将工作负载部署到已声明的命名空间，在配置了 HF token 时从集群 Lens 命名空间复制 `HF_TOKEN`，并启用命名空间级 `ServiceMonitor`/`PodMonitor` 资源。挂载存储卷时，Re-check 会短暂等待刚创建的 satellite PVC 绑定；一旦 PVC 为 Bound，即使无法读取集群级 PV，也不会再为该存储卷产生就绪警告。
+  3. 验证通过后，Lens 会将工作负载部署到已声明的命名空间，在配置了 HF token 时从集群 Lens 命名空间复制 `HF_TOKEN`，并启用命名空间级 `ServiceMonitor`/`PodMonitor` 资源。
 
 同一个初始化标记由权限预检、池可用性检查和部署时回退共同信任。在池命名空间内，
 同一物理集群的其他 Lens 注册写入的标记仍然有效；非池命名空间仍会拒绝不同的集群 ID。

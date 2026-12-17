@@ -736,10 +736,10 @@ PV/PVC、Secret、Job、镜像预拉取、池、监控验证/dashboard）。`gat
 0 个管理员 operation；同一身份重新注册到保留命名空间且组件匹配时无需管理员。命名空间检查
 在 SSAR 前归一化并去重，因此 cluster-admin 通配符不会产生错误的 `lens-namespace.rbac`
 operation。当共享 Gateway 位于 Lens 命名空间时，operator Role 还授予 HTTPRoute 和 ConfigMap 写入；复用缺少
-这些权限的命名空间会加入 `lens-namespace.rbac` 管理员 operation。planned/
-adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` operation，它是
-`lens_fallback`：所有必需检查通过且 evaluator 解析为 `lens` 时由 Lens 执行，否则提升到
-管理员脚本。该脚本中内嵌 pool 块先于 satellite 块运行。
+这些权限的命名空间会加入 `lens-namespace.rbac` 管理员 operation。planned/adopted 的 model-cache
+`local-disk`/`nfs` 卷在 serving Pod 中内联挂载，不会加入 `storage.satellites` operation；
+组件检测也没有 `storage-satellites:*` spec。已存储的旧 satellite operation 和组件会被忽略，
+因此现有 draft 会重新计算而不会阻塞。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

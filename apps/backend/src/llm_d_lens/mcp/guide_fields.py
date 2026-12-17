@@ -244,7 +244,7 @@ def plan_request(
     fields: dict[str, Any], *, accelerator: str, model_server: str, guide_variant: str, session_id: str
 ) -> dict[str, Any]:
     """Body of ``POST /api/guide-planning/plan``."""
-    request = {key: value for key, value in fields.items() if value is not None and key != "storageVolumeId"}
+    request = {key: value for key, value in fields.items() if value is not None}
     request.update(
         accelerator=accelerator,
         modelServer=model_server,
@@ -282,10 +282,11 @@ def candidate_config(
         "buildSourceUrl": "",
         "modelServer": model_server,
         "resourceBasis": "available",
-        "modelPvcClaimName": fields.get("modelPvcClaimName") or "",
         "modelSource": fields.get("modelSource") or ("shared-path" if fields.get("modelPath") else "huggingface"),
         "mountPath": fields.get("modelPath") or "",
     }
+    if fields.get("modelPvcClaimName"):
+        runtime["modelPvcClaimName"] = fields["modelPvcClaimName"]
     if fields.get("storageVolumeId"):
         runtime["storageVolumeId"] = fields["storageVolumeId"]
     return {

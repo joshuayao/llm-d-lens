@@ -421,51 +421,6 @@ def test_cleanup_script_security_hardening():
     assert json.dumps(payload)
 
 
-@pytest.mark.asyncio
-async def test_delete_satellite_pv_deletes_lens_owned_pv_and_tolerates_forbidden() -> None:
-    from llm_d_lens.infrastructure.process import CommandResult
-    from llm_d_lens.storage.contracts import LocalDiskSpec, StorageVolume, StorageVolumeKind, StorageVolumeStatus
-    from llm_d_lens.storage.service import _satellite_pv_name
-    from llm_d_lens.storage.store import default_store
-
-    volume = StorageVolume(
-        id="storage-sat-del",
-        clusterId=CLUSTER,
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="10Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-sat-del",
-    )
-    default_store().create(volume)
-    pv_name = _satellite_pv_name(volume, namespace="lens-deploy-01")
-
-    class Runner:
-        def __init__(self, *, forbidden: bool = False) -> None:
-            self.forbidden = forbidden
-            self.calls: list[list[str]] = []
-
-        async def run(self, argv, **_kwargs):
-            self.calls.append([str(arg) for arg in argv])
-            if self.forbidden:
-                return CommandResult(
-                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumes is forbidden"
-                )
-            return CommandResult(tuple(argv), 0, "", "")
-
-    allowed = Runner()
-    result = await orphans.delete_satellite_pv(CLUSTER, "lens-deploy-01", volume.id, runner=allowed)
-    assert result == {"deleted": True, "pvName": pv_name}
-    assert allowed.calls == [["kubectl", "delete", "pv", pv_name, "--ignore-not-found=true"]]
-
-    denied = Runner(forbidden=True)
-    result = await orphans.delete_satellite_pv(CLUSTER, "lens-deploy-01", volume.id, runner=denied)
-    assert result["deleted"] is False
-    assert result["reason"] == "permission_denied"
-
-
 def test_cluster_scoped_rbac_from_manifest_keeps_only_namespace_owned_objects():
     manifest = """
 kind: ClusterRole

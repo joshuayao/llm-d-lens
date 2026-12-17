@@ -43,6 +43,7 @@ from llm_d_lens.infrastructure.kubernetes import (
     extract_node_taints,
     is_kubelet_condition_taint,
     merge_tolerations,
+    run_kubectl,
 )
 from llm_d_lens.versions import router_pd_sidecar_image
 
@@ -634,6 +635,172 @@ def _matching_nodes_for_pod(
     return _prefer_non_control_plane_healthy_nodes(candidates)
 
 
+def _requested_model_source(requested: Mapping[str, Any]) -> str:
+    if requested.get("modelSource"):
+        return str(requested["modelSource"])
+    if requested.get("modelPath"):
+        return "shared-path"
+    if requested.get("_modelMount") or requested.get("storageVolumeId") or requested.get("modelPvcClaimName"):
+        return "auto-cache"
+    return "huggingface"
+
+
+def _has_inline_storage(documents: list[dict]) -> bool:
+    for workload in workload_roles(documents):
+        for volume in workload["pod"].get("volumes") or []:
+            if isinstance(volume, Mapping) and (volume.get("hostPath") is not None or volume.get("nfs") is not None):
+                return True
+    return False
+
+
+def _namespace_security_context(
+    documents: list[dict], requested: Mapping[str, Any]
+) -> tuple[str | None, dict[str, str]]:
+    namespace = str(requested.get("namespace") or "").strip() or None
+    labels: dict[str, str] = {}
+    source_plan = requested.get("sourcePlan")
+    for source in (
+        requested.get("namespaceLabels"),
+        source_plan.get("namespaceLabels") if isinstance(source_plan, Mapping) else None,
+    ):
+        if isinstance(source, Mapping):
+            labels.update({str(key): str(value) for key, value in source.items() if isinstance(key, str)})
+    namespace_documents = [
+        document
+        for document in documents
+        if isinstance(document, Mapping)
+        and document.get("kind") == "Namespace"
+        and isinstance(document.get("metadata"), Mapping)
+    ]
+    if namespace is None and len(namespace_documents) == 1:
+        namespace = str(namespace_documents[0]["metadata"].get("name") or "").strip() or None
+    if namespace is None:
+        observed = {
+            str((document.get("metadata") or {}).get("namespace") or "").strip()
+            for document in documents
+            if isinstance(document, Mapping) and isinstance(document.get("metadata"), Mapping)
+        }
+        observed.discard("")
+        if len(observed) == 1:
+            namespace = observed.pop()
+    for document in namespace_documents:
+        metadata = document["metadata"]
+        if namespace is not None and str(metadata.get("name") or "") != namespace:
+            continue
+        document_labels = metadata.get("labels")
+        if isinstance(document_labels, Mapping):
+            labels.update({str(key): str(value) for key, value in document_labels.items() if isinstance(key, str)})
+    return namespace, labels
+
+
+def _guide_cluster_id(request, session, body: Mapping[str, Any]) -> str | None:
+    if session is not None:
+        return session.server_id
+    cluster_id = str(body.get("clusterId") or "").strip() or None
+    if not cluster_id:
+        return None
+    from llm_d_lens.auth.access import current_principal, require_cluster_access
+
+    require_cluster_access(current_principal(request), cluster_id)
+    return cluster_id
+
+
+def _authorized_storage_cluster(request, cluster_id: str | None) -> str:
+    from llm_d_lens.auth.access import current_principal, require_cluster_access
+    from llm_d_lens.core.exceptions import ForbiddenError
+    from llm_d_lens.storage.router import _require_storage_cluster_access
+
+    if not cluster_id:
+        raise ForbiddenError("Model cache storage requires an authorized cluster")
+    principal = current_principal(request)
+    require_cluster_access(principal, cluster_id)
+    _require_storage_cluster_access(principal, cluster_id, "storage:volume:read")
+    return cluster_id
+
+
+async def _namespace_security_labels(namespace: str | None, cluster_id: str | None) -> tuple[dict[str, str], bool]:
+    if not namespace or not cluster_id:
+        return {}, True
+    from llm_d_lens.deploy.slice_capacity import is_unauthorized_result
+
+    try:
+        result = await run_kubectl(["get", "namespace", namespace, "-o", "json"], timeout=10, cluster_id=cluster_id)
+    except (OSError, TimeoutError):
+        return {}, True
+    if not result.ok:
+        if is_unauthorized_result(result):
+            raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
+        return {}, True
+    try:
+        payload = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return {}, True
+    metadata = payload.get("metadata") if isinstance(payload, Mapping) else None
+    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+    if not isinstance(labels, Mapping):
+        return {}, True
+    return {str(key): str(value) for key, value in labels.items() if isinstance(key, str)}, False
+
+
+async def _resolve_model_mount(body: Mapping[str, Any], cluster_id: str | None, request=None) -> dict[str, Any] | None:
+    """Resolve a model-cache storage volume into inline Pod volume coordinates."""
+    from llm_d_lens.auth.access import current_principal, visible_cluster_ids
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.storage.contracts import StorageVolumePurpose, StorageVolumeStatus
+    from llm_d_lens.storage.router import _require_storage_cluster_access
+    from llm_d_lens.storage.service import StorageVolumeProvisionError, resolve_mount_source
+    from llm_d_lens.storage.store import default_store
+
+    model_source = _requested_model_source(body)
+    storage_volume_id = str(body.get("storageVolumeId") or "").strip()
+    claim_name = str(body.get("modelPvcClaimName") or "").strip()
+    if model_source != "auto-cache" or (not storage_volume_id and not claim_name):
+        return None
+    cluster_id = _authorized_storage_cluster(request, cluster_id)
+    principal = current_principal(request)
+    store = default_store()
+    if storage_volume_id:
+        volume = store.get(storage_volume_id)
+        if volume is None:
+            raise GuideError(f"Storage volume {storage_volume_id} is unavailable; regenerate the plan.", 409)
+        _require_storage_cluster_access(principal, volume.cluster_id, "storage:volume:read")
+        if volume.cluster_id != cluster_id:
+            raise GuideError(
+                f"Storage volume {storage_volume_id} belongs to a different cluster; regenerate the plan.", 409
+            )
+        if volume.status != StorageVolumeStatus.READY:
+            raise GuideError(f"Storage volume {storage_volume_id} is not ready; regenerate the plan.", 409)
+    else:
+        allowed_clusters = visible_cluster_ids(principal)
+        matches = [
+            item
+            for item in store.list()
+            if item.cluster_id == cluster_id
+            and (allowed_clusters is None or item.cluster_id in allowed_clusters)
+            and item.status == StorageVolumeStatus.READY
+            and StorageVolumePurpose.MODEL_CACHE in item.purposes
+            and (item.pvc_name or f"lens-{item.id}") == claim_name
+        ]
+        if len(matches) != 1:
+            raise GuideError(
+                f"Cached model PVC {claim_name} does not match a unique ready storage volume; regenerate the plan.",
+                409,
+            )
+        volume = matches[0]
+    _require_storage_cluster_access(principal, volume.cluster_id, "storage:volume:read")
+    try:
+        resolution = await resolve_mount_source(volume, cluster_id=cluster_id, model_source=model_source)
+    except ClusterInventoryAuthError as error:
+        raise GuideError(str(error), 401) from error
+    except (ValueError, StorageVolumeProvisionError) as error:
+        raise GuideError(str(error), 409) from error
+    return {
+        "storageVolumeId": volume.id,
+        "volumeSource": resolution.volume_source,
+        "readOnly": resolution.read_only,
+    }
+
+
 def plan_documents(
     documents: list[dict],
     model: str,
@@ -714,12 +881,23 @@ def plan_documents(
             f"{len(devices)}-card allowlist until its scope is expanded."
         )
     model_estimate = estimate_model(model)
-    model_source = requested.get("modelSource") or ("shared-path" if requested.get("modelPath") else "huggingface")
+    model_source = _requested_model_source(requested)
     host_path = str(requested.get("modelPath") or "").strip()
     if host_path and (not host_path.startswith("/") or ".." in host_path.split("/") or re.search(r"[\r\n]", host_path)):
         errors.append("Shared model path must be an absolute worker-node path without .. segments or newlines.")
-    pvc_name = str(requested.get("modelPvcClaimName") or "").strip()
-    uses_pvc = model_source == "auto-cache" and bool(pvc_name)
+    resolved_mount = requested.get("_modelMount") if isinstance(requested.get("_modelMount"), Mapping) else None
+    mount_source = resolved_mount.get("volumeSource") if resolved_mount else None
+    if mount_source is not None and (
+        not isinstance(mount_source, Mapping) or not mount_source or set(mount_source) - {"hostPath", "nfs"}
+    ):
+        errors.append("Model cache storage source is invalid; regenerate the plan.")
+        mount_source = None
+    if mount_source is not None:
+        mount_source = deepcopy(dict(mount_source))
+    elif model_source == "auto-cache" and str(requested.get("modelPvcClaimName") or "").strip():
+        errors.append("Legacy modelPvcClaimName cannot be mounted directly; regenerate the plan with storageVolumeId.")
+    elif model_source == "auto-cache" and str(requested.get("storageVolumeId") or "").strip():
+        errors.append("Model cache storage volume was not resolved; regenerate the plan.")
     model_argument = "/model-cache" if model_source == "shared-path" and host_path else model
     dual = requested.get("guide") == "pd-disaggregation"
     claims, tp_by_role, guide_by_role, planned_by_role = {}, {}, {}, {}
@@ -889,19 +1067,18 @@ def plan_documents(
                     secret = entry.get("valueFrom", {}).get("secretKeyRef", {})
                     if secret.get("name") == "llm-d-hf-token":
                         secret["optional"] = True
-                if host_path or uses_pvc:
+                if host_path or mount_source:
                     volumes = pod.setdefault("volumes", [])
                     volume = next((value for value in volumes if value.get("name") == "model-cache"), None)
                     if volume is None:
                         volume = {"name": "model-cache"}
                         volumes.append(volume)
-                    volume.pop("hostPath", None)
-                    volume.pop("persistentVolumeClaim", None)
-                    volume.update(
-                        {"persistentVolumeClaim": {"claimName": pvc_name}}
-                        if uses_pvc
-                        else {"hostPath": {"path": host_path, "type": "DirectoryOrCreate"}}
-                    )
+                    for key in ("hostPath", "nfs", "persistentVolumeClaim"):
+                        volume.pop(key, None)
+                    if mount_source is not None:
+                        volume.update(deepcopy(mount_source))
+                    else:
+                        volume.update({"hostPath": {"path": host_path, "type": "DirectoryOrCreate"}})
                     mounts = container.setdefault("volumeMounts", [])
                     if not any(value.get("name") == "model-cache" for value in mounts):
                         mounts.append(
@@ -1198,15 +1375,17 @@ def plan_documents(
     demand = validate_manifest_capacity(documents, available, basis, errors)
     if cluster and not cluster.get("preflightPassed"):
         errors.append("Kubernetes preflight did not pass.")
-    source = (
-        {"mode": model_source, "path": host_path, "id": model}
-        if host_path
-        else (
-            {"mode": model_source, "pvcClaimName": pvc_name, "id": model}
-            if uses_pvc
-            else {"mode": "huggingface", "id": model}
-        )
-    )
+    if mount_source is not None:
+        source = {
+            "mode": model_source,
+            "storageVolumeId": resolved_mount.get("storageVolumeId"),
+            **deepcopy(mount_source),
+            "id": model,
+        }
+    elif host_path:
+        source = {"mode": model_source, "path": host_path, "id": model}
+    else:
+        source = {"mode": "huggingface", "id": model}
     return {
         "documents": documents,
         "planningPatch": patches,
@@ -1708,6 +1887,7 @@ async def plan_resources(request: Request, body: dict):
         mode = mode if mode in {"auto", "required", "disabled"} else "auto"
         session_id = str(body.get("clusterSessionId") or "").strip()
         session = await validate_planning_session(request, session_id) if session_id else None
+        effective_cluster_id = _guide_cluster_id(request, session, body)
         cluster_vllm_image = resolve_cluster_vllm_image(session.server_id if session is not None else None)
         remote = (
             await discover_remote_environment(environment.get("target"), environment.get("credentials"))
@@ -1737,6 +1917,9 @@ async def plan_resources(request: Request, body: dict):
         machine = remote["machine"] if remote else await machine_profile(not detected_cluster)
         if (detected_cluster or {}).get("accelerator"):
             machine = dict(machine, accelerator=detected_cluster["accelerator"])
+        model_mount = await measure("model_storage", _resolve_model_mount(body, effective_cluster_id, request))
+        if model_mount is not None:
+            body["_modelMount"] = model_mount
         render_started = time.monotonic()
         documents = [document for document in yaml.safe_load_all(manifest["rendered"]) if document]
         planned = plan_documents(
@@ -1857,6 +2040,26 @@ async def plan_resources(request: Request, body: dict):
             except (ValueError, TypeError) as error:
                 planned["validation"]["errors"].append(str(error))
         validate_disaggregated_sets(planned["documents"], ds_settings)
+        if _has_inline_storage(planned["documents"]):
+            from .placement_preflight import pod_security_preflight
+
+            target_namespace, planned_namespace_labels = _namespace_security_context(planned["documents"], body)
+            if effective_cluster_id is not None:
+                actual_namespace_labels, namespace_labels_unreadable = await measure(
+                    "pod_security", _namespace_security_labels(target_namespace, effective_cluster_id)
+                )
+            else:
+                actual_namespace_labels, namespace_labels_unreadable = {}, True
+            security = pod_security_preflight(
+                planned["documents"],
+                namespace=target_namespace,
+                namespace_labels=actual_namespace_labels,
+                planned_namespace_labels=planned_namespace_labels,
+                namespace_labels_unreadable=namespace_labels_unreadable,
+            )
+            for error in security["errors"]:
+                planned["validation"]["errors"].append(str(error.get("message") or error))
+            planned["validation"]["warnings"].extend(str(item) for item in security["warnings"])
         facts = workload_summary(planned["documents"])
         planned["summary"]["requestedAccelerators"] = validate_manifest_capacity(
             planned["documents"],

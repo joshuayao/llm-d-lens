@@ -85,6 +85,19 @@ async def test_list_volumes_filters_by_cluster_and_kind(service):
 
 
 @pytest.mark.asyncio
+async def test_list_volumes_omits_retired_satellite_readiness_payload(service):
+    volume = _volume(purposes=["model-cache"], pvcName="prism-storage-abc", pvName="prism-storage-abc")
+    service._store.create(volume)
+
+    result = await storage_router.list_volumes()
+
+    assert len(result["items"]) == 1
+    assert "satelliteReadiness" not in result["items"][0]
+    assert "namespace" in result["items"][0]
+    assert not hasattr(storage_router, "satellite_readiness")
+
+
+@pytest.mark.asyncio
 async def test_list_volumes_filters_by_purpose(service):
     v1 = _volume(purposes=["model-cache"])
     v2 = _volume(name="other-2")

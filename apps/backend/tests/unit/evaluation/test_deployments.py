@@ -972,6 +972,47 @@ def _sample_guide_config(
     )
 
 
+def test_permission_targets_include_bundle_pvc_resources_in_manifest():
+    from llm_d_lens.deploy import capabilities
+
+    workload = (
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n"
+        "spec:\n  template:\n    spec:\n      containers:\n      - name: modelserver\n"
+    )
+    pvc = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: guide-pvc\nspec: {}\n"
+    content = {
+        "model": {"name": "Qwen/Qwen3-0.6B"},
+        "runtime": {},
+        "officialGuide": {
+            "renderedManifest": workload,
+            "deploymentBundle": {"resources": [{"name": "pvc.yaml", "content": pvc}]},
+        },
+    }
+    configuration = DeployableConfiguration(
+        type="baseline",
+        provider_ref="optimized-baseline",
+        format="manifest",
+        content=content,
+        checksum=configuration_checksum(content),
+        provenance={"deployment_name": "demo", "cluster_ref": {"id": "cluster-1"}},
+    )
+    workflow = {
+        "id": "workflow-1",
+        "cases": [
+            {
+                "id": "case-1",
+                "kind": "guide",
+                "status": "queued",
+                "deployment_configuration": configuration.model_dump(mode="json"),
+            }
+        ],
+    }
+    targets = router._deployment_group_permission_targets(workflow)
+    assert len(targets) == 1
+    assert "kind: PersistentVolumeClaim" in targets[0].manifest
+    assert capabilities._parse_manifest_hints(targets[0].manifest)["uses_pvc_resources"] is True
+
+
 #: (cluster_id, count) requests made to the deployment namespace pool by evaluation preflight.
 POOL_CAPACITY_CALLS: list[tuple[str, int]] = []
 

@@ -54,7 +54,6 @@ from llm_d_lens.storage.service import (
     render_storage_create_script,
     resolve_create_request_namespace,
     reusable_volume,
-    satellite_readiness,
     storage_objects_removed,
     storage_resource_statuses,
     verify_create_volume,
@@ -245,16 +244,7 @@ _reusable_volume = reusable_volume
 
 async def _payloads(volumes: list[StorageVolume]) -> list[dict]:
     drift = await compute_node_drift(volumes)
-    payloads = [_payload(volume, nodes_added=drift.get(volume.id)) for volume in volumes]
-    try:
-        readiness = await satellite_readiness(volumes)
-    except Exception:  # noqa: BLE001 - the list must render without satellite counts
-        readiness = {}
-    for payload in payloads:
-        count = readiness.get(str(payload.get("id") or ""))
-        if count is not None:
-            payload["satelliteReadiness"] = count
-    return payloads
+    return [_payload(volume, nodes_added=drift.get(volume.id)) for volume in volumes]
 
 
 @router.get(

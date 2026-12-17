@@ -194,7 +194,7 @@ section records the design: what each tool composes and the rules it follows.
 | `maxModelLen`, `maxNumSeqs`, `gpuMemoryUtilization`, `blockSize`, `maxNumBatchedTokens` | number | vLLM runtime parameters. |
 | `customParameters` | list | `[{target, kind, name, value}]`, passed through. |
 | `runtimeImage` | string | Optional; Lens resolves it from the hardware profile. |
-| `modelSource`, `modelPath`, `modelPvcClaimName` | string | Model location, passed through. `modelPath` is an absolute worker-node path and implies `modelSource: "shared-path"`. |
+| `modelSource`, `modelPath`, `storageVolumeId` | string | Model location. `modelPath` is an absolute worker-node path and implies `modelSource: "shared-path"`. `storageVolumeId` resolves a registered Model Cache storage volume into an inline `hostPath` or `nfs` mount at `/model-cache`; `dynamic-pvc`, missing, and non-static sources fail closed. `modelPvcClaimName` is deprecated in favor of `storageVolumeId`; a legacy claim name resolves only to a unique ready model-cache storage volume, otherwise planning is rejected with a regeneration error. |
 | `guideSettings` | object | `rdmaNicCount`, `cacheCpuGiB`, `routerValues`. |
 | `source` | object | `official` (default, the cluster's pinned source), `local` (a path on the Lens host under `PRISM_GUIDE_LOCAL_ROOTS`) or `remote` (a GitHub repository path and ref that Lens resolves to a commit). |
 | `customPatches` | list | At most 20 resource YAML patches (256 KiB each) that Lens merges after planning. |

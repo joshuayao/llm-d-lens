@@ -42,7 +42,7 @@ operation 可能需要编排平台管理员；Lens 会把它们作为单独的�
 每个集群的所有带命名空间的 Lens 组件都安装在一个命名空间中，并在向导中选择
 （**Lens namespace**，默认 `lens-system-<集群短 ID>`，例如
 `lens-system-283db094`）。其中包括 Gateway provider、共享 Gateway 与鉴权资源、
-IPP、LWS、加速器驱动与 exporter、监控栈、HF token Secret、存储 PVC 与模型缓存
+IPP、LWS、加速器驱动与 exporter、监控栈、HF token Secret、模型缓存 home PVC 与
 Job，以及镜像预拉取 DaemonSet。未显式指定命名空间的新存储卷也默认使用该命名空间。
 对于非管理员用户，编排平台管理员引导脚本会创建命名空间级 `Role` 和
 `RoleBinding`（存储使用 `lens-storage-operator`，并包含
@@ -71,8 +71,8 @@ token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式命名�
 
 | 命名空间 | Lens 用途 |
 | --- | --- |
-| Lens 命名空间（`<lens-namespace>`） | Gateway、ext_authz、IPP、镜像预拉取、HF Secret、模型缓存 PVC、dashboard、全新 LeaderWorkerSet controller 安装以及管理员验证记录。 |
-| 部署池（`lens-deploy-01` … `lens-deploy-NN`） | 部署工作负载、satellite PVC、声明 Lease 以及 Simulation/Evaluation Pod。 |
+| Lens 命名空间（`<lens-namespace>`） | Gateway、ext_authz、IPP、镜像预拉取、HF Secret、模型缓存 home PVC 与 Job、dashboard、全新 LeaderWorkerSet controller 安装以及管理员验证记录。 |
+| 部署池（`lens-deploy-01` … `lens-deploy-NN`） | 部署工作负载、声明 Lease 以及 Simulation/Evaluation Pod。旧版本遗留的 satellite PVC 可能仍作为被容忍的基线存在。 |
 | 复用的监控命名空间 | ClusterIP Prometheus 的 `services`/`pods` 读取和 `pods/portforward`。 |
 | kubeconfig 的 `namespace:` | 管理员交接与清理 marker。 |
 
@@ -220,8 +220,12 @@ provider 的任意 GatewayClass，记录其 `gatewayClassName`，绝不应用或
 无法验证时才显示选择器。
 
 Lens 按以下顺序解析保留存储的源：可读 PersistentVolume、同一集群的管理员记录、保留的 Lens
-存储记录、PVC 注解。注解只用于预填向导并标记为未验证；每次写入都会重新检查实时 home PV，
-不匹配时拒绝。即使无权列出 Secret，也会复用已记录的 HF Secret 名称。Gateway ext_authz 以
+存储记录；PVC 注解只用于预填向导并标记为未验证，绝不作为挂载的权威来源。可读实时 PV 与记录
+源不一致时 fail closed；PV 无法验证（`403`、`404`、格式错误或传输失败）时，挂载回退到
+持久化记录；缺少源或可读 PV 为非静态/CSI 时 fail closed。采用的外部卷可以使用操作者提供的
+源，并给出未验证警告。每次写入都会重新检查实时 home PV，不匹配时拒绝。Model Cache serving
+Pod 会把静态 `local-disk`/`nfs` 源内联挂载到 `/model-cache`，不会创建按命名空间的 satellite
+PVC。即使无权列出 Secret，也会复用已记录的 HF Secret 名称。Gateway ext_authz 以
 live Gateway UID 为键（`/authorize/gateway/<uid>`），旧 cluster 路径仍接受。可读策略只有在
 每条 authorize 路径都匹配当前集群或 Gateway 时才复用，否则为 stale；不可读为 unknown。
 unknown 需要同一集群或同一 Gateway UID 的管理员证据，否则重新规划。gateway-repair 交接还会
@@ -231,7 +235,7 @@ unknown 需要同一集群或同一 Gateway UID 的管理员证据，否则重�
 这些权限的命名空间会加入 `lens-namespace.rbac` 管理员步骤。
 
 采用的管理员 PVC/PV 对 Lens 只读：绝不重标记、注解或替换；删除卷时保留 PVC/PV 和文件，只
-移除 Lens satellite。对 Lens 未创建的命名空间选择**删除 Lens 命名空间**只会移除其中 Lens
+移除旧版本遗留的 Lens 标签 satellite 对象。对 Lens 未创建的命名空间选择**删除 Lens 命名空间**只会移除其中 Lens
 拥有的资源，并保留命名空间且给出 `lens_namespace_preexisting` 提示。
 
 身份无法列出集群级 CRD 时，Lens 回退到 API discovery：资源被服务为 ready，明确未服务为
@@ -553,7 +557,7 @@ Clusters 页面仅展示基础设施健康状态和工作节点，不再显示�
 
 只有空命名空间才能复用。Kubernetes、OpenShift、Istio 或 Lens 自动注入的对象
 （`default` ServiceAccount 及其 token、`kube-root-ca.crt`、Istio CA ConfigMap、
-Lens RBAC/标记/Lease，以及就绪存储卷的 Bound satellite PVC）不计入占用。没有可用
+Lens RBAC/标记/Lease，以及旧版本遗留的就绪存储卷 Bound satellite PVC；新部署不再创建）不计入占用。没有可用
 命名空间时，Lens 会扩容 10 个；当 kubeconfig 无权创建命名空间时，会显示管理员
 脚本。可用数量低于 3（可配置）或池总数超过 100 时，Lens 会给出警告。命名空间
 永远不会被删除：删除部署会保留其命名空间、RBAC 和标记。

@@ -3253,24 +3253,13 @@ async def test_clean_stops_port_forward_after_a_cleanup_attempt(deployment_store
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("namespace", "expect_satellite_delete"),
-    [("lens-deploy-65", False), ("llmd-qwen-custom", True)],
-)
-async def test_clean_keeps_pool_satellite_pv_but_removes_non_pool_satellite_pv(
-    monkeypatch, namespace, expect_satellite_delete
-):
+@pytest.mark.parametrize("namespace", ["lens-deploy-65", "llmd-qwen-custom"])
+async def test_clean_never_reports_satellite_pv_cleanup(monkeypatch, namespace):
     from llm_d_lens.deploy import executions as execution_module
     from llm_d_lens.deploy import orphans
     from llm_d_lens.deploy import service as deploy_service
 
-    deleted: list[tuple] = []
-
-    async def _delete_satellite_pv(*args, **_kwargs):
-        deleted.append(args)
-        return {"deleted": True}
-
-    monkeypatch.setattr(orphans, "delete_satellite_pv", _delete_satellite_pv)
+    assert not hasattr(orphans, "delete_satellite_pv")
 
     async def _release(execution, *, cleaned_up):
         return None
@@ -3295,9 +3284,11 @@ async def test_clean_keeps_pool_satellite_pv_but_removes_non_pool_satellite_pv(
     execution = _execution("execution-satellite", DeploymentStatus.READY, namespace)
     service._provider_executions[execution.execution_id] = (_Adapter(), SimpleNamespace(), {})
 
-    await service.clean(execution)
+    cleaned = await service.clean(execution)
 
-    assert bool(deleted) is expect_satellite_delete
+    cleanup = (cleaned.diagnostics.value if cleaned.diagnostics else {}).get("cleanup") or {}
+    assert cleanup.get("cleaned_up") is True
+    assert "satellite_pv" not in cleanup
 
 
 @pytest.mark.asyncio

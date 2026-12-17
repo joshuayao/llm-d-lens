@@ -10,8 +10,8 @@ description: 管理部署所使用的模型缓存和共享存储卷。
 打开**存储**时，Lens 也会自动同步已定稿集群中规划的存储卷，但不会重新恢复已被显式删除的存储卷。
 
 集群计划可以按引用采用保留的 PVC/PV（`adoptExisting`），而不是创建存储。该模式下 Lens
-不写 PV 或 PVC，源可选/可由用户提供，跨命名空间挂载仍保留 satellite 处理；所需的源无法
-确定时会以清晰的管理员路径错误停止。
+不写 PV 或 PVC，源可选/可由用户提供，把 serving Pod 解析为 `/model-cache` 的内联
+`hostPath` 或 NFS 挂载；所需的源无法确定时会以清晰的管理员路径错误停止。
 
 ## 创建一个存储卷
 
@@ -40,6 +40,8 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 | **Dynamic PVC** | 由 Kubernetes StorageClass 分配存储，不用于模型缓存下载 | **StorageClass**、**Namespace（命名空间）**、**Access mode（访问模式）** |
 
 模型缓存卷必须可写；选择此用途会关闭**挂载时只读**。
+只有 **hostPath** 和 **NFS** 能承载模型缓存下载；**Dynamic PVC** 仍不可用于该用途。
+serving Pod 会把模型缓存卷内联挂载到 `/model-cache`，因此不会创建按命名空间的 claim。
 
 ## 筛选存储卷列表并查看实时状态
 
@@ -69,13 +71,18 @@ PersistentVolumeClaim 所需的**编排平台管理员**权限，Lens 会提供
 2. 阅读**状态**中的警告信息。
 3. 在确认节点变更无误后，点击**确认**来清除该警告。
 
-## Satellite 就绪状态
+## 模型缓存挂载
 
-对于 model-cache `hostPath` 和 NFS 卷，卷行会显示 **Ready in X/Y pool namespaces**。
-Lens 为标准 `lens-deploy-NN` 池预创建各命名空间的 satellite PV/PVC，因此挂载该卷的
-部署无需管理员即可完成存储绑定。计数会短暂缓存，受限 kubeconfig 会回退到逐命名空间
-检查。satellite 属于池基线：部署清理和池自愈永远不会删除它；删除存储卷是唯一移除
-路径。
+model-cache `hostPath` 或 NFS 卷在卷所在命名空间保留一个 home PV/PVC，作为身份、复用、
+清理和 Model Cache Job 的锚点。serving Pod 不挂载该 claim：每个部署 Pod 把同一静态源
+内联挂载到 `/model-cache`，因此复用无需按命名空间的 PVC，也无需管理员绑定步骤。
+`local-disk` hostPath 卷与节点无关：Lens 不会把 Pod 固定到节点，同一目录必须存在于每个
+可调度节点（部署前同步；推荐 NFS）。Pod Security admission 为 `baseline` 时阻止内联
+hostPath，为 `restricted` 时同时阻止 hostPath 和 NFS；Lens 在部署前检查命名空间标签，
+绝不修改它们。
+
+卷行不再显示池就绪计数；不存在按命名空间的 satellite PVC。旧版本遗留的 Lens 标签
+satellite PVC 仍作为池基线被容忍，只在删除存储卷时移除。
 
 ## 删除一个存储卷
 
@@ -99,7 +106,9 @@ Lens 为标准 `lens-deploy-NN` 池预创建各命名空间的 satellite PV/PVC�
 当您的 kubeconfig 在目标 PVC 命名空间中拥有 PVC 和 Job 权限时，该脚本为仅 PV（PV-only）模式，
 仅删除集群级 PersistentVolume；请让您的**编排平台管理员**在集群上运行该脚本，
 然后点击 **Re-check & Delete（重新检查并删除）**，由 Lens 在该命名空间中清理模型文件（如已请求）和 PVC 并移除记录。
-删除存储卷会移除所有部署池命名空间中带有该卷 ID 标签的 satellite PVC 和 PV；池命名空间本身永远不会被删除。
+删除存储卷会移除其 home PVC/PV 以及旧版本遗留的所有 Lens 标签 satellite PVC/PV
+（通过接受的 owner 选择器：卷 ID 加记录的 owner alias，并排除仍由其他 live 卷拥有的对象）；
+部署池命名空间本身永远不会被删除。
 管理员清理脚本刚运行后，删除可能仍返回 `409`，直到下一次 Prometheus 抓取（约 30–60 秒）
 证明 PVC/PV 已消失。如果 Prometheus 不可用导致无法自动确认删除，您可以在运行脚本后使用
 手动确认回退选项。
@@ -111,7 +120,9 @@ Lens 匹配源路径/服务器、容量、访问模式和命名空间，把保�
 仅由注解预填的源会标记为未验证，写入前仍会校验实际 home PV。
 
 从管理员准备的 PVC/PV 采用的卷对 Lens 只读：绝不重标记、注解或替换；删除时无论文件或
-PV 选项如何都会保留 PVC、PV 和文件，只移除 Lens satellite。状态在没有 Lens 归属标签时
+PV 选项如何都会保留 PVC、PV 和文件，只移除旧版本遗留的 Lens 标签 satellite 对象。保留 PV 和
+PVC 会为 Lens 拥有的卷保留 home 对象对，并在移除记录前从实时 PV 刷新其源注解；采用的外部
+对象对绝不注解。状态在没有 Lens 归属标签时
 也会按记录的 PVC/PV 名称解析 adopted 对象；受限命名空间只降低该命名空间的状态，不会清空
 所有卷。
 

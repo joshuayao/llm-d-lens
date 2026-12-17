@@ -360,10 +360,9 @@ async def test_prepare_confirm_and_materialize_reuse_the_reviewed_inputs(monkeyp
 
     assert Path(materialized.manifest_ref).read_text() == manifest
     assert context["namespace"] == "reviewed"
+    assert saved.payload["artifacts"][0]["artifact"]["deployment_contract"]["inlineMount"] is True
+    assert saved.payload["artifacts"][0]["artifact"]["deployment_contract"]["preparedStorage"] == []
     worker.prepare_case.assert_awaited_once()
-    monkeypatch.setattr(prepared_plans, "storage_resources", AsyncMock(return_value=[{"kind": "PersistentVolume"}]))
-    with pytest.raises(ValueError, match="Storage resources differ"):
-        await prepared_plans.execution_artifact(frozen_request)
 
 
 @pytest.mark.asyncio
@@ -776,7 +775,9 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
     with pytest.raises(slice_capacity.ClusterInventoryAuthError):
         await kubernetes.ensure_namespace_accessible(runner_401, "lens-deploy-69")
 
-    # 2. storage_mount.resolve_mount skips ensure_mount_in_namespace when PVC is Bound
+    # 2. storage_mount.resolve_mount returns an inline NFS body without namespace writes
+    from llm_d_lens.storage.contracts import StorageVolumePurpose
+
     volume = StorageVolume(
         clusterId="cluster-1",
         name="shared-cache",
@@ -784,26 +785,25 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
         status=StorageVolumeStatus.READY,
         capacity="10Gi",
         readOnly=False,
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
         nfs=NfsSpec(server="nfs.example.com", path="/export/shared"),
         pvcName="prism-storage-bound",
     )
     monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=volume))
-    monkeypatch.setattr(
-        storage_service,
-        "ensure_mount_in_namespace",
-        AsyncMock(side_effect=AssertionError("should not be called when PVC is already Bound")),
-    )
 
     class BoundPvcRunner:
         async def run(self, cmd, timeout=15):
-            assert cmd[:4] == ["kubectl", "get", "pvc", "prism-storage-bound"]
-            return SimpleNamespace(returncode=0, stdout=json.dumps({"status": {"phase": "Bound"}}), stderr="")
+            if cmd[:3] == ["kubectl", "get", "pvc"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"status": {"phase": "Bound"}}), stderr="")
+            if cmd[:3] == ["kubectl", "get", "pv"]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="forbidden")
+            raise AssertionError(cmd)
 
     monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: BoundPvcRunner())
     mount = await storage_mount.resolve_mount(
         {"storageVolumeId": volume.id}, cluster_id="cluster-1", namespace="lens-deploy-69"
     )
-    assert mount["volume_source"] == {"persistentVolumeClaim": {"claimName": "prism-storage-bound"}}
+    assert mount["volume_source"] == {"nfs": {"server": "nfs.example.com", "path": "/export/shared"}}
 
     # 3. discover_runtime_classes degrades cleanly on 403 and raises 401
     class Rc403Runner:
@@ -956,12 +956,19 @@ async def test_non_admin_provider_and_storage_mount_fixes(monkeypatch, tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_prepared_plan_storage_resources_empty_when_namespace_matches_aligned_volume(monkeypatch):
+@pytest.mark.parametrize("namespace", ["lens-edit", "other-ns"])
+async def test_prepared_plan_storage_resources_create_no_satellite_documents(monkeypatch, namespace):
     from unittest.mock import AsyncMock
 
     from llm_d_lens.deploy import prepared_plans
     from llm_d_lens.storage import service as storage_service
-    from llm_d_lens.storage.contracts import LocalDiskSpec, StorageVolume, StorageVolumeKind, StorageVolumeStatus
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumePurpose,
+        StorageVolumeStatus,
+    )
 
     volume = StorageVolume(
         clusterId="cluster-1",
@@ -970,39 +977,30 @@ async def test_prepared_plan_storage_resources_empty_when_namespace_matches_alig
         status=StorageVolumeStatus.READY,
         capacity="100Gi",
         readOnly=True,
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
         localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-edit"),
         pvcName="prism-storage-edit1",
     )
     monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=volume))
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: None)
 
-    same_ns = await prepared_plans.storage_resources(
+    documents = await prepared_plans.storage_resources(
         {
-            "namespace": "lens-edit",
-            "runtime": {"storageVolumeId": volume.id},
+            "namespace": namespace,
+            "runtime": {"storageVolumeId": volume.id, "modelSource": "auto-cache"},
             "provenance": {"cluster_server_id": "cluster-1"},
         }
     )
-    assert same_ns == []
-
-    other_ns = await prepared_plans.storage_resources(
-        {
-            "namespace": "other-ns",
-            "runtime": {"storageVolumeId": volume.id},
-            "provenance": {"cluster_server_id": "cluster-1"},
-        }
-    )
-    assert [doc["kind"] for doc in other_ns] == ["PersistentVolume", "PersistentVolumeClaim"]
+    assert documents == []
 
 
 @pytest.mark.asyncio
-async def test_prepared_plan_storage_resources_use_adopted_volume_names(monkeypatch):
-    """The bootstrap/prepared storage must use the adopted volume's recorded
-    names, matching what the Deploy mount resolver looks up."""
+async def test_prepared_plan_storage_resources_reject_unknown_source(monkeypatch):
     from unittest.mock import AsyncMock
 
     from llm_d_lens.deploy import prepared_plans
     from llm_d_lens.storage import service as storage_service
-    from llm_d_lens.storage.contracts import LocalDiskSpec, StorageVolume, StorageVolumeKind, StorageVolumeStatus
+    from llm_d_lens.storage.contracts import StorageVolume, StorageVolumeKind, StorageVolumePurpose, StorageVolumeStatus
 
     volume = StorageVolume(
         id="storage-562d1887",
@@ -1012,28 +1010,90 @@ async def test_prepared_plan_storage_resources_use_adopted_volume_names(monkeypa
         status=StorageVolumeStatus.READY,
         capacity="100Gi",
         readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-edit"),
+        purposes=[StorageVolumePurpose.MODEL_CACHE],
+        localDisk=None,
         pvcName="prism-storage-storage-955fe625",
         pvName="prism-storage-storage-955fe625",
     )
     monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=volume))
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: None)
 
-    documents = await prepared_plans.storage_resources(
-        {
-            "namespace": "lens-deploy-01",
-            "runtime": {"storageVolumeId": volume.id},
-            "provenance": {"cluster_server_id": "cluster-1"},
-        }
+    with pytest.raises(ValueError, match="source.*unknown"):
+        await prepared_plans.storage_resources(
+            {
+                "namespace": "lens-deploy-01",
+                "runtime": {"storageVolumeId": volume.id},
+                "provenance": {"cluster_server_id": "cluster-1"},
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_storage_resources_propagates_cluster_auth_error(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.deploy import prepared_plans
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.storage import service as storage_service
+
+    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(
+        storage_service,
+        "resolve_mount_source",
+        AsyncMock(side_effect=ClusterInventoryAuthError("unauthorized (401)")),
+    )
+    with pytest.raises(ClusterInventoryAuthError):
+        await prepared_plans.storage_resources(
+            {"runtime": {"storageVolumeId": "vol-1"}, "provenance": {"cluster_server_id": "cluster-1"}}
+        )
+
+
+@pytest.mark.asyncio
+async def test_prepare_deployment_plan_returns_401_for_storage_auth_error(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fastapi.responses import JSONResponse
+
+    from llm_d_lens.deploy import prepared_plans
+    from llm_d_lens.deploy import router as deploy_router
+    from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.storage import service as storage_service
+
+    monkeypatch.setattr(deploy_router, "require_cluster_access", lambda _p, _c: None)
+    monkeypatch.setattr(deploy_router, "current_principal", lambda _r: None)
+    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(
+        storage_service,
+        "resolve_mount_source",
+        AsyncMock(side_effect=ClusterInventoryAuthError("unauthorized (401)")),
     )
 
-    pv, pvc = documents
-    assert pvc["metadata"]["name"] == "prism-storage-storage-955fe625"
-    assert pv["metadata"]["name"] == "prism-storage-storage-955fe625-mnt-lens-deploy-01"
-    assert pv["spec"]["claimRef"] == {
-        "namespace": "lens-deploy-01",
-        "name": "prism-storage-storage-955fe625",
-    }
-    assert pvc["spec"]["volumeName"] == pv["metadata"]["name"]
+    async def prepare(_manager, request, **_kwargs):
+        await prepared_plans.storage_resources(
+            {"runtime": {"storageVolumeId": "vol-1"}, "provenance": {"cluster_server_id": "cluster-1"}}
+        )
+
+    monkeypatch.setattr(prepared_plans, "prepare", prepare)
+    request = DeploymentRunCreateRequest(
+        configurations=[
+            DeployableConfiguration(
+                type="deployment",
+                format="helm-values",
+                content={},
+                provider_ref="optimized-baseline",
+                checksum="abc",
+            )
+        ],
+        provenance={"cluster_server_id": "cluster-1"},
+    )
+    response = await deploy_router.prepare_deployment_plan(request, None)
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 401
+    assert json.loads(response.body)["code"] == "kubeconfig_unauthorized"
 
 
 @pytest.mark.asyncio
@@ -1209,7 +1269,7 @@ async def test_prepare_honors_verified_and_bootstrapped_target_namespace_and_rej
 
 
 @pytest.mark.asyncio
-async def test_preflight_allows_bootstrapped_satellite_pv_and_rejects_unbootstrapped_or_foreign_pv(monkeypatch):
+async def test_preflight_rejects_existing_planned_pv_without_satellite_allowance(monkeypatch):
     import json
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -1312,20 +1372,359 @@ async def test_preflight_allows_bootstrapped_satellite_pv_and_rejects_unbootstra
         AsyncMock(side_effect=lambda _cid, ns: ns == "lens-deploy-60"),
     )
 
-    # 1. Bound to the selected bootstrapped namespace -> no false PERSISTENT_VOLUME_ALREADY_EXISTS
-    cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": "lens-deploy-60"}}}]
-    ok_report = await prepared_plans.preflight(make_plan("lens-deploy-60"))
-    assert ok_report["errors"] == []
+    # Legacy frozen satellite PVs are never allowed, even in a bootstrapped namespace.
+    for namespace in ("lens-deploy-60", "other-ns", "lens-deploy-77"):
+        cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": namespace}}}]
+        report = await prepared_plans.preflight(make_plan("lens-deploy-60"))
+        assert any(err["code"] == "PERSISTENT_VOLUME_ALREADY_EXISTS" for err in report["errors"])
+        assert report["status"] == "fail"
 
-    # 2. Bound to a different namespace -> still fails
-    cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": "other-ns"}}}]
-    foreign_report = await prepared_plans.preflight(make_plan("lens-deploy-60"))
-    assert any(err["code"] == "PERSISTENT_VOLUME_ALREADY_EXISTS" for err in foreign_report["errors"])
 
-    # 3. Bound to an unbootstrapped namespace -> still fails
-    cluster_pvs[:] = [{"metadata": {"name": "pv-sat"}, "spec": {"claimRef": {"namespace": "lens-deploy-77"}}}]
-    unbootstrapped_report = await prepared_plans.preflight(make_plan("lens-deploy-77"))
-    assert any(err["code"] == "PERSISTENT_VOLUME_ALREADY_EXISTS" for err in unbootstrapped_report["errors"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "contract",
+    [
+        {"preparedStorage": [{"kind": "PersistentVolume", "metadata": {"name": "pv-legacy"}}]},
+        {"preparedStorage": []},
+    ],
+)
+async def test_execution_artifact_rejects_legacy_prepared_plans(monkeypatch, contract):
+    from types import SimpleNamespace
+
+    from llm_d_lens.deploy import prepared_plans
+    from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
+
+    payload = {
+        "artifacts": [{"context": {}, "artifact": {"deployment_contract": contract}}],
+        "run": {"cases": [{"create_request": {}}]},
+    }
+    digest = configuration_checksum(payload)
+    plan = SimpleNamespace(cluster_id="cluster-1", run_id="run-1", digest=digest, payload=payload)
+    monkeypatch.setattr(prepared_plans.DeploymentPlanDao, "get", lambda _self, _plan_id: plan)
+    request = SimpleNamespace(
+        provenance={
+            "_prepared_plan_id": "plan-1",
+            "_prepared_plan_digest": digest,
+            "_prepared_case_index": 0,
+            "cluster_server_id": "cluster-1",
+        }
+    )
+    with pytest.raises(ValueError, match="re-prepare this deployment"):
+        await prepared_plans.execution_artifact(request)
+
+
+@pytest.mark.asyncio
+async def test_execution_artifact_rejects_inline_storage_source_changed_after_review(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import yaml
+
+    from llm_d_lens.deploy import prepared_plans
+    from llm_d_lens.deploy.providers import storage_mount
+    from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
+
+    manifest = yaml.safe_dump(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "decode"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "modelserver",
+                                "image": "model:v1",
+                                "volumeMounts": [
+                                    {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}
+                                ],
+                            }
+                        ],
+                        "volumes": [
+                            {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/export/reviewed"}}
+                        ],
+                    }
+                }
+            },
+        }
+    )
+    original_request = {
+        "request_id": "req-1",
+        "deployment_policy": {"schema_version": "deployment-policy.v1", "value": {}},
+        "configuration_artifacts": [],
+    }
+
+    class Policy:
+        def model_dump(self, mode="json"):
+            return original_request["deployment_policy"]
+
+    payload = {
+        "artifacts": [
+            {
+                "manifest": manifest,
+                "context": {
+                    "namespace": "lens-deploy-60",
+                    "runtime": {"modelSource": "auto-cache", "storageVolumeId": "vol-1"},
+                    "provenance": {"cluster_server_id": "cluster-1"},
+                },
+                "artifact": {"deployment_contract": {"inlineMount": True, "preparedStorage": []}},
+            }
+        ],
+        "run": {"cases": [{"create_request": original_request}]},
+    }
+    digest = configuration_checksum(payload)
+    plan = SimpleNamespace(cluster_id="cluster-1", run_id="run-1", digest=digest, payload=payload)
+    monkeypatch.setattr(prepared_plans.DeploymentPlanDao, "get", lambda _self, _plan_id: plan)
+    monkeypatch.setattr(
+        storage_mount,
+        "resolve_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"nfs": {"server": "nfs.example.com", "path": "/export/changed"}},
+                "mount_path": "/model-cache",
+                "read_only": True,
+                "model_source": "auto-cache",
+            }
+        ),
+    )
+    request = SimpleNamespace(
+        request_id="req-1",
+        deployment_policy=Policy(),
+        configuration_artifacts=[],
+        provenance={
+            "_prepared_plan_id": "plan-1",
+            "_prepared_plan_digest": digest,
+            "_prepared_case_index": 0,
+            "cluster_server_id": "cluster-1",
+        },
+    )
+    with pytest.raises(ValueError, match="Storage source changed after plan review"):
+        await prepared_plans.execution_artifact(request)
+
+
+@pytest.mark.asyncio
+async def test_preflight_checks_pod_security_enforce_for_inline_nfs_storage(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import yaml
+
+    from llm_d_lens.deploy import prepared_plans
+
+    manifest = yaml.safe_dump(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "model"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "modelserver",
+                                "image": "model:v1",
+                                "volumeMounts": [
+                                    {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}
+                                ],
+                            }
+                        ],
+                        "volumes": [
+                            {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/export/models"}}
+                        ],
+                    }
+                }
+            },
+        }
+    )
+    plan = DeploymentPreparedPlan(
+        cluster_id="cluster-1",
+        digest="sha256:test",
+        payload={
+            "artifacts": [
+                {
+                    "manifest": manifest,
+                    "context": {"namespace": "lens-deploy-60", "runtime": {}, "provenance": {}},
+                    "artifact": {
+                        "deployment_contract": {
+                            "namespaceLabels": {"pod-security.kubernetes.io/enforce": "restricted"},
+                            "deploymentBundle": {
+                                "frozen": {"manifest": ""},
+                                "resources": [],
+                                "helm": {"values": [{"content": ""}]},
+                            },
+                        }
+                    },
+                }
+            ]
+        },
+        preflight={},
+    )
+    nodes = [
+        {
+            "metadata": {"name": "gpu-1", "labels": {}},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "16", "memory": "64Gi", "pods": "110"},
+            },
+        }
+    ]
+
+    class FakeRunner:
+        def __init__(self, namespaces):
+            self.namespaces = namespaces
+
+        async def run(self, cmd, timeout=30):
+            resource = cmd[2] if len(cmd) > 2 else ""
+            if resource == "customresourcedefinitions":
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"items": []}), stderr="")
+            if resource == "namespaces":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({"items": self.namespaces}),
+                    stderr="",
+                )
+            if cmd[:3] == ["kubectl", "get", "serviceaccounts"]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+            return SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(
+        prepared_plans, "fetch_cluster_nodes_and_pods", AsyncMock(return_value=(nodes, [], "kubernetes"))
+    )
+    monkeypatch.setattr(prepared_plans, "_namespace_bootstrapped", AsyncMock(return_value=True))
+
+    # Actual namespace label baseline allows NFS; planned restricted label rejects it.
+    monkeypatch.setattr(
+        prepared_plans,
+        "scoped_runner",
+        lambda _cid: FakeRunner(
+            [{"metadata": {"name": "lens-deploy-60", "labels": {"pod-security.kubernetes.io/enforce": "baseline"}}}]
+        ),
+    )
+    report = await prepared_plans.preflight(plan)
+    assert any(err["code"] == "POD_SECURITY_ENFORCE" for err in report["errors"])
+    assert report["status"] == "fail"
+
+    # Only baseline (actual and planned) allows NFS.
+    plan.payload["artifacts"][0]["artifact"]["deployment_contract"]["namespaceLabels"] = {
+        "pod-security.kubernetes.io/enforce": "baseline"
+    }
+    report = await prepared_plans.preflight(plan)
+    assert not any(err["code"] == "POD_SECURITY_ENFORCE" for err in report["errors"])
+
+    # An unreadable namespace label warns instead of failing closed.
+    plan.payload["artifacts"][0]["artifact"]["deployment_contract"]["namespaceLabels"] = {}
+
+    def forbidden_runner(_cid):
+        class Runner:
+            async def run(self, cmd, timeout=30):
+                if cmd[:3] == ["kubectl", "get", "customresourcedefinitions"]:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"items": []}), stderr="")
+                if cmd[:3] == ["kubectl", "get", "namespaces"]:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="Error from server (Forbidden): namespaces")
+                if cmd[:3] == ["kubectl", "get", "serviceaccounts"]:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+                return SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
+
+        return Runner()
+
+    monkeypatch.setattr(prepared_plans, "scoped_runner", forbidden_runner)
+    report = await prepared_plans.preflight(plan)
+    assert not any(err["code"] == "POD_SECURITY_ENFORCE" for err in report["errors"])
+    assert any("could not be read" in warning for warning in report["warnings"])
+
+
+def _inline_nfs_security_plan(namespace_labels: dict | None = None, *, namespace: str = "lens-deploy-60"):
+    import yaml
+
+    from llm_d_lens.deploy.contracts import DeploymentPreparedPlan
+
+    manifest = yaml.safe_dump(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "model"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "modelserver",
+                                "image": "model:v1",
+                                "volumeMounts": [
+                                    {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}
+                                ],
+                            }
+                        ],
+                        "volumes": [
+                            {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/export/models"}}
+                        ],
+                    }
+                }
+            },
+        }
+    )
+    return DeploymentPreparedPlan(
+        cluster_id="cluster-1",
+        digest="sha256:test",
+        payload={
+            "artifacts": [
+                {
+                    "manifest": manifest,
+                    "context": {"namespace": namespace, "runtime": {}, "provenance": {}},
+                    "artifact": {
+                        "deployment_contract": {
+                            **({"namespaceLabels": namespace_labels} if namespace_labels is not None else {}),
+                            "deploymentBundle": {
+                                "frozen": {"manifest": ""},
+                                "resources": [],
+                                "helm": {"values": [{"content": ""}]},
+                            },
+                        }
+                    },
+                }
+            ]
+        },
+        preflight={},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["actual", "planned", "unreadable"])
+async def test_preflight_runs_pod_security_when_cluster_inventory_fails(monkeypatch, source):
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.deploy import prepared_plans
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryForbiddenError
+
+    plan = _inline_nfs_security_plan(
+        {"pod-security.kubernetes.io/enforce": "restricted"} if source == "planned" else None
+    )
+
+    async def failing_inventory(_cluster_id, resource):
+        assert resource == "namespaces"
+        if source == "unreadable":
+            raise ClusterInventoryForbiddenError("namespaces is forbidden")
+        labels = {"pod-security.kubernetes.io/enforce": "restricted"} if source == "actual" else {}
+        return [{"metadata": {"name": "lens-deploy-60", "labels": labels}}]
+
+    monkeypatch.setattr(
+        prepared_plans,
+        "fetch_cluster_nodes_and_pods",
+        AsyncMock(side_effect=ValueError("inventory unavailable")),
+    )
+    monkeypatch.setattr(prepared_plans, "inventory", failing_inventory)
+
+    report = await prepared_plans.preflight(plan)
+
+    assert "Cluster inventory is incomplete or inaccessible" in report["unmodeled"]
+    if source == "unreadable":
+        assert not any(err["code"] == "POD_SECURITY_ENFORCE" for err in report["errors"])
+        assert any("could not be read" in warning for warning in report["warnings"])
+    else:
+        assert any(err["code"] == "POD_SECURITY_ENFORCE" for err in report["errors"])
+        assert report["status"] == "fail"
 
 
 @pytest.mark.asyncio

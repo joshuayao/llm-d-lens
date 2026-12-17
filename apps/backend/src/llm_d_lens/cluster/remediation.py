@@ -2303,8 +2303,8 @@ def render_admin_operations_script(
         body_lines.extend(["lens_check_stale_istio_webhooks", ""])
     pool_block: list[str] = []
     if pool_script:
-        # Pool namespaces must exist before the storage-satellite operation
-        # applies claims into them, so the embedded pool script runs first.
+        # Pool namespaces must exist before operations that target them, so the
+        # embedded pool script runs first.
         pool_delimiter = f"LENS_POOL_SCRIPT_{hashlib.sha256(pool_script.encode()).hexdigest()[:12].upper()}"
         pool_block = [
             "# --- deployment namespace pool initialization ---",

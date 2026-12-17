@@ -1,6 +1,8 @@
 import asyncio
+import json
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -337,8 +339,52 @@ def test_full_plan_preserves_explicit_topology_and_validates_budget(monkeypatch)
     assert any("Insufficient resources:" in error for error in result["validation"]["errors"])
 
 
-def test_full_plan_mounts_cached_pvc_and_keeps_hub_offline(monkeypatch):
+def test_full_plan_mounts_inline_cache_and_keeps_hub_offline(monkeypatch):
     monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 2}}
+    mount = {
+        "storageVolumeId": "volume-1",
+        "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+        "readOnly": True,
+    }
+    document = deployment()
+    document["spec"]["template"]["spec"]["volumes"] = [
+        {
+            "name": "model-cache",
+            "persistentVolumeClaim": {"claimName": "stale-pvc"},
+        }
+    ]
+    result = guide.plan_documents(
+        [document],
+        "example/model",
+        machine,
+        None,
+        {
+            "guide": "optimized-baseline",
+            "accelerator": "gpu",
+            "replicas": 1,
+            "tensorParallelSize": 1,
+            "modelSource": "auto-cache",
+            "_modelMount": mount,
+        },
+    )
+    pod = result["documents"][0]["spec"]["template"]["spec"]
+    assert pod["volumes"] == [{"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}]
+    mount_entry = pod["containers"][0]["volumeMounts"][0]
+    assert mount_entry == {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}
+    environment = {entry["name"]: entry.get("value") for entry in pod["containers"][0]["env"]}
+    assert environment["HF_HUB_OFFLINE"] == "1"
+    assert environment["HF_HOME"] == "/model-cache"
+    assert result["summary"]["modelSource"] == {
+        "mode": "auto-cache",
+        "storageVolumeId": "volume-1",
+        "nfs": {"server": "nfs.example.com", "path": "/exports"},
+        "id": "example/model",
+    }
+    assert result["validation"]["errors"] == []
+
+
+def test_full_plan_rejects_legacy_model_pvc_claim_without_resolution():
     machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 2}}
     result = guide.plan_documents(
         [deployment()],
@@ -354,12 +400,478 @@ def test_full_plan_mounts_cached_pvc_and_keeps_hub_offline(monkeypatch):
             "modelPvcClaimName": "cache-pvc",
         },
     )
+    assert any("modelPvcClaimName" in error for error in result["validation"]["errors"])
     pod = result["documents"][0]["spec"]["template"]["spec"]
-    assert pod["volumes"] == [{"name": "model-cache", "persistentVolumeClaim": {"claimName": "cache-pvc"}}]
-    environment = {entry["name"]: entry.get("value") for entry in pod["containers"][0]["env"]}
-    assert environment["HF_HUB_OFFLINE"] == "1"
-    assert environment["HF_HOME"] == "/model-cache"
+    assert all(volume.get("name") != "model-cache" for volume in pod.get("volumes", []))
+
+
+@pytest.mark.asyncio
+async def test_resolve_model_mount_accepts_volume_id_and_legacy_pvc_claim(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+            "pvcName": "lens-volume-1",
+        }
+    )
+
+    class Store:
+        def get(self, volume_id):
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            return [volume]
+
+    async def fake_resolve(record, *, cluster_id=None, model_source=None):
+        assert record.id == volume.id and cluster_id == "cluster-1" and model_source == "auto-cache"
+        return SimpleNamespace(
+            volume_source={"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+            read_only=True,
+        )
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", fake_resolve)
+    expected = {
+        "storageVolumeId": "volume-1",
+        "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+        "readOnly": True,
+    }
+    assert (
+        await guide._resolve_model_mount({"modelSource": "auto-cache", "storageVolumeId": "volume-1"}, "cluster-1")
+        == expected
+    )
+    assert (
+        await guide._resolve_model_mount(
+            {"modelSource": "auto-cache", "modelPvcClaimName": "lens-volume-1"}, "cluster-1"
+        )
+        == expected
+    )
+    with pytest.raises(guide.GuideError) as error:
+        await guide._resolve_model_mount({"modelSource": "auto-cache", "modelPvcClaimName": "missing"}, "cluster-1")
+    assert error.value.status == 409
+    with pytest.raises(guide.GuideError) as error:
+        await guide._resolve_model_mount({"modelSource": "auto-cache", "storageVolumeId": "missing"}, "cluster-1")
+    assert error.value.status == 409
+
+
+def test_plan_route_injects_inline_storage_volume_source(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fastapi.testclient import TestClient
+
+    from llm_d_lens.api.main import app
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    manifest_path = tmp_path / "model.yaml"
+    manifest_path.write_text(yaml.safe_dump(deployment()))
+    router_root = tmp_path / "guides/optimized-baseline/router"
+    router_root.mkdir(parents=True)
+    (router_root / "optimized-baseline.values.yaml").write_text("router: {epp: {replicas: 1}}")
+    base_root = tmp_path / "guides/recipes/router"
+    base_root.mkdir(parents=True)
+    (base_root / "base.values.yaml").write_text("router: {}")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+    monkeypatch.setattr(sources, "command_output", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        sources,
+        "discover_local_cluster",
+        AsyncMock(
+            return_value=sources.cluster_profile(
+                {"serverVersion": {"gitVersion": "v1.35.0"}},
+                {"items": [{"metadata": {"name": "worker"}, "status": {"allocatable": {"nvidia.com/gpu": "4"}}}]},
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        sources,
+        "machine_profile",
+        AsyncMock(return_value={"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 4}}),
+    )
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+    )
+
+    class Store:
+        def get(self, volume_id):
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            return [volume]
+
+    async def fake_resolve(_record, *, cluster_id=None, model_source=None):
+        return SimpleNamespace(
+            volume_source={"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+            read_only=True,
+        )
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", fake_resolve)
+    response = TestClient(app).post(
+        "/api/guide-planning/plan",
+        json={
+            "guide": "optimized-baseline",
+            "accelerator": "gpu",
+            "modelServer": "vllm",
+            "model": "example/model",
+            "environment": {"kubernetesMode": "disabled"},
+            "replicas": 1,
+            "tensorParallelSize": 1,
+            "clusterId": "cluster-1",
+            "modelSource": "auto-cache",
+            "storageVolumeId": "volume-1",
+            "source": {"mode": "local", "path": str(manifest_path)},
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
     assert result["validation"]["errors"] == []
+    assert result["summary"]["modelSource"] == {
+        "mode": "auto-cache",
+        "storageVolumeId": "volume-1",
+        "nfs": {"server": "nfs.example.com", "path": "/exports"},
+        "id": "example/model",
+    }
+    documents = list(yaml.safe_load_all(result["plannedDeployment"]["content"]))
+    deployment_doc = next(doc for doc in documents if doc["kind"] == "Deployment")
+    pod = deployment_doc["spec"]["template"]["spec"]
+    assert {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}} in pod["volumes"]
+    assert not any("persistentVolumeClaim" in volume for volume in pod["volumes"])
+
+
+def _configure_local_plan_source(monkeypatch, tmp_path, documents):
+    manifest_path = tmp_path / "model.yaml"
+    manifest_path.write_text(yaml.safe_dump_all(documents))
+    router_root = tmp_path / "guides/optimized-baseline/router"
+    router_root.mkdir(parents=True)
+    (router_root / "optimized-baseline.values.yaml").write_text("router: {epp: {replicas: 1}}")
+    base_root = tmp_path / "guides/recipes/router"
+    base_root.mkdir(parents=True)
+    (base_root / "base.values.yaml").write_text("router: {}")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+    monkeypatch.setattr(sources, "command_output", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        sources,
+        "discover_local_cluster",
+        AsyncMock(
+            return_value=sources.cluster_profile(
+                {"serverVersion": {"gitVersion": "v1.35.0"}},
+                {"items": [{"metadata": {"name": "worker"}, "status": {"allocatable": {"nvidia.com/gpu": "4"}}}]},
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        sources,
+        "machine_profile",
+        AsyncMock(return_value={"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 4}}),
+    )
+    return manifest_path
+
+
+@pytest.mark.parametrize(
+    ("level", "volume", "allowed"),
+    [
+        ("baseline", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, True),
+        (
+            "baseline",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+        ("restricted", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, False),
+        (
+            "restricted",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+    ],
+)
+def test_plan_route_enforces_pod_security_for_inline_storage(monkeypatch, tmp_path, level, volume, allowed):
+    from fastapi.testclient import TestClient
+
+    from llm_d_lens.api.main import app
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    documents = [
+        {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "lens-deploy-1",
+                "labels": {"pod-security.kubernetes.io/enforce": level},
+            },
+        },
+        deployment(),
+    ]
+    pod = documents[1]["spec"]["template"]["spec"]
+    pod["volumes"] = [{"name": "model-cache", **volume}]
+    pod["containers"][0]["volumeMounts"] = [{"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}]
+    manifest_path = _configure_local_plan_source(monkeypatch, tmp_path, documents)
+    response = TestClient(app).post(
+        "/api/guide-planning/plan",
+        json={
+            "guide": "optimized-baseline",
+            "accelerator": "gpu",
+            "modelServer": "vllm",
+            "model": "example/model",
+            "environment": {"kubernetesMode": "disabled"},
+            "replicas": 1,
+            "tensorParallelSize": 1,
+            "source": {"mode": "local", "path": str(manifest_path)},
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    if allowed:
+        assert result["validation"]["errors"] == []
+        assert any("could not be read" in warning for warning in result["validation"]["warnings"])
+    else:
+        assert any("Pod Security" in error for error in result["validation"]["errors"])
+        assert result["plannedDeployment"] is None
+
+
+def test_plan_route_reports_storage_auth_failure_as_401(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from llm_d_lens.api.main import app
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    manifest_path = _configure_local_plan_source(monkeypatch, tmp_path, [deployment()])
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+    )
+
+    class Store:
+        def get(self, volume_id):
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            return [volume]
+
+    async def unauthorized(*_args, **_kwargs):
+        raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", unauthorized)
+    response = TestClient(app).post(
+        "/api/guide-planning/plan",
+        json={
+            "guide": "optimized-baseline",
+            "accelerator": "gpu",
+            "modelServer": "vllm",
+            "model": "example/model",
+            "environment": {"kubernetesMode": "disabled"},
+            "replicas": 1,
+            "tensorParallelSize": 1,
+            "clusterId": "cluster-1",
+            "modelSource": "auto-cache",
+            "storageVolumeId": "volume-1",
+            "source": {"mode": "local", "path": str(manifest_path)},
+        },
+    )
+    assert response.status_code == 401
+    assert "unauthorized" in response.json()["error"].lower()
+
+
+@pytest.mark.parametrize("case", ["foreign-cluster", "missing-storage-permission"])
+def test_plan_resources_rejects_unauthorized_storage_without_reading_volume(monkeypatch, tmp_path, case):
+    from types import SimpleNamespace
+
+    from llm_d_lens.auth.contracts import Principal, RoleBinding, ScopeType
+    from llm_d_lens.core.exceptions import ForbiddenError
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    manifest_path = _configure_local_plan_source(monkeypatch, tmp_path, [deployment()])
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+    )
+    store_calls, resolve_calls = [], []
+
+    class Store:
+        def get(self, volume_id):
+            store_calls.append(volume_id)
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            store_calls.append("list")
+            return [volume]
+
+    async def fake_resolve(*_args, **_kwargs):
+        resolve_calls.append(True)
+        raise AssertionError("unauthorized storage must not be resolved")
+
+    async def forbidden_kubectl(*_args, **_kwargs):
+        raise AssertionError("unauthorized request must not read cluster objects")
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", fake_resolve)
+    monkeypatch.setattr(guide, "run_kubectl", forbidden_kubectl)
+    principal = Principal(
+        user_id="user-1",
+        username="user-1",
+        bindings=(RoleBinding("viewer", ScopeType.CLUSTER, scope_cluster_id="cluster-1"),),
+        role_permissions={"viewer": frozenset({"guide:plan:execute"})},
+    )
+    request = SimpleNamespace(state=SimpleNamespace(principal=principal))
+    body = {
+        "guide": "optimized-baseline",
+        "accelerator": "gpu",
+        "modelServer": "vllm",
+        "model": "example/model",
+        "environment": {"kubernetesMode": "disabled"},
+        "replicas": 1,
+        "tensorParallelSize": 1,
+        "clusterId": "cluster-2" if case == "foreign-cluster" else "cluster-1",
+        "modelSource": "auto-cache",
+        "storageVolumeId": "volume-1",
+        "source": {"mode": "local", "path": str(manifest_path)},
+    }
+    with pytest.raises(ForbiddenError):
+        asyncio.run(guide.plan_resources(request, body))
+    assert store_calls == []
+    assert resolve_calls == []
+
+
+def test_plan_resources_authorized_session_resolves_storage_with_validated_cluster_labels(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from llm_d_lens.auth.contracts import Principal, RoleBinding, ScopeType
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    documents = [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "lens-deploy-1"}},
+        deployment(),
+    ]
+    manifest_path = _configure_local_plan_source(monkeypatch, tmp_path, documents)
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+    )
+
+    class Store:
+        def get(self, volume_id):
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            return [volume]
+
+    async def session(_request, session_id):
+        assert session_id == "session-abc"
+        return SimpleNamespace(id="session-abc", server_id="cluster-1")
+
+    resolve_calls = []
+
+    async def fake_resolve(record, *, cluster_id=None, model_source=None):
+        resolve_calls.append((record.id, cluster_id, model_source))
+        return SimpleNamespace(
+            volume_source={"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+            read_only=True,
+        )
+
+    label_calls = []
+
+    async def fake_labels(namespace, cluster_id):
+        label_calls.append((namespace, cluster_id))
+        return {"pod-security.kubernetes.io/enforce": "baseline"}, False
+
+    monkeypatch.setattr(sources, "validate_planning_session", session)
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", fake_resolve)
+    monkeypatch.setattr(guide, "_namespace_security_labels", fake_labels)
+    principal = Principal(
+        user_id="user-1",
+        username="user-1",
+        bindings=(RoleBinding("viewer", ScopeType.CLUSTER, scope_cluster_id="cluster-1"),),
+        role_permissions={"viewer": frozenset({"guide:plan:execute", "storage:volume:read"})},
+    )
+    request = SimpleNamespace(state=SimpleNamespace(principal=principal))
+    response = asyncio.run(
+        guide.plan_resources(
+            request,
+            {
+                "guide": "optimized-baseline",
+                "accelerator": "gpu",
+                "modelServer": "vllm",
+                "model": "example/model",
+                "environment": {"kubernetesMode": "disabled"},
+                "replicas": 1,
+                "tensorParallelSize": 1,
+                "clusterSessionId": "session-abc",
+                "modelSource": "auto-cache",
+                "storageVolumeId": "volume-1",
+                "source": {"mode": "local", "path": str(manifest_path)},
+            },
+        )
+    )
+    assert response.status_code == 200, response.body
+    payload = json.loads(response.body)
+    assert payload["validation"]["errors"] == []
+    assert resolve_calls == [("volume-1", "cluster-1", "auto-cache")]
+    assert label_calls == [("lens-deploy-1", "cluster-1")]
 
 
 def test_catalog_uses_hardware_overlay_templates():
@@ -851,7 +1363,7 @@ def _precise_modelserver_pod(*, shared: bool = False, cache: bool = True, proxy:
         pod["containers"][0]["volumeMounts"] = [
             {"name": "model-cache", "mountPath": "/model-cache", "readOnly": shared}
         ]
-        pod["volumes"] = [{"name": "model-cache", "persistentVolumeClaim": {"claimName": "model-cache"}}]
+        pod["volumes"] = [{"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}]
     return pod
 
 
@@ -932,7 +1444,7 @@ async def test_local_bundle_uses_v11_tokenizer_pool_for_precise_routing(monkeypa
     container = pod["containers"][0]
     assert container["args"][0] == "Qwen/Qwen3-30B-A3B"
     assert container["image"] == "tokenizer:test"
-    assert {"name": "model-cache", "persistentVolumeClaim": {"claimName": "model-cache"}} in pod["volumes"]
+    assert {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}} in pod["volumes"]
     assert {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False} in container["volumeMounts"]
     environment = {item["name"]: item.get("value") for item in container["env"]}
     assert environment["HF_HOME"] == "/model-cache"

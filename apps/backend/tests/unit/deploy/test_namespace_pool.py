@@ -323,44 +323,18 @@ async def test_non_admin_pool_scripts_only_missing_access_and_recognizes_hand_ma
 
 
 @pytest.mark.asyncio
-async def test_pool_admin_script_precreates_satellites_for_existing_volumes(monkeypatch):
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumePurpose,
-        StorageVolumeStatus,
-    )
-
-    volume = StorageVolume(
-        id="storage-sat",
-        clusterId=CLUSTER,
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-sat",
-        purposes=[StorageVolumePurpose.MODEL_CACHE],
-    )
-    monkeypatch.setattr(
-        "llm_d_lens.storage.service.model_cache_volumes_for_cluster",
-        lambda _cluster_id: [volume],
-    )
+async def test_pool_admin_script_does_not_create_satellites():
     cluster = FakeCluster(admin=False, accessible=set(), crbs=[])
     cluster.add("lens-deploy-01")
 
     status = await pool.ensure_pool(CLUSTER, runner=cluster)
 
     script = status["adminScript"]["script"]
-    assert "LENS_POOL_SATELLITES_EOF" in script
-    assert "prism-storage-storage-sat-mnt-lens-deploy-01" in script
-    assert '"namespace": "lens-deploy-01"' in script
-    # A Released satellite PV is reset like the deploy bootstrap / storage.satellites.
-    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
-    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
-    assert script.index("kubectl patch pv") < script.index("kubectl apply -f - <<'LENS_POOL_SATELLITES")
+    assert "LENS_POOL_SATELLITES_EOF" not in script
+    assert "prism-storage-storage-sat-mnt-lens-deploy-01" not in script
+    assert "Pre-create the Model Cache satellite" not in script
+    assert "kubectl patch pv" not in script
+    assert "kind: PersistentVolume" not in script
     syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
 
@@ -1232,7 +1206,7 @@ def _ready_satellite_volume():
 
 
 def _satellite_pvc(volume, *, phase: str):
-    from llm_d_lens.storage.service import _satellite_pv_name
+    from llm_d_lens.storage.service import _pvc_name
 
     namespace = "lens-deploy-01"
     pvc = _object(
@@ -1244,7 +1218,7 @@ def _satellite_pvc(volume, *, phase: str):
             "prism.ai/storage-mount-namespace": namespace,
         },
     )
-    pvc["spec"] = {"volumeName": _satellite_pv_name(volume, namespace=namespace)}
+    pvc["spec"] = {"volumeName": f"{_pvc_name(volume)}-mnt-{namespace}"[:253].rstrip("-")}
     pvc["status"] = {"phase": phase}
     return pvc
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import json
@@ -25,11 +24,6 @@ from llm_d_lens.infrastructure.kubernetes import scoped_runner
 from llm_d_lens.infrastructure.process import CommandResult
 
 logger = logging.getLogger(__name__)
-
-#: Verification waits this long for a just-created satellite PVC to bind.
-SATELLITE_BIND_WAIT_SECONDS = 20.0
-#: Delay between satellite PVC binding checks while verifying a bootstrap.
-SATELLITE_BIND_POLL_SECONDS = 1.0
 
 
 def shared_prefix_routing_workload(*, full: bool = False) -> dict:
@@ -794,6 +788,9 @@ class DeploymentPermissionTarget(BaseModel):
         default=None, validation_alias=AliasChoices("prepared_request_id", "preparedRequestId")
     )
     uses_storage: bool = Field(default=False, validation_alias=AliasChoices("uses_storage", "usesStorage"))
+    uses_pvc_resources: bool = Field(
+        default=False, validation_alias=AliasChoices("uses_pvc_resources", "usesPvcResources")
+    )
     storage_volume_id: str | None = Field(
         default=None, validation_alias=AliasChoices("storage_volume_id", "storageVolumeId")
     )
@@ -836,6 +833,9 @@ class DeploymentPermissionCheckRequest(BaseModel):
         default=None, validation_alias=AliasChoices("prepared_request_id", "preparedRequestId")
     )
     uses_storage: bool = Field(default=False, validation_alias=AliasChoices("uses_storage", "usesStorage"))
+    uses_pvc_resources: bool = Field(
+        default=False, validation_alias=AliasChoices("uses_pvc_resources", "usesPvcResources")
+    )
     storage_volume_id: str | None = Field(
         default=None, validation_alias=AliasChoices("storage_volume_id", "storageVolumeId")
     )
@@ -1243,7 +1243,7 @@ def _pod_specs_from_doc(doc: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 #: Cluster-scoped kinds that a rendered manifest can ask the deploy identity to create.
 #: Namespaces and PersistentVolumes are intentionally absent: they already have
-#: dedicated admin operations (``deploy.namespace`` / ``deploy.satellite_storage``).
+#: dedicated admin operations (``deploy.namespace`` / ``storage.pv``).
 _CLUSTER_SCOPED_MANIFEST_KINDS: dict[str, tuple[str, str]] = {
     "ClusterRole": ("rbac.authorization.k8s.io", "clusterroles"),
     "ClusterRoleBinding": ("rbac.authorization.k8s.io", "clusterrolebindings"),
@@ -1550,10 +1550,11 @@ def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
             "uses_lws": False,
             "uses_router": False,
             "uses_storage": False,
+            "uses_pvc_resources": False,
             "cluster_scoped_objects": [],
         }
     try:
-        documents = [doc for doc in yaml.safe_load_all(manifest) if doc is not None]
+        documents = _flatten_manifest_documents([doc for doc in yaml.safe_load_all(manifest) if doc is not None])
     except yaml.YAMLError as error:
         raise DeploymentCapabilityValidationError(
             f"manifest is not valid YAML: {error}", code="invalid_manifest"
@@ -1562,6 +1563,7 @@ def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
     uses_lws = False
     uses_router = False
     uses_storage = False
+    uses_pvc_resources = False
     for doc in documents:
         if not isinstance(doc, Mapping):
             raise DeploymentCapabilityValidationError(
@@ -1574,6 +1576,7 @@ def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
             uses_router = True
         if kind == "PersistentVolumeClaim":
             uses_storage = True
+            uses_pvc_resources = True
         for pod in _pod_specs_from_doc(doc):
             containers = pod.get("containers") or ()
             if isinstance(containers, list) and any(
@@ -1586,11 +1589,13 @@ def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
             for volume in pod.get("volumes") or ():
                 if isinstance(volume, Mapping) and isinstance(volume.get("persistentVolumeClaim"), Mapping):
                     uses_storage = True
+                    uses_pvc_resources = True
     return {
         "epp_service_accounts": list(dict.fromkeys(epp_sas)),
         "uses_lws": uses_lws,
         "uses_router": uses_router,
         "uses_storage": uses_storage,
+        "uses_pvc_resources": uses_pvc_resources,
         "cluster_scoped_objects": _cluster_scoped_manifest_objects(manifest),
     }
 
@@ -2128,127 +2133,6 @@ async def _namespace_exists(cluster_id: str, namespace: str, *, runner: Any) -> 
     return False
 
 
-def _satellite_pvc_binding_pending(status: Mapping[str, Any]) -> bool:
-    """Whether a readable, ordinary PVC is still binding (so waiting can help)."""
-    if not status.get("pvcExists") or status.get("pvcBound"):
-        return False
-    if status.get("pvcPhase") not in (None, "Pending"):
-        return False
-    return not (
-        status.get("pvcForbidden")
-        or status.get("foreign")
-        or status.get("pvNeedsReset")
-        or status.get("pvNeedsClaimClear")
-        or status.get("pvcNeedsRecreate")
-    )
-
-
-async def _resolve_satellite_storage(
-    cluster_id: str,
-    storage_volume_id: str | None,
-    namespace: str,
-    *,
-    runner: Any,
-    wait_for_bind_seconds: float = 0.0,
-    bind_deadline: float | None = None,
-) -> dict[str, Any] | None:
-    if not storage_volume_id or not storage_volume_id.strip():
-        return None
-    from llm_d_lens.storage.contracts import StorageVolumeKind
-    from llm_d_lens.storage.service import (
-        StorageUnauthorizedError,
-        _accepted_satellite_owner_ids,
-        _pvc_name,
-        _satellite_pv_manifest,
-        _satellite_pv_name,
-        _satellite_pvc_manifest,
-        get_ready_volume,
-        pvc_namespace,
-        satellite_storage_status,
-        volume_source_unknown,
-    )
-
-    try:
-        volume = await get_ready_volume(storage_volume_id.strip(), cluster_id=cluster_id)
-    except Exception:
-        return None
-    if volume.kind not in {StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS}:
-        return None
-    try:
-        status = await satellite_storage_status(
-            volume,
-            namespace=namespace,
-            cluster_id=cluster_id,
-            runner=runner,
-        )
-        if wait_for_bind_seconds > 0 or bind_deadline is not None:
-            deadline = bind_deadline if bind_deadline is not None else time.monotonic() + wait_for_bind_seconds
-            while _satellite_pvc_binding_pending(status):
-                if time.monotonic() >= deadline:
-                    break
-                await asyncio.sleep(SATELLITE_BIND_POLL_SECONDS)
-                status = await satellite_storage_status(
-                    volume,
-                    namespace=namespace,
-                    cluster_id=cluster_id,
-                    runner=runner,
-                )
-    except StorageUnauthorizedError as error:
-        raise DeploymentClusterAuthError(
-            "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized)."
-        ) from error
-    except (FileNotFoundError, TimeoutError, OSError):
-        status = {
-            "pvName": _satellite_pv_name(volume, namespace=namespace),
-            "pvcName": _pvc_name(volume),
-            "pvPhase": None,
-            "pvcPhase": None,
-            "pvcBound": False,
-            "pvcExists": False,
-            "pvcNeedsRecreate": False,
-            "pvNeedsReset": False,
-            "pvExists": False,
-            "pvNeedsClaimClear": False,
-            "pvSpecMatches": True,
-            "foreign": False,
-            "reason": "Could not inspect the satellite PersistentVolume/PersistentVolumeClaim.",
-        }
-    reason = status["reason"]
-    if status.get("pvcBound"):
-        # The PVC already points at the expected satellite volume, so any
-        # cluster-scoped PV read failure (common for an edit identity) says
-        # nothing about deployment readiness.
-        reason = None
-    elif _satellite_pvc_binding_pending(status):
-        reason = f"Satellite PVC {status['pvcName']} in {namespace} is still binding."
-    source_unknown = bool(status.get("sourceUnknown")) or volume_source_unknown(volume)
-    return {
-        "volumeId": volume.id,
-        "acceptedOwnerIds": sorted(_accepted_satellite_owner_ids(volume)),
-        "homePvcName": _pvc_name(volume),
-        "homePvcNamespace": pvc_namespace(volume),
-        "pvcName": status["pvcName"],
-        "pvName": status["pvName"],
-        "pvcBound": status["pvcBound"],
-        "pvcExists": bool(status.get("pvcExists")),
-        "pvPhase": status["pvPhase"],
-        "pvcPhase": status["pvcPhase"],
-        "pvNeedsReset": status["pvNeedsReset"],
-        "pvExists": status.get("pvExists", True),
-        "pvNeedsClaimClear": status.get("pvNeedsClaimClear", False),
-        "pvcNeedsRecreate": status.get("pvcNeedsRecreate", False),
-        "pvSpecMatches": status["pvSpecMatches"],
-        "foreign": bool(status.get("foreign")),
-        "pvcForbidden": bool(status.get("pvcForbidden")),
-        "sourceUnknown": source_unknown,
-        "reason": reason,
-        # No satellite can be rendered without a source; the Storage step asks
-        # the user for it before a deployment proceeds.
-        "pvManifest": None if source_unknown else _satellite_pv_manifest(volume, namespace=namespace),
-        "pvcManifest": None if source_unknown else _satellite_pvc_manifest(volume, namespace=namespace),
-    }
-
-
 async def epp_auth_delegator_coverage(runner: Any) -> dict[str, set[str]] | None:
     """Map namespace -> ServiceAccounts holding ``system:auth-delegator`` ("*" = all of them).
 
@@ -2407,13 +2291,13 @@ async def _epp_coverage_once(cache: list[Any], runner: Any) -> dict[str, set[str
 def _ssar_operation_specs(
     *,
     namespace: str,
-    uses_storage: bool,
+    uses_storage: bool = False,
     uses_router: bool,
     uses_lws: bool,
     namespace_exists: bool,
     marker: Mapping[str, Any],
     epp_service_accounts: Sequence[str],
-    satellite_storage: Mapping[str, Any] | None,
+    uses_pvc_resources: bool = False,
     epp_bound: bool = False,
     epp_coverage: Mapping[str, set[str]] | None = None,
     namespace_labels: Mapping[str, str] | None = None,
@@ -2435,7 +2319,7 @@ def _ssar_operation_specs(
         # The namespace pool claim Lease (lens-namespace-claim).
         ("coordination.k8s.io", "leases", ("get", "create", "update", "patch", "delete")),
     ]
-    if uses_storage:
+    if uses_pvc_resources:
         ns_resources.append(("", "persistentvolumeclaims", ns_verbs))
     if uses_router:
         ns_resources.extend(
@@ -2534,44 +2418,6 @@ def _ssar_operation_specs(
                 "title": f"Update reviewed labels on namespace {namespace}",
                 "required": True,
                 "keys": [_ssar_key("patch", "", "namespaces", name=namespace)],
-            }
-        )
-    if satellite_storage is not None:
-        if satellite_storage.get("sourceUnknown") and not satellite_storage.get("pvcBound"):
-            # No admin script can render a satellite PV without a source; the
-            # deployment preflight surfaces the reason and the Storage step
-            # asks the owner to supply it.
-            return operations
-        pv_name = str(satellite_storage.get("pvName") or "") or None
-        pvc_name = str(satellite_storage.get("pvcName") or "") or None
-        satellite_keys: list[tuple[str, ...]] = []
-        if not satellite_storage.get("pvcBound"):
-            # The recovery block may delete a claim whose volumeName no longer
-            # matches the satellite PV or whose phase is Lost.
-            satellite_keys.append(_ssar_key("delete", "", "persistentvolumeclaims", namespace, name=pvc_name))
-            pv_exists = bool(satellite_storage.get("pvExists", True))
-            spec_matches = bool(satellite_storage.get("pvSpecMatches", True))
-            if not pv_exists:
-                satellite_keys.append(_ssar_key("create", "", "persistentvolumes"))
-            elif not spec_matches:
-                satellite_keys.append(_ssar_key("delete", "", "persistentvolumes", name=pv_name))
-                satellite_keys.append(_ssar_key("create", "", "persistentvolumes"))
-            else:
-                # The bootstrap still applies the PV manifest (annotations) to
-                # an existing matching PV before creating the unbound PVC, so it
-                # needs patch permission even when no claimRef reset is needed.
-                satellite_keys.append(_ssar_key("patch", "", "persistentvolumes", name=pv_name))
-        operations.append(
-            {
-                "id": "deploy.satellite_storage",
-                "step": 4,
-                "title": (
-                    f"Reset and bind Model Cache storage PV/PVC in {namespace}"
-                    if satellite_storage.get("pvNeedsReset")
-                    else f"Bind Model Cache storage PV/PVC in {namespace}"
-                ),
-                "required": not bool(satellite_storage.get("pvcBound")),
-                "keys": satellite_keys,
             }
         )
     return operations
@@ -2691,7 +2537,6 @@ async def _check_multi_target_deployment_permissions(
     request: DeploymentPermissionCheckRequest,
     *,
     runner: Any = None,
-    wait_for_satellite_bind: bool = False,
 ) -> dict[str, Any]:
     """Evaluate batched per-namespace SSAR permissions across multiple targets."""
     from llm_d_lens.cluster import registry as cluster_registry
@@ -2712,6 +2557,7 @@ async def _check_multi_target_deployment_permissions(
         labels = validate_namespace_labels(target.namespace_labels)
         manifest_hints = _parse_manifest_hints(_render_manifest_for_target(target.manifest, namespace))
         uses_storage = bool(target.uses_storage or target.storage_volume_id or manifest_hints["uses_storage"])
+        uses_pvc_resources = bool(target.uses_pvc_resources or manifest_hints["uses_pvc_resources"])
         uses_lws = bool(target.uses_lws or manifest_hints["uses_lws"])
         uses_router = bool(target.uses_router or manifest_hints["uses_router"])
         epp_service_accounts = _resolve_epp_service_accounts(target, manifest_hints, uses_router=uses_router)
@@ -2722,6 +2568,7 @@ async def _check_multi_target_deployment_permissions(
                 "namespace": namespace,
                 "labels": labels,
                 "uses_storage": uses_storage,
+                "uses_pvc_resources": uses_pvc_resources,
                 "uses_lws": uses_lws,
                 "uses_router": uses_router,
                 "epp_service_accounts": epp_service_accounts,
@@ -2739,7 +2586,6 @@ async def _check_multi_target_deployment_permissions(
 
     all_keys: list[tuple[str, ...]] = []
     metrics_reader_cache: list[bool | None] = []
-    bind_deadline = time.monotonic() + SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else None
     for entry in prepared_specs:
         namespace = entry["namespace"]
         target = entry["target"]
@@ -2754,13 +2600,6 @@ async def _check_multi_target_deployment_permissions(
                 "status": "missing",
                 "verified": False,
             }
-        )
-        satellite_storage = await _resolve_satellite_storage(
-            cluster_id,
-            target.storage_volume_id,
-            namespace,
-            runner=active_runner,
-            bind_deadline=bind_deadline,
         )
         epp_coverage = await _epp_coverage_once(epp_coverage_cache, active_runner) if entry["uses_router"] else None
         metrics_reader_available = (
@@ -2778,19 +2617,18 @@ async def _check_multi_target_deployment_permissions(
             namespace=namespace,
             namespace_labels=entry["labels"],
             uses_storage=entry["uses_storage"],
+            uses_pvc_resources=entry["uses_pvc_resources"],
             uses_router=entry["uses_router"],
             uses_lws=entry["uses_lws"],
             namespace_exists=ns_exists,
             marker=marker,
             epp_service_accounts=entry["epp_service_accounts"],
-            satellite_storage=satellite_storage,
             epp_coverage=epp_coverage,
             deployment_name=target.deployment_name,
             cluster_scoped_objects=entry["cluster_scoped_objects"],
         )
         entry["ns_exists"] = ns_exists
         entry["marker"] = marker
-        entry["satellite_storage"] = satellite_storage
         entry["op_specs"] = op_specs
         for spec in op_specs:
             all_keys.extend(spec["keys"])
@@ -2825,11 +2663,11 @@ async def _check_multi_target_deployment_permissions(
                 "preparedRequestId": target.prepared_request_id,
                 "storageVolumeId": target.storage_volume_id,
                 "usesStorage": entry["uses_storage"],
+                "usesPvcResources": entry["uses_pvc_resources"],
                 "usesLws": entry["uses_lws"],
                 "usesRouter": entry["uses_router"],
                 "eppServiceAccounts": entry["epp_service_accounts"],
                 "namespaceLabels": entry["labels"],
-                "satelliteStorage": entry["satellite_storage"],
                 "sufficient": t_sufficient,
                 "status": "sufficient" if t_sufficient else "admin_required",
                 "namespaceExists": entry["ns_exists"],
@@ -2894,9 +2732,9 @@ async def _check_multi_target_deployment_permissions(
         "marker": marker_summary,
         "eppServiceAccounts": target_reports[0]["eppServiceAccounts"],
         "usesStorage": any(item["usesStorage"] for item in target_reports),
+        "usesPvcResources": any(item["usesPvcResources"] for item in target_reports),
         "usesLws": any(item["usesLws"] for item in target_reports),
         "usesRouter": any(item["usesRouter"] for item in target_reports),
-        "satelliteStorage": target_reports[0]["satelliteStorage"],
         "targets": target_reports,
         "checkedAt": datetime.now(UTC).isoformat(),
     }
@@ -2906,13 +2744,10 @@ async def check_deployment_permissions(
     request: DeploymentPermissionCheckRequest,
     *,
     runner: Any = None,
-    wait_for_satellite_bind: bool = False,
 ) -> dict[str, Any]:
     """Evaluate per-namespace SSAR permissions for one or more deployment targets."""
     if request.targets:
-        return await _check_multi_target_deployment_permissions(
-            request, runner=runner, wait_for_satellite_bind=wait_for_satellite_bind
-        )
+        return await _check_multi_target_deployment_permissions(request, runner=runner)
 
     from llm_d_lens.cluster import registry as cluster_registry
     from llm_d_lens.cluster.egress import EgressBlockedError, validate_stored_cluster_egress
@@ -2929,6 +2764,7 @@ async def check_deployment_permissions(
     labels = validate_namespace_labels(request.namespace_labels)
     manifest_hints = _parse_manifest_hints(_render_manifest_for_target(request.manifest, namespace))
     uses_storage = bool(request.uses_storage or request.storage_volume_id or manifest_hints["uses_storage"])
+    uses_pvc_resources = bool(request.uses_pvc_resources or manifest_hints["uses_pvc_resources"])
     uses_lws = bool(request.uses_lws or manifest_hints["uses_lws"])
     uses_router = bool(request.uses_router or manifest_hints["uses_router"])
     epp_service_accounts = _resolve_epp_service_accounts(request, manifest_hints, uses_router=uses_router)
@@ -2951,13 +2787,6 @@ async def check_deployment_permissions(
             "verified": False,
         }
     )
-    satellite_storage = await _resolve_satellite_storage(
-        cluster_id,
-        request.storage_volume_id,
-        namespace,
-        runner=active_runner,
-        wait_for_bind_seconds=SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else 0.0,
-    )
     epp_coverage = await epp_auth_delegator_coverage(active_runner) if uses_router else None
     metrics_reader_available = await _metrics_reader_available(active_runner) if uses_router else None
     cluster_scoped_objects = _resolve_cluster_scoped_objects(
@@ -2972,12 +2801,12 @@ async def check_deployment_permissions(
         namespace=namespace,
         namespace_labels=labels,
         uses_storage=uses_storage,
+        uses_pvc_resources=uses_pvc_resources,
         uses_router=uses_router,
         uses_lws=uses_lws,
         namespace_exists=ns_exists,
         marker=marker,
         epp_service_accounts=epp_service_accounts,
-        satellite_storage=satellite_storage,
         epp_coverage=epp_coverage,
         deployment_name=request.deployment_name,
         cluster_scoped_objects=cluster_scoped_objects,
@@ -3025,10 +2854,11 @@ async def check_deployment_permissions(
         "marker": marker,
         "clusterScopedObjects": cluster_scoped_objects,
         "eppServiceAccounts": epp_service_accounts,
+        "storageVolumeId": request.storage_volume_id,
         "usesStorage": uses_storage,
+        "usesPvcResources": uses_pvc_resources,
         "usesLws": uses_lws,
         "usesRouter": uses_router,
-        "satelliteStorage": satellite_storage,
         "checkedAt": datetime.now(UTC).isoformat(),
     }
 
@@ -3214,7 +3044,7 @@ def _build_target_bootstrap_spec(
     uses_router: bool = True,
     uses_lws: bool = False,
     uses_storage: bool = False,
-    satellite_storage: Mapping[str, Any] | None = None,
+    storage_volume_id: str | None = None,
     prepared_request_id: str | None = None,
     create_namespace: bool = True,
     grant_rbac: bool = True,
@@ -3252,7 +3082,8 @@ def _build_target_bootstrap_spec(
         "usesRouter": uses_router,
         "usesLws": uses_lws,
         "usesStorage": uses_storage,
-        "satelliteVolumeId": (satellite_storage or {}).get("volumeId"),
+        # Legacy canonical field; keep it stable so existing marker digests verify.
+        "satelliteVolumeId": storage_volume_id,
         "preparedRequest": clean_prepared_req,
     }
     cluster_scoped_digest = _cluster_scoped_objects_digest(cluster_scoped_objects)
@@ -3291,13 +3122,6 @@ def _build_target_bootstrap_spec(
         if uses_router and grant_epp
         else None
     )
-    storage_yaml = (
-        yaml_dumps_all([satellite_storage["pvManifest"], satellite_storage["pvcManifest"]], sort_keys=False)
-        if satellite_storage is not None
-        and satellite_storage.get("pvManifest")
-        and satellite_storage.get("pvcManifest")
-        else None
-    )
     cluster_rbac_yaml = (
         yaml_dumps_all([item["manifest"] for item in cluster_scoped_objects], sort_keys=False)
         if grant_cluster_rbac and cluster_scoped_objects
@@ -3313,169 +3137,12 @@ def _build_target_bootstrap_spec(
         "previousLabels": validate_namespace_labels(previous_labels),
         "preparedRequestId": clean_prepared_req,
         "usesRouter": uses_router,
-        "satelliteStorage": satellite_storage,
         "nsYaml": ns_yaml if create_namespace else None,
         "rbacYaml": rbac_yaml if grant_rbac else None,
         "eppYaml": epp_yaml,
         "clusterRbacYaml": cluster_rbac_yaml,
         "clusterRbac": cluster_rbac_state,
-        "storageYaml": storage_yaml,
-        "storageReconcile": _satellite_storage_bash(satellite_storage) if satellite_storage is not None else [],
     }
-
-
-def _satellite_storage_bash(satellite_storage: Mapping[str, Any]) -> list[str]:
-    """Bash that resets a Released satellite PV / recreates a mismatched Lens-owned one.
-
-    ``kubectl apply`` alone is a no-op on a Released PV, so a reused pool
-    namespace would keep a Pending PVC forever. The block is deliberately
-    conservative: it only modifies a PV carrying this volume's Lens label.
-    """
-    pv = satellite_storage.get("pvManifest") or {}
-    pvc = satellite_storage.get("pvcManifest") or {}
-    pv_name = str((pv.get("metadata") or {}).get("name") or "")
-    pvc_name = str((pvc.get("metadata") or {}).get("name") or "")
-    volume_id = str(
-        satellite_storage.get("volumeId")
-        or ((pv.get("metadata") or {}).get("labels") or {}).get("prism.ai/storage-volume-id")
-        or ""
-    )
-    accepted_owner_ids = sorted(
-        {
-            item
-            for item in (
-                {str(raw) for raw in (satellite_storage.get("acceptedOwnerIds") or ())}
-                | ({volume_id} if volume_id else set())
-            )
-            if item and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item)
-        }
-    )
-    if not pv_name or not pvc_name:
-        return []
-    spec = pv.get("spec") or {}
-    from llm_d_lens.storage.service import _canonical_quantity, storage_source_guard_bash  # noqa: PLC0415
-
-    capacity = _canonical_quantity(str((spec.get("capacity") or {}).get("storage") or ""))
-    if "nfs" in spec:
-        expected_source = {
-            "prism.ai/storage-source-kind": "nfs",
-            "prism.ai/storage-source-nfs-server": str((spec.get("nfs") or {}).get("server") or ""),
-            "prism.ai/storage-source-nfs-path": str((spec.get("nfs") or {}).get("path") or ""),
-        }
-    else:
-        expected_source = {
-            "prism.ai/storage-source-kind": "local-disk",
-            "prism.ai/storage-source-host-path": str((spec.get("hostPath") or {}).get("path") or ""),
-        }
-    home_pvc_name = str(satellite_storage.get("homePvcName") or pvc_name)
-    home_pvc_namespace = str(satellite_storage.get("homePvcNamespace") or "")
-    guard = storage_source_guard_bash(
-        expected_source,
-        home_pvc_name=home_pvc_name,
-        home_pvc_namespace=home_pvc_namespace,
-        annotate=True,
-    )
-    lines = [
-        *guard,
-        f"PV_NAME={shlex.quote(pv_name)}",
-        f"PVC_NAME={shlex.quote(pvc_name)}",
-        f"STORAGE_VOLUME_ID={shlex.quote(volume_id)}",
-        f"ACCEPTED_STORAGE_VOLUME_IDS={shlex.quote(' '.join(accepted_owner_ids))}",
-        'PVC_EXISTS="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" --ignore-not-found=true -o name)"',
-        'if [ -n "$PVC_EXISTS" ]; then',
-        '  PVC_OWNER="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" '
-        "-o jsonpath='{.metadata.labels.prism\\.ai/storage-volume-id}')\"",
-        "  PVC_ACCEPTED=false",
-        '  for accepted in $ACCEPTED_STORAGE_VOLUME_IDS; do [ "$PVC_OWNER" = "$accepted" ] && PVC_ACCEPTED=true; done',
-        '  if [ "$PVC_ACCEPTED" != true ]; then',
-        (
-            '    echo "Refusing to delete PersistentVolumeClaim $PVC_NAME: it is not owned by Lens storage volume '
-            '$STORAGE_VOLUME_ID." >&2'
-        ),
-        "    exit 1",
-        "  fi",
-        "fi",
-        'PV_EXISTS="$(kubectl get pv "$PV_NAME" --ignore-not-found=true -o name)"',
-        'if [ -n "$PV_EXISTS" ]; then',
-        '  OWNER="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.metadata.labels.prism\\.ai/storage-volume-id}\')"',
-        "  OWNER_ACCEPTED=false",
-        '  for accepted in $ACCEPTED_STORAGE_VOLUME_IDS; do [ "$OWNER" = "$accepted" ] && OWNER_ACCEPTED=true; done',
-        '  if [ "$OWNER_ACCEPTED" != true ]; then',
-        (
-            '    echo "Refusing to modify PersistentVolume $PV_NAME: it is not owned by Lens storage volume '
-            '$STORAGE_VOLUME_ID." >&2'
-        ),
-        "    exit 1",
-        "  fi",
-        '  PV_CAPACITY="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.capacity.storage}\')"',
-        '  PV_ACCESS="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.accessModes[0]}\')"',
-        '  PV_CLASS="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.storageClassName}\')"',
-        '  PV_RECLAIM="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.persistentVolumeReclaimPolicy}\')"',
-    ]
-    if "nfs" in spec:
-        lines.extend(
-            [
-                '  PV_SERVER="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.nfs.server}\')"',
-                '  PV_PATH="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.nfs.path}\')"',
-                (
-                    '  SOURCE_MATCH=0; [ "$PV_SERVER" = '
-                    + shlex.quote(str(spec["nfs"].get("server") or ""))
-                    + ' ] && [ "$PV_PATH" = '
-                    + shlex.quote(str(spec["nfs"].get("path") or ""))
-                    + " ] && SOURCE_MATCH=1"
-                ),
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                '  PV_PATH="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.hostPath.path}\')"',
-                (
-                    '  SOURCE_MATCH=0; [ "$PV_PATH" = '
-                    + shlex.quote(str((spec.get("hostPath") or {}).get("path") or ""))
-                    + " ] && SOURCE_MATCH=1"
-                ),
-            ]
-        )
-    lines.extend(
-        [
-            (
-                '  if [ "$PV_CAPACITY" != '
-                + shlex.quote(capacity)
-                + ' ] || [ "$PV_ACCESS" != "ReadWriteMany" ] || [ "$PV_CLASS" != "" ] '
-                '|| [ "$PV_RECLAIM" != "Retain" ] || [ "$SOURCE_MATCH" != "1" ]; then'
-            ),
-            "    # Spec changed: delete only this Lens-owned satellite and let the apply below recreate it.",
-            '    kubectl delete pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" --ignore-not-found=true',
-            '    kubectl delete pv "$PV_NAME" --ignore-not-found=true',
-            "  else",
-            '    PV_PHASE="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.status.phase}\')"',
-            (
-                '    PVC_UID="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" '
-                "--ignore-not-found=true -o jsonpath='{.metadata.uid}')\""
-            ),
-            '    CLAIM_UID="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.claimRef.uid}\')"',
-            '    if [ "$PV_PHASE" = "Released" ] || { [ -n "$CLAIM_UID" ] && [ "$CLAIM_UID" != "$PVC_UID" ]; }; then',
-            "      # Clear the stale claimRef UID; the apply below re-adds the desired name/namespace.",
-            '      kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'',
-            "    fi",
-            "  fi",
-            "fi",
-            (
-                'PVC_VOLUME="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" '
-                "--ignore-not-found=true -o jsonpath='{.spec.volumeName}')\""
-            ),
-            (
-                'PVC_PHASE="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" '
-                "--ignore-not-found=true -o jsonpath='{.status.phase}')\""
-            ),
-            'if { [ -n "$PVC_VOLUME" ] && [ "$PVC_VOLUME" != "$PV_NAME" ]; } || [ "$PVC_PHASE" = "Lost" ]; then',
-            '  kubectl delete pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE" --ignore-not-found=true',
-            "fi",
-            "",
-        ]
-    )
-    return lines
 
 
 def _append_target_bootstrap_commands(
@@ -3489,7 +3156,6 @@ def _append_target_bootstrap_commands(
     validated_sas = spec["validatedSas"]
     clean_prepared_req = spec["preparedRequestId"]
     uses_router = bool(spec["usesRouter"])
-    satellite_storage = spec["satelliteStorage"]
 
     lines.extend(
         [
@@ -3503,7 +3169,6 @@ def _append_target_bootstrap_commands(
             f"EPP_SUBJECT_SCOPE={shlex.quote('namespace_serviceaccounts' if uses_router else 'none')}",
             f"EPP_SERVICE_ACCOUNTS={shlex.quote(','.join(validated_sas))}",
             f"CLUSTER_RBAC={shlex.quote(str(spec.get('clusterRbac') or 'not_required'))}",
-            f"SATELLITE_STORAGE={shlex.quote('applied' if satellite_storage else 'not_required')}",
             f"PREPARED_REQUEST={shlex.quote(clean_prepared_req)}",
             "",
         ]
@@ -3561,19 +3226,6 @@ def _append_target_bootstrap_commands(
             ]
         )
 
-    if spec["storageYaml"] is not None:
-        storage_delim = _unique_heredoc_delimiter(f"LENS_STORAGE{delim_suffix}_EOF", spec["storageYaml"])
-        lines.extend(
-            [
-                "# Step 4: Reset/reuse the satellite PV and bind the Model Cache PVC in the deployment namespace",
-                *spec.get("storageReconcile", []),
-                f"kubectl apply -f - <<'{storage_delim}'",
-                spec["storageYaml"].rstrip("\n"),
-                storage_delim,
-                "",
-            ]
-        )
-
     lines.extend(
         [
             "# Step 5: Record non-secret completion marker ConfigMap in the deployment namespace",
@@ -3592,7 +3244,6 @@ def _append_target_bootstrap_commands(
             '  --from-literal="eppSubjectScope=$EPP_SUBJECT_SCOPE" \\',
             '  --from-literal="eppServiceAccounts=$EPP_SERVICE_ACCOUNTS" \\',
             '  --from-literal="clusterRbac=$CLUSTER_RBAC" \\',
-            '  --from-literal="satelliteStorage=$SATELLITE_STORAGE" \\',
             '  --from-literal="preparedRequest=$PREPARED_REQUEST" \\',
             '  --from-literal="status=completed" \\',
             '  --from-literal="completedAt=$COMPLETED_AT" \\',
@@ -3634,7 +3285,7 @@ def render_deployment_bootstrap_script(
     uses_router: bool = True,
     uses_lws: bool = False,
     uses_storage: bool = False,
-    satellite_storage: Mapping[str, Any] | None = None,
+    storage_volume_id: str | None = None,
     prepared_request_id: str | None = None,
     admin_operations: Sequence[str] = (),
     warnings: Sequence[str] = (),
@@ -3656,7 +3307,7 @@ def render_deployment_bootstrap_script(
         uses_router=uses_router,
         uses_lws=uses_lws,
         uses_storage=uses_storage,
-        satellite_storage=satellite_storage,
+        storage_volume_id=storage_volume_id,
         prepared_request_id=prepared_request_id,
         cluster_scoped_objects=cluster_scoped_objects,
         previous_cluster_rbac=previous_cluster_rbac,
@@ -3805,7 +3456,7 @@ def _render_multi_target_bootstrap_script(
             uses_router=bool(t_report.get("usesRouter")),
             uses_lws=bool(t_report.get("usesLws")),
             uses_storage=bool(t_report.get("usesStorage")),
-            satellite_storage=t_report.get("satelliteStorage"),
+            storage_volume_id=t_report.get("storageVolumeId"),
             prepared_request_id=prepared_req,
             cluster_scoped_objects=t_report.get("clusterScopedObjects") or (),
             previous_cluster_rbac=(t_report.get("marker") or {}).get("clusterRbac"),
@@ -3989,7 +3640,7 @@ async def generate_deployment_bootstrap_script(
         uses_router=bool(report.get("usesRouter")),
         uses_lws=bool(report.get("usesLws")),
         uses_storage=bool(report.get("usesStorage")),
-        satellite_storage=report.get("satelliteStorage"),
+        storage_volume_id=report.get("storageVolumeId"),
         prepared_request_id=prepared_req,
         admin_operations=[item["id"] for item in report["adminOperations"]],
         warnings=report["warnings"],
@@ -4199,20 +3850,7 @@ def _evaluate_bootstrap_target_verification(
     elif marker.get("status") == "unconfirmed":
         marker_ok = bool(t_report["sufficient"])
 
-    satellite = t_report.get("satelliteStorage") or {}
-    satellite_ready = not satellite.get("volumeId") or bool(satellite.get("pvcBound"))
-    if satellite.get("volumeId") and not satellite_ready:
-        reason = str(satellite.get("reason") or "").strip()
-        if _satellite_pvc_binding_pending(satellite):
-            detail = reason or f"Satellite PVC {satellite.get('pvcName')} in {namespace} is still binding."
-            extra_warnings.append(f"{detail} Re-check in a few seconds.")
-        else:
-            if not reason:
-                reason = f"Satellite PVC {satellite.get('pvcName')} in {namespace} is not Bound."
-            extra_warnings.append(
-                f"{reason} Re-run the Orchestration administrator bootstrap script to reset and bind it."
-            )
-    verified = bool(t_report["sufficient"]) and marker_ok and not stale_marker and satellite_ready
+    verified = bool(t_report["sufficient"]) and marker_ok and not stale_marker
     if verified:
         status = "verified"
     elif stale_marker:
@@ -4239,7 +3877,7 @@ async def _verify_multi_target_deployment_bootstrap(
             t_expected = top_expected
         expected_by_idx.append(t_expected)
 
-    report = await check_deployment_permissions(request, runner=runner, wait_for_satellite_bind=True)
+    report = await check_deployment_permissions(request, runner=runner)
     target_reports = list(report.get("targets") or ())
     targets_by_key = {t.key.strip(): t for t in targets}
     dep_name_counts = Counter(
@@ -4285,7 +3923,6 @@ async def _verify_multi_target_deployment_bootstrap(
                 "marker": t_marker,
                 "remainingOperations": list(t_report["adminOperations"]),
                 "missing": list(t_report["missing"]),
-                "satelliteStorage": t_report.get("satelliteStorage"),
                 "preparedPlanId": t_report.get("preparedPlanId"),
                 "deploymentName": t_report.get("deploymentName"),
                 "providerRef": t_report.get("providerRef"),
@@ -4380,7 +4017,7 @@ async def verify_deployment_bootstrap(
     _single_line_text(request.cluster_id, "cluster_id")
     cleaned_expected = _validate_expected_digest(request.expected_digest)
 
-    report = await check_deployment_permissions(request, runner=runner, wait_for_satellite_bind=True)
+    report = await check_deployment_permissions(request, runner=runner)
     remaining = list(report["adminOperations"])
     verified, status, marker, extra_warnings = _evaluate_bootstrap_target_verification(
         report,
@@ -4417,6 +4054,5 @@ async def verify_deployment_bootstrap(
         "remainingOperations": remaining,
         "missing": report["missing"],
         "warnings": warnings,
-        "satelliteStorage": report.get("satelliteStorage"),
         "message": message,
     }

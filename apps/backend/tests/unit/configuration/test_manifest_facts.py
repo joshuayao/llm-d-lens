@@ -408,6 +408,155 @@ def test_explicit_pvc_takes_precedence_over_storage_mount_path_metadata():
     validate_manifest_facts(content, manifest)
 
 
+def test_inline_nfs_storage_is_valid_for_auto_cache_and_ignores_stale_claim():
+    deployment = _deployment(
+        volumes=[{"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/export/models"}}],
+        mounts=[{"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}],
+    )
+    manifest = _manifest(deployment)
+    content = _content(manifest)
+    content["runtime"].update(
+        modelSource="auto-cache",
+        storageVolumeId="storage-abc123",
+        modelPvcClaimName="stale-claim",
+        pvcName="other-stale-claim",
+    )
+
+    validate_manifest_facts(content, manifest)
+
+
+def test_inline_host_path_storage_matches_explicit_shared_path():
+    deployment = _deployment(
+        args=["/model-cache", "--tensor-parallel-size=2", "--max-model-len=8192"],
+        volumes=[{"name": "model-cache", "hostPath": {"path": "/srv/models/example", "type": "DirectoryOrCreate"}}],
+        mounts=[{"name": "model-cache", "mountPath": "/model-cache", "readOnly": True}],
+    )
+    manifest = _manifest(deployment)
+    content = _content(manifest)
+    content["runtime"].update(
+        modelSource="shared-path",
+        mountPath="/srv/models/example",
+        storageVolumeId="storage-abc123",
+        modelPvcClaimName="stale-claim",
+    )
+    content["customParameters"] = []
+    content["decode"].pop("maxNumSeqs")
+
+    validate_manifest_facts(content, manifest)
+
+
+@pytest.mark.parametrize(
+    "volume",
+    [
+        {"name": "model-cache", "nfs": {"server": "", "path": "/export/models"}},
+        {"name": "model-cache", "nfs": {"server": "nfs.example.com"}},
+        {"name": "model-cache", "hostPath": {}},
+    ],
+)
+def test_inline_storage_requires_complete_source_fields(volume):
+    deployment = _deployment(
+        volumes=[volume],
+        mounts=[{"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}],
+    )
+    manifest = _manifest(deployment)
+    content = _content(manifest)
+    content["runtime"].update(modelSource="auto-cache", storageVolumeId="storage-abc123")
+
+    with pytest.raises(ValueError, match="storage"):
+        validate_manifest_facts(content, manifest)
+
+
+def test_auto_cache_inline_storage_must_be_writable():
+    deployment = _deployment(
+        volumes=[{"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/export/models"}}],
+        mounts=[{"name": "model-cache", "mountPath": "/model-cache", "readOnly": True}],
+    )
+    manifest = _manifest(deployment)
+    content = _content(manifest)
+    content["runtime"].update(modelSource="auto-cache", storageVolumeId="storage-abc123")
+
+    with pytest.raises(ValueError, match="writable"):
+        validate_manifest_facts(content, manifest)
+
+
+def test_storage_volume_id_only_rejects_legacy_pvc_backing():
+    deployment = _deployment(
+        volumes=[{"name": "model-cache", "persistentVolumeClaim": {"claimName": "prism-storage-abc"}}],
+        mounts=[{"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}],
+    )
+    manifest = _manifest(deployment)
+    content = _content(manifest)
+    content["runtime"].update(modelSource="auto-cache", storageVolumeId="storage-abc123")
+
+    with pytest.raises(ValueError, match="inline hostPath or NFS"):
+        validate_manifest_facts(content, manifest)
+
+
+def test_render_and_save_ignore_legacy_runtime_claim_with_inline_source(monkeypatch, tmp_path):
+    from llm_d_lens.configuration.models import RenderRequest
+
+    deployment = _deployment(
+        image="model:v1",
+        volumes=[{"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/export/models"}}],
+        mounts=[{"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}],
+    )
+    manifest = _manifest(deployment)
+    monkeypatch.setattr(
+        service,
+        "require_active_session",
+        lambda _: SimpleNamespace(id="00000000-0000-0000-0000-000000000001", server_id="cluster"),
+    )
+    monkeypatch.setattr(service, "CONFIGURATION_OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(service, "CONFIGURATION_ARTIFACT_DIR", tmp_path / ".artifacts")
+    request = RenderRequest.model_validate(
+        {
+            "candidate_config": {
+                "type": "baseline",
+                "candidate_source": {"name": "manual"},
+                "target": {"model": "example/model"},
+                "serving": {"replicas": 2, "tensor_parallel_size": 2},
+                "runtime": {
+                    "image": "model:v1",
+                    "imageMode": "use-upstream-image",
+                    "modelServer": "vllm",
+                    "modelSource": "auto-cache",
+                    "storageVolumeId": "storage-abc123",
+                    "modelPvcClaimName": "stale-claim",
+                },
+            },
+            "render": {
+                "format": "manifest",
+                "guide_ref": "optimized-baseline",
+                "template_ref": "guides/optimized-baseline/manifest.yaml",
+                "guide_source": {
+                    "repository": "llm-d/llm-d",
+                    "requestedRef": "main",
+                    "commit": "a" * 40,
+                    "guide": "optimized-baseline",
+                    "accelerator": "xpu",
+                    "modelServer": "vllm",
+                    "variant": ".",
+                    "files": ["guides/optimized-baseline/manifest.yaml"],
+                },
+                "rendered_manifest": manifest,
+                "cluster_ref": {
+                    "id": "cluster",
+                    "name": "cluster",
+                    "session_id": "00000000-0000-0000-0000-000000000001",
+                    "connection": "managed-kubeconfig",
+                },
+                "deployment": {
+                    "readinessDeployments": ["guide-decode"],
+                    "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+                },
+            },
+        }
+    )
+    rendered = service.render_configuration(request)
+    saved = service.save_configuration(SaveRequest(deployable_configuration=rendered.deployable_configuration))
+    assert saved.artifact.deployable_configuration.content["runtime"]["modelSource"] == "auto-cache"
+
+
 def test_precise_kv_topic_must_use_configuration_model():
     deployment = _deployment(
         args=[

@@ -2567,19 +2567,6 @@ async def execute_lens_operation(
             # pool status; creation does not fail because an administrator still
             # has to authorize some namespaces.
             logger.info("Deployment namespace pool for %s needs an administrator script", cluster_id)
-    elif action == "storage-satellites":
-        # Permission-driven operation: Lens applies it directly when the
-        # kubeconfig may; otherwise the same operation is rendered into the
-        # Orchestration administrator script.
-        await _execute_operation_apply(
-            cluster_id,
-            operation,
-            runner=active_runner,
-            secret_values={},
-        )
-        from llm_d_lens.storage.service import invalidate_satellite_readiness_cache  # noqa: PLC0415
-
-        invalidate_satellite_readiness_cache(cluster_id)
     elif action is None and getattr(operation, "lens_fallback", False):
         # Permission-driven fallback without a dedicated handler, for example
         # gateway.authz: apply the operation's own manifests through the shared

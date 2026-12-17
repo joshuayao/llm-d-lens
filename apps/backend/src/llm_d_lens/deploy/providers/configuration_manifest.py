@@ -55,7 +55,6 @@ from llm_d_lens.infrastructure.artifacts.manifests import (
 )
 from llm_d_lens.infrastructure.artifacts.store import register_artifacts
 from llm_d_lens.monitoring.kv_trace.manifest import instrument_manifest
-from llm_d_lens.storage.service import ensure_mount_in_namespace, get_ready_volume
 
 logger = logging.getLogger(__name__)
 
@@ -576,6 +575,131 @@ def _manifest_baseline_endpoint(manifest_text: str, namespace: str, primary_serv
     return max(candidates, key=lambda item: item[0])[1]
 
 
+MODEL_CACHE_PATH = "/model-cache"
+INLINE_MOUNT_CONTRACT_KEY = "inlineMount"
+
+
+async def _resolve_inline_storage_mount(
+    runtime: Mapping[str, Any] | None, *, cluster_id: str | None
+) -> dict[str, Any] | None:
+    if not isinstance(runtime, Mapping):
+        return None
+    volume_id = runtime.get("storageVolumeId")
+    if not isinstance(volume_id, str) or not volume_id.strip():
+        return None
+    from llm_d_lens.deploy.providers.storage_mount import resolve_mount
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.storage.service import StorageVolumeProvisionError
+
+    try:
+        mount = await resolve_mount(dict(runtime), cluster_id=cluster_id)
+    except ClusterInventoryAuthError:
+        raise
+    except (ValueError, StorageVolumeProvisionError) as error:
+        raise ValueError(
+            f"Model Cache storage volume {volume_id!r} cannot be mounted inline ({error}); "
+            "regenerate this Configuration."
+        ) from error
+    source = mount.get("volume_source") if isinstance(mount, dict) else None
+    if not isinstance(source, dict) or not (
+        isinstance(source.get("hostPath"), dict) or isinstance(source.get("nfs"), dict)
+    ):
+        raise ValueError(
+            f"Model Cache storage volume {volume_id!r} has no inline hostPath or NFS source; "
+            "regenerate this Configuration."
+        )
+    return mount
+
+
+def _model_cache_volumes(
+    documents: Sequence[dict[str, Any]], *, required: bool = False
+) -> list[tuple[str, dict[str, Any]]]:
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for workload in workload_roles([document for document in documents if isinstance(document, dict)]):
+        name = str(workload.get("name") or "<unnamed>")
+        pod = workload["pod"]
+        containers = pod.get("containers")
+        if not isinstance(containers, list):
+            if required:
+                raise ValueError(f"model server {name} storage is ambiguous; regenerate this Configuration")
+            continue
+        volumes = pod.get("volumes") or []
+        if not isinstance(volumes, list):
+            raise ValueError(f"model server {name} storage is ambiguous; regenerate this Configuration")
+        for container in containers:
+            if not isinstance(container, dict) or container.get("name") != "modelserver":
+                continue
+            mounts = container.get("volumeMounts") or []
+            if not isinstance(mounts, list):
+                raise ValueError(f"model server {name} storage is ambiguous; regenerate this Configuration")
+            model_mounts = [
+                mount for mount in mounts if isinstance(mount, dict) and mount.get("mountPath") == MODEL_CACHE_PATH
+            ]
+            if not model_mounts:
+                if required:
+                    raise ValueError(
+                        f"model server {name} must mount exactly one volume at {MODEL_CACHE_PATH}; "
+                        "regenerate this Configuration"
+                    )
+                continue
+            if len(model_mounts) != 1 or not isinstance(model_mounts[0].get("name"), str):
+                raise ValueError(
+                    f"model server {name} storage must mount exactly one volume at {MODEL_CACHE_PATH}; "
+                    "regenerate this Configuration"
+                )
+            mount_name = model_mounts[0]["name"]
+            backing = [volume for volume in volumes if isinstance(volume, dict) and volume.get("name") == mount_name]
+            if len(backing) != 1:
+                if not required and not backing:
+                    continue
+                raise ValueError(
+                    f"model server {name} storage volume is absent or ambiguous; regenerate this Configuration"
+                )
+            entries.append((name, backing[0]))
+    return entries
+
+
+def _manifest_needs_inline_rewrite(manifest: str) -> bool:
+    documents = [document for document in yaml.safe_load_all(manifest) if isinstance(document, dict)]
+    return any(volume.get("persistentVolumeClaim") is not None for _name, volume in _model_cache_volumes(documents))
+
+
+def _rewrite_model_cache_volumes(documents: list[dict[str, Any]], mount: Mapping[str, Any]) -> bool:
+    source = mount.get("volume_source")
+    if not isinstance(source, dict) or not (
+        isinstance(source.get("hostPath"), dict) or isinstance(source.get("nfs"), dict)
+    ):
+        raise ValueError("Model Cache storage has no inline hostPath or NFS source; regenerate this Configuration.")
+    changed = False
+    for name, volume in _model_cache_volumes(documents, required=True):
+        if set(volume) - {"name", "hostPath", "nfs", "persistentVolumeClaim"}:
+            raise ValueError(
+                f"model server {name} {MODEL_CACHE_PATH} volume has unsupported backing; regenerate this Configuration"
+            )
+        before = {
+            key: copy.deepcopy(volume[key]) for key in ("hostPath", "nfs", "persistentVolumeClaim") if key in volume
+        }
+        for key in ("persistentVolumeClaim", "hostPath", "nfs"):
+            volume.pop(key, None)
+        volume.update(copy.deepcopy(source))
+        after = {key: copy.deepcopy(volume.get(key)) for key in source}
+        if before != after:
+            changed = True
+    return changed
+
+
+async def ensure_reviewed_inline_storage(
+    manifest: str, runtime: Mapping[str, Any] | None, *, cluster_id: str | None
+) -> None:
+    """Reject execution when the live inline storage source differs from the reviewed manifest."""
+    mount = await _resolve_inline_storage_mount(runtime, cluster_id=cluster_id)
+    if mount is None:
+        return
+    documents = [document for document in yaml.safe_load_all(manifest) if isinstance(document, dict)]
+    if _rewrite_model_cache_volumes(documents, mount):
+        raise ValueError("Storage source changed after plan review; prepare a new plan")
+
+
 class ConfigurationManifestAdapter:
     """Use Configuration's manifest when present, otherwise retain legacy behavior."""
 
@@ -635,6 +759,35 @@ class ConfigurationManifestAdapter:
                 overrides, definition.guide_id
             )
             deployment_contract = dict(deployment)
+            runtime = overrides.get("runtime") if isinstance(overrides.get("runtime"), Mapping) else {}
+            storage_volume_id = runtime.get("storageVolumeId")
+            if isinstance(storage_volume_id, str) and storage_volume_id.strip():
+                cluster_ref = (overrides.get("officialGuide") or {}).get("cluster")
+                cluster_id = overrides.get("_cluster_id") or (
+                    cluster_ref.get("id") if isinstance(cluster_ref, Mapping) else None
+                )
+                mount = await _resolve_inline_storage_mount(runtime, cluster_id=str(cluster_id) if cluster_id else None)
+                documents = [document for document in yaml.safe_load_all(manifest) if isinstance(document, dict)]
+                _model_cache_volumes(documents, required=True)
+                if _rewrite_model_cache_volumes(documents, mount):
+                    manifest = yaml_dumps_all(documents, sort_keys=False)
+                    official_value = overrides.get("officialGuide")
+                    official = official_value if isinstance(official_value, dict) else {}
+                    derived = {
+                        **overrides,
+                        "officialGuide": {
+                            **official,
+                            "renderedManifest": manifest,
+                            "manifestChecksum": text_checksum(manifest),
+                        },
+                    }
+                    validate_configuration_manifest_content(derived, definition.guide_id)
+                deployment_contract[INLINE_MOUNT_CONTRACT_KEY] = True
+            elif _manifest_needs_inline_rewrite(manifest):
+                raise ValueError(
+                    "Configuration mounts /model-cache through a legacy PersistentVolumeClaim without a "
+                    "resolvable storage volume; regenerate this Configuration."
+                )
             if definition.guide_id == "source-composition":
                 reviewed = manifest
                 if overrides.get("_placement") is not None:
@@ -1023,15 +1176,122 @@ class ConfigurationManifestAdapter:
 
             await ensure_namespace_accessible(self._runner, namespace)
 
+    async def _materialize_inline_storage_artifact(
+        self, artifact: GuideDeploymentArtifact, execution_context: dict[str, Any]
+    ) -> GuideDeploymentArtifact:
+        runtime = execution_context.get("runtime")
+        runtime = runtime if isinstance(runtime, Mapping) else {}
+        provenance = execution_context.get("provenance")
+        reviewed_plan = isinstance(provenance, Mapping) and bool(provenance.get("_prepared_plan_id"))
+        storage_volume_id = runtime.get("storageVolumeId")
+        has_storage_volume = isinstance(storage_volume_id, str) and bool(storage_volume_id.strip())
+        if not artifact.manifest_ref:
+            if has_storage_volume:
+                raise ValueError(
+                    "Model Cache storage requires a rendered Kubernetes manifest file; regenerate this Configuration."
+                )
+            return artifact
+        reference = Path(artifact.manifest_ref)
+        if reference.is_dir():
+            manifest_path = reference / "manifest.yaml"
+            if not manifest_path.is_file():
+                if has_storage_volume:
+                    raise ValueError(
+                        "Legacy Kustomize directory deployment artifacts cannot inline Model Cache storage; "
+                        "regenerate this Configuration or re-prepare this deployment."
+                    )
+                return artifact
+            original = manifest_path.read_text(encoding="utf-8")
+            if _manifest_needs_inline_rewrite(original):
+                raise ValueError(
+                    "Legacy Kustomize directory deployment artifacts cannot rewrite /model-cache storage inline; "
+                    "regenerate this Configuration or re-prepare this deployment."
+                )
+            if has_storage_volume:
+                mount = await _resolve_inline_storage_mount(
+                    runtime, cluster_id=self._cluster_id_from_context(execution_context)
+                )
+                documents = [document for document in yaml.safe_load_all(original) if isinstance(document, dict)]
+                if _rewrite_model_cache_volumes(documents, mount):
+                    if reviewed_plan:
+                        raise ValueError("Storage source changed after plan review; prepare a new plan")
+                    raise ValueError(
+                        "Legacy Kustomize directory deployment artifacts cannot rewrite /model-cache storage inline; "
+                        "regenerate this Configuration or re-prepare this deployment."
+                    )
+            return artifact
+        if not reference.is_file():
+            if has_storage_volume:
+                raise ValueError(
+                    "Model Cache storage requires a rendered Kubernetes manifest file; regenerate this Configuration."
+                )
+            return artifact
+        original = reference.read_text(encoding="utf-8")
+        needs_rewrite = _manifest_needs_inline_rewrite(original)
+        if not has_storage_volume and not needs_rewrite:
+            return artifact
+        if not has_storage_volume:
+            raise ValueError(
+                "Deployment manifest mounts /model-cache through a legacy PersistentVolumeClaim without a "
+                "resolvable storage volume; regenerate this Configuration."
+            )
+        mount = await _resolve_inline_storage_mount(
+            runtime, cluster_id=self._cluster_id_from_context(execution_context)
+        )
+        if artifact.manifest_checksum and text_checksum(original) != artifact.manifest_checksum:
+            raise ValueError("Deployment manifest checksum changed before deployment")
+        documents = [document for document in yaml.safe_load_all(original) if isinstance(document, dict)]
+        changed = _rewrite_model_cache_volumes(documents, mount)
+        if not changed:
+            return artifact
+        if reviewed_plan:
+            raise ValueError("Storage source changed after plan review; prepare a new plan")
+        rendered = yaml_dumps_all(documents, sort_keys=False)
+        checksum = text_checksum(rendered)
+        directory = self._output_root / checksum.removeprefix("sha256:")
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "manifest.yaml"
+        if path.is_file() and path.read_text(encoding="utf-8") != rendered:
+            raise ValueError("checksum-addressed deployment manifest drift detected")
+        if not path.is_file():
+            path.write_text(rendered, encoding="utf-8")
+        register_artifacts(
+            directory,
+            owner_type="deployment-manifest",
+            owner_id=checksum.removeprefix("sha256:"),
+            source_version=artifact.source_ref,
+            retention_class="configuration",
+        )
+        return replace(
+            artifact,
+            manifest_ref=str(path),
+            manifest_checksum=checksum,
+            artifact_hash=stable_hash(
+                {
+                    "provider_artifact": artifact.artifact_hash,
+                    "inlineMount": checksum,
+                }
+            ),
+            deployment_contract={
+                **artifact.deployment_contract,
+                INLINE_MOUNT_CONTRACT_KEY: True,
+            },
+        )
+
     async def deploy(
         self, artifact: GuideDeploymentArtifact, execution_context: dict[str, Any], *, namespace_created=False
     ) -> dict[str, Any]:
+        artifact = await self._materialize_inline_storage_artifact(artifact, execution_context)
+
+        def _execution(result: dict[str, Any]) -> dict[str, Any]:
+            return {**result, "_artifact": artifact} if isinstance(result, dict) else result
+
         if not {"readinessDeployments", "endpoint"} <= artifact.deployment_contract.keys():
-            return await self._delegate.deploy(artifact, execution_context)
+            return _execution(await self._delegate.deploy(artifact, execution_context))
         if Path(artifact.manifest_ref or "").is_dir():
             # Legacy Guide adapters may return a Kustomize overlay directory
             # rather than an immutable Configuration manifest file.
-            return await self._delegate.deploy(artifact, execution_context)
+            return _execution(await self._delegate.deploy(artifact, execution_context))
         namespace = self._namespace(execution_context)
         if not namespace_created:
             await self._create_namespace(
@@ -1071,57 +1331,12 @@ class ConfigurationManifestAdapter:
             if callable(getattr(type(self._delegate), "install_published_router", None))
             else None
         )
-        runtime = execution_context.get("runtime") or {}
-        storage_volume_id = str(runtime.get("storageVolumeId") or "")
-        cluster_id = str((execution_context.get("provenance") or {}).get("cluster_server_id") or "")
-        if storage_volume_id:
-            # Must run before any delegate-lifecycle early return below: the
-            # rendered manifest (from Configuration) already embeds a
-            # `persistentVolumeClaim` volume referencing the storage volume's
-            # PVC name, but that PVC only exists in Storage's home namespace
-            # (see storage.service.ensure_mount_in_namespace). Guides such as
-            # pd-disaggregation delegate their whole `deploy()` to install
-            # Guide-specific Router/EPP components before applying the
-            # manifest, which would otherwise skip this and leave the Pod
-            # referencing a PVC that doesn't exist in its own namespace.
-            volume = await get_ready_volume(storage_volume_id, cluster_id=cluster_id or None)
-            if "preparedStorage" in artifact.deployment_contract:
-                from llm_d_lens.storage.service import (
-                    _satellite_pv_manifest,
-                    _satellite_pvc_manifest,
-                    volume_source_unknown,
-                )
-
-                current = (
-                    []
-                    if volume_source_unknown(volume)
-                    else [
-                        _satellite_pv_manifest(volume, namespace=namespace),
-                        _satellite_pvc_manifest(volume, namespace=namespace),
-                    ]
-                )
-                if current != artifact.deployment_contract["preparedStorage"]:
-                    raise ValueError("Storage resources changed after plan review")
-            from llm_d_lens.deploy.providers.storage_mount import is_pvc_bound_in_namespace
-
-            pvc_name = getattr(volume, "pvc_name", None)
-            if not pvc_name and isinstance(getattr(volume, "id", None), str):
-                from llm_d_lens.storage.service import _pvc_name
-
-                pvc_name = _pvc_name(volume)
-            if not (
-                isinstance(pvc_name, str)
-                and pvc_name
-                and cluster_id
-                and await is_pvc_bound_in_namespace(pvc_name, namespace=namespace, cluster_id=cluster_id)
-            ):
-                await ensure_mount_in_namespace(volume, namespace=namespace, cluster_id=cluster_id)
         if callable(install_router):
             await install_router(artifact, execution_context)
         elif self._uses_delegate_lifecycle(artifact):
             # Published manifests contain model-server resources, while these
             # providers also own Router or other Guide-specific components.
-            return await self._delegate.deploy(artifact, execution_context)
+            return _execution(await self._delegate.deploy(artifact, execution_context))
         status, stdout, stderr = await self._runner(
             ["kubectl", "apply", "--namespace", namespace, "--filename", artifact.manifest_ref or ""]
         )
@@ -1144,6 +1359,7 @@ class ConfigurationManifestAdapter:
         return {
             "namespace": namespace,
             "provenance": dict(execution_context.get("provenance") or {}),
+            "_artifact": artifact,
             "artifact_hash": artifact.artifact_hash,
             "apply_output": stdout,
             **reproducibility,

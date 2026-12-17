@@ -3802,7 +3802,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 {storageAdoptSourceUnknown ? (
                                     <div className="space-y-4 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
                                         <p className="text-xs text-theme-muted">
-                                            Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so deployments in other namespaces can mount it.
+                                            Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so Model Cache serving Pods can mount it directly.
                                         </p>
                                         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                             <div>
@@ -3855,8 +3855,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                 ? ((storageKind === 'local-disk'
                                                     ? hostPath.trim()
                                                     : nfsServer.trim() && nfsPath.trim())
-                                                    ? 'Source supplied: Lens will use these coordinates for namespace-local mounts.'
-                                                    : 'Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so deployments in other namespaces can mount it.')
+                                                    ? 'Source supplied: Model Cache serving Pods mount it directly.'
+                                                    : 'Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so Model Cache serving Pods can mount it directly.')
                                                 : storageAdoptSourceVerified
                                                     ? 'The retained PersistentVolume source is verified; Lens only reads this claim.'
                                                     : 'Source prefilled from an editable PVC annotation. The administrator script verifies it against the PersistentVolume and stops without changes on mismatch.'}
@@ -3892,7 +3892,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                 placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
                                             />
                                             <p className="mt-1 text-[11px] text-theme-muted">
-                                                Namespace where the PVC and Model Cache Jobs run (the Lens namespace).
+                                                Namespace where the home PVC for Model Cache Jobs lives (the Lens namespace).
                                             </p>
                                         </div>
                                     </div>

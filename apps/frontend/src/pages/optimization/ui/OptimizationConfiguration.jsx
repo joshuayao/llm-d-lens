@@ -436,12 +436,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const deploymentName = sharedContext?.deploymentName ?? localDeploymentName;
     // "auto-cache" no longer accepts a free-typed path: it must come from a
     // registered Model Cache storage volume so the model's presence there can
-    // actually be verified before allowing Generate/Deploy. `local-disk`
-    // volumes patch a raw hostPath volume into the previewed Guide manifest
-    // (see server/guidePlanning.ts); `nfs`/`dynamic-pvc` volumes patch a
-    // `persistentVolumeClaim` volume referencing the volume's already
-    // provisioned `pvcName` instead (same PVC the real deploy path resolves
-    // via `runtime.storageVolumeId` -> `storage_mount.py::resolve_mount()`).
+    // actually be verified before allowing Generate/Deploy. Model Cache
+    // serving Pods mount the volume inline (hostPath or NFS) from
+    // `runtime.storageVolumeId`; `local-disk` volumes also patch their raw
+    // hostPath into the previewed Guide manifest.
     const [localModelCacheVolumeId, setModelCacheVolumeId] = useState('');
     const modelCacheVolumeId = sharedContext?.storageVolumeId ?? localModelCacheVolumeId;
     const [modelCacheVolumes, setModelCacheVolumes] = useState([]);
@@ -752,9 +750,8 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     // Model Cache storage volumes registered for the selected cluster --
     // "auto-cache" mode must pick one of these instead of typing a raw path,
     // so the model's actual presence can be verified (see effect below).
-    // All volume kinds are offered: `local-disk` resolves to a raw hostPath
-    // patch, `nfs`/`dynamic-pvc` resolve to the volume's already-provisioned
-    // PVC (`pvcName`) -- both are handled by the picker/derivation below.
+    // Serving Pods mount the volume inline from `storageVolumeId`; the picker
+    // below only derives the hostPath for `local-disk` volumes.
     useEffect(() => {
         if (embedded) return undefined;
         if (modelSource !== 'auto-cache' || !selectedClusterId) {
@@ -788,9 +785,9 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
 
     // Derive the hostPath (local-disk) from the selected Model Cache volume --
     // sent as `modelPath`/`mountPath` exactly as before, just no longer
-    // hand-typed by the user. `nfs`/`dynamic-pvc` volumes have no hostPath;
-    // their PVC is referenced instead via `storageVolumeId` in the requests
-    // built below (planningRequest/candidateConfig.runtime).
+    // hand-typed by the user. Other volume kinds have no hostPath; serving
+    // Pods mount them inline via `storageVolumeId` (planningRequest and
+    // candidateConfig.runtime below).
     useEffect(() => {
         if (modelSource !== 'auto-cache') return;
         const volume = modelCacheVolumes.find((item) => item.id === modelCacheVolumeId);
@@ -1201,12 +1198,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         model: model.trim(),
         modelSource,
         modelPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
-        // `local-disk` Model Cache volumes patch a raw hostPath (modelPath above);
-        // `nfs`/`dynamic-pvc` volumes have no hostPath and instead patch a
-        // `persistentVolumeClaim` volume referencing the already-provisioned
-        // PVC -- see server/guidePlanning.ts.
+        // `local-disk` Model Cache volumes also patch a raw hostPath (modelPath
+        // above); other volume kinds mount inline from `storageVolumeId`.
         modelStorageKind: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.kind || '') : '',
-        modelPvcClaimName: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.pvcName || '') : '',
+        storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
         replicas: replicaCount,
         tensorParallelSize: tpCount,
         prefillReplicas: guideSelection.guide === 'pd-disaggregation' ? prefillReplicaCount : 0,
@@ -1402,11 +1397,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                     guide_variant: guideVariant,
                     runtime: {
                         image, ...(runtimeImageOverride ? { imageOverride: true } : {}), imageMode, buildSourceUrl, modelServer: selection.modelServer, resourceBasis,
-                        modelPvcClaimName: selectedModelCacheVolume?.pvcName || '',
                         modelSource,
                         mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
-                        // The actual Deploy providers resolve this into a PVC mount
-                        // (any storage kind) via storage_mount.py::resolve_mount(),
+                        // Deploy providers resolve this into an inline NFS/hostPath
+                        // mount (any storage kind) via storage_mount.py::resolve_mount(),
                         // taking priority over the hostPath-only mountPath above.
                         storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
                     },
@@ -1509,7 +1503,6 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                 decode: { replicas: variant.replicaCount, tensor_parallel_size: variant.tpCount, max_model_len: (selection.modelServer === 'vllm' && maxModelLen !== '' ? Number(maxModelLen) : undefined), max_num_seqs: (selection.modelServer === 'vllm' && maxNumSeqs !== '' ? Number(maxNumSeqs) : undefined) },
                 runtime: {
                     image, ...(runtimeImageOverride ? { imageOverride: true } : {}), imageMode, buildSourceUrl, modelSource, modelServer: selection.modelServer,
-                    modelPvcClaimName: selectedModelCacheVolume?.pvcName || '',
                     mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
                     storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
                 },

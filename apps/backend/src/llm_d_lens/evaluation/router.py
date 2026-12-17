@@ -3233,7 +3233,17 @@ def _deployment_group_permission_targets(
             continue
 
         runtime = content.get("runtime") if isinstance(content.get("runtime"), Mapping) else {}
-        manifest = official_guide.get("renderedManifest") or None
+        manifest_parts = [official_guide.get("renderedManifest") or ""]
+        bundle = official_guide.get("deploymentBundle")
+        if isinstance(bundle, Mapping):
+            frozen = bundle.get("frozen")
+            frozen_manifest = frozen.get("manifest") if isinstance(frozen, Mapping) else None
+            if isinstance(frozen_manifest, str) and frozen_manifest.strip():
+                manifest_parts.append(frozen_manifest)
+            for asset in bundle.get("resources") or ():
+                if isinstance(asset, Mapping) and isinstance(asset.get("content"), str):
+                    manifest_parts.append(asset["content"])
+        manifest = "\n---\n".join(part for part in manifest_parts if part.strip()) or None
         storage_volume_id = runtime.get("storageVolumeId")
         explicit_namespace = requested.get(target_key) or requested.get(group_id)
         namespace = explicit_namespace or case.get("target_namespace")

@@ -48,8 +48,8 @@ All namespaced Lens components install in one namespace per cluster, chosen in
 the wizard (**Lens namespace**, default `lens-system-<short cluster id>`, for
 example `lens-system-283db094`). That includes the Gateway provider, the shared
 Gateway and authentication resources, IPP, LWS, accelerator drivers and
-exporters, the monitoring stack, the HF token Secret, storage PVCs and
-model-cache Jobs, and the image pre-pull DaemonSet. New storage volumes without
+exporters, the monitoring stack, the HF token Secret, model-cache home PVCs and
+Jobs, and the image pre-pull DaemonSet. New storage volumes without
 an explicit namespace default to this namespace. For Non-Admin users, the
 Orchestration administrator bootstrap script creates per-cluster
 `Role` and `RoleBinding` objects (`lens-storage-operator` for storage,
@@ -84,8 +84,8 @@ A namespace-scoped Kubernetes `edit` identity is enough for Lens; it does not ne
 
 | Namespace | Lens uses it for |
 | --- | --- |
-| Lens namespace (`<lens-namespace>`) | Gateway, ext_authz, IPP, image pre-pull, HF Secret, model-cache PVCs, dashboards, fresh LeaderWorkerSet controller installs, and the administrator verification record. |
-| Deployment pool (`lens-deploy-01` … `lens-deploy-NN`) | Deployment workloads, satellite PVCs, claim Leases, and Simulation/Evaluation pods. |
+| Lens namespace (`<lens-namespace>`) | Gateway, ext_authz, IPP, image pre-pull, HF Secret, model-cache home PVCs and Jobs, dashboards, fresh LeaderWorkerSet controller installs, and the administrator verification record. |
+| Deployment pool (`lens-deploy-01` … `lens-deploy-NN`) | Deployment workloads, claim Leases, and Simulation/Evaluation pods. Legacy satellite PVCs from older releases may remain as tolerated baseline. |
 | Reused monitoring namespace | `services`/`pods` reads and `pods/portforward` for a ClusterIP Prometheus. |
 | Your kubeconfig's `namespace:` | Administrator handoff and cleanup markers. |
 
@@ -242,10 +242,17 @@ preserved. Reusable steps stay behind compact summaries; a picker appears only
 when candidates are ambiguous or unverifiable.
 
 Lens resolves a retained storage source from a readable PersistentVolume, then
-the same cluster's administrator record, then a retained Lens storage record, and
-finally the PVC annotation. The annotation only prefills the wizard and is marked
-unverified; every write re-checks the live home PV and refuses a mismatch. A
-recorded HF Secret name is reused even when listing Secrets is denied. Gateway
+the same cluster's administrator record, then a retained Lens storage record; the
+PVC annotation only prefills the wizard and is marked unverified, and is never
+authoritative for a mount. A live readable PV that differs from the recorded
+source fails closed; when the PV cannot be verified (`403`, `404`, malformed or
+transport failure), mounts fall back to the persisted record, while a missing
+source or a readable non-static/CSI PV fails closed. An adopted foreign volume
+may use an operator-supplied source with an unverified warning. Every write
+re-checks the live home PV and refuses a mismatch. Model Cache serving Pods
+mount static `local-disk`/`nfs` sources inline at `/model-cache`; no
+per-namespace satellite PVC is created. A recorded HF Secret name is reused even
+when listing Secrets is denied. Gateway
 ext_authz is keyed by the live Gateway UID (`/authorize/gateway/<uid>`), with the
 legacy cluster path still accepted. A readable policy matches only when every
 authorize path targets this cluster or Gateway; otherwise it is stale, and an
@@ -260,7 +267,8 @@ step.
 
 An adopted administrator-owned PVC/PV is read-only to Lens: it is never
 relabelled, annotated, or replaced, and deleting the volume keeps the PVC/PV and
-files while removing only Lens satellites. Choosing **Delete lens namespace** on
+files while removing only legacy Lens-labelled satellite objects from older
+releases. Choosing **Delete lens namespace** on
 a namespace Lens did not create removes Lens-owned resources inside it but keeps
 the namespace with a `lens_namespace_preexisting` notice.
 
@@ -684,7 +692,8 @@ to review the changed plan again.
 A pool namespace is reusable only when it is empty. Lens ignores objects that
 Kubernetes, OpenShift, Istio, or Lens itself inject (the `default`
 ServiceAccount and its token, `kube-root-ca.crt`, Istio CA ConfigMaps, Lens
-RBAC/marker/Lease, and a Bound satellite PVC of a ready storage volume). When no
+RBAC/marker/Lease, and legacy Bound satellite PVCs of a ready storage volume
+from older releases; new deployments create none). When no
 namespace is available, Lens expands the pool by ten; an administrator script
 appears when the kubeconfig cannot create namespaces. Lens warns when fewer than
 three namespaces are available (configurable) and when the pool holds more than

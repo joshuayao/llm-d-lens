@@ -92,17 +92,21 @@ namespace-scoped (Kubernetes `edit`) identity. See
   can prove it owns through labels or recorded owner aliases. A reused
   administrator-prepared Gateway is never applied or rewritten; an
   administrator-owned adopted PVC/PV is read-only and a volume delete keeps it
-  and its files while removing only Lens satellites. Pool namespaces are never
-  deleted; satellite storage is pool baseline removed only with its volume. See
+  and its files while removing only legacy Lens-labelled satellite objects from
+  older releases. Pool namespaces are never deleted; Model Cache serving Pods
+  mount static `local-disk`/`nfs` sources inline at `/model-cache`, so no
+  per-namespace satellite PV/PVC is created. Legacy satellite PVCs remain
+  tolerated pool baseline, removed only with their storage volume. See
   [deployment and cluster deletion](../../../docs/design/cluster-design.md#deployment-and-cluster-deletion)
   and [storage](../../../docs/design/cluster-design.md#storage).
 - Reusing a kept or administrator-prepared plain llm-d namespace means mirroring
   what exists and skipping installs, not re-prompting for information Lens can
   know: a Gateway of any class whose controller matches the planned provider
   (record `gatewayClassName`), CRDs through API discovery for restricted
-  identities, storage source from the PV, administrator record or Lens record
-  (PVC annotations are edit-writable, so prefill only and have administrator
-  scripts verify the live PV before writing), unlabelled bound PVCs as
+  identities, storage source from the live PV, administrator record or persisted
+  Lens record (PVC annotations are edit-writable, so prefill only; a live PV
+  mismatch, missing source or non-static/CSI PV fails closed, while unreadable
+  PVs fall back to the persisted record), unlabelled bound PVCs as
   default-adopted administrator storage, an existing HF Secret, and monitoring
   in another namespace without a URL. Picker/input steps are for ambiguous or
   unverifiable candidates only. Validate reused objects that embed identity

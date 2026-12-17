@@ -88,6 +88,12 @@ async def compose_deployment_plan(run_id: str, body: SourcePlanRequest, request:
         return await render_source_plan(service, run_id, body, request)
     except KeyError as error:
         raise HTTPException(404, str(error)) from error
+    except GuideError as error:
+        if error.status == 401:
+            return problem(401, "Kubeconfig unauthorized", error.public_message, "kubeconfig_unauthorized")
+        raise HTTPException(error.status, error.public_message) from error
+    except ClusterInventoryAuthError as error:
+        return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
     except TimeoutError as error:
@@ -333,7 +339,7 @@ async def select_agentic_candidate(
 
                 async def render_trial(trial):
                     body = planning_resource_request(trial)
-                    body["modelPvcClaimName"] = volume.pvc_name
+                    body["storageVolumeId"] = volume.id
                     result = await plan_resources(http_request, body)
                     payload = json.loads(result.body)
                     if result.status_code in {400, 404, 409, 422}:
@@ -346,7 +352,7 @@ async def select_agentic_candidate(
 
                 return await service.compare_manual_resources(run_id, request.candidate_id, render_trial)
             body = planning_resource_request(run)
-            body["modelPvcClaimName"] = volume.pvc_name
+            body["storageVolumeId"] = volume.id
             result = await plan_resources(http_request, body)
             payload = json.loads(result.body)
             if result.status_code >= 400:

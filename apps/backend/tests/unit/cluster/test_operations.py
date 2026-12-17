@@ -874,63 +874,26 @@ def test_static_storage_existing_namespace_keeps_pv_dependency_only():
     assert operations["storage.pvc"].depends_on == ("storage.namespace", "storage.pv")
 
 
-def test_static_storage_precreates_satellites_in_known_pool_namespaces(monkeypatch):
-    monkeypatch.setattr(
-        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
-        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
-    )
-    plan = _storage_kind_plan(namespaceMode="existing", purposes=["model-cache"], readOnly=False)
-    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
-    volume_id = plan.storage.volume_id
+def test_model_cache_storage_does_not_emit_satellites_operation():
+    planned = _storage_kind_plan(namespaceMode="existing", purposes=["model-cache"], readOnly=False)
+    planned_ops = _by_id(build_operations(planned, cluster_id=CLUSTER_ID))
+    assert "storage.satellites" not in planned_ops
+    assert set(planned_ops) >= {"storage.namespace", "storage.pv", "storage.pvc"}
 
-    satellite = operations["storage.satellites"]
-    assert satellite.component_key == f"storage-satellites:{volume_id}"
-    assert satellite.lens_fallback is True
-    assert satellite.lens_action == "storage-satellites"
-    assert satellite.depends_on == ()
-    script = satellite.apply.stdin
-    assert f"lens-{volume_id}-mnt-lens-deploy-01" in script
-    assert f"lens-{volume_id}-mnt-lens-deploy-02" in script
-    assert '"namespace": "lens-deploy-01"' in script
-    assert '"namespace": "lens-deploy-02"' in script
-    # Released-PV recovery is embedded, reusing the deploy bootstrap block.
-    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
-    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
-    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
-    assert syntax.returncode == 0, syntax.stderr
-
-    check_namespaces = {
-        check.namespace for check in satellite.requirement.checks if check.resource == "persistentvolumeclaims"
-    }
-    assert {"lens-deploy-01", "lens-deploy-02"} <= check_namespaces
-    assert any(
-        check.verb == "delete" and check.resource == "persistentvolumeclaims" and check.namespace == "lens-deploy-01"
-        for check in satellite.requirement.checks
+    adopted_ops = _by_id(build_operations(_adopted_storage_plan(), cluster_id=CLUSTER_ID))
+    assert "storage.satellites" not in adopted_ops
+    assert "storage.pvc" not in adopted_ops
+    nfs_plan = _storage_kind_plan(
+        kind="nfs",
+        hostPath=None,
+        nfsServer="nfs.example.test",
+        nfsPath="/exports/models",
+        purposes=["model-cache"],
     )
-    assert any(
-        check.verb == "delete" and check.resource == "persistentvolumes" and check.scope == "cluster"
-        for check in satellite.requirement.checks
-    )
-    assert any(
-        "Creates cluster-scoped PersistentVolumes" in check.reason
-        for check in satellite.requirement.checks
-        if check.resource == "persistentvolumes"
-    )
-    # The home PVC is annotated with the PV-verified source so a later reuse
-    # inspect does not need to read the cluster-scoped PV. The script compares
-    # the live PV against the plan source before writing anything.
-    assert '"$LENS_LIVE_HOST_PATH" != /data/models' in script
-    assert 'LENS_LIVE_HOST_PATH"' in script
-    assert "prism.ai/storage-source-host-path=$LENS_LIVE_HOST_PATH" in script
-    # The home PV operation stays a single-PV manifest; satellites moved out.
-    assert len(operations["storage.pv"].apply.manifests) == 1
+    assert "storage.satellites" not in _by_id(build_operations(nfs_plan, cluster_id=CLUSTER_ID))
 
 
-def test_custom_storage_volume_id_uses_the_lens_prefix_for_generated_names(monkeypatch):
-    monkeypatch.setattr(
-        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
-        lambda _cluster_id: ["lens-deploy-01"],
-    )
+def test_custom_storage_volume_id_uses_the_lens_prefix_for_generated_names():
     plan = _storage_kind_plan(
         volumeId="vol-1",
         namespaceMode="existing",
@@ -943,8 +906,7 @@ def test_custom_storage_volume_id_uses_the_lens_prefix_for_generated_names(monke
     assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "lens-vol-1"
     assert operations["storage.pvc"].apply.manifests[0]["spec"]["volumeName"] == "lens-vol-1"
     assert operations["storage.pvc"].apply.wait[0].target == "pvc/lens-vol-1"
-    script = operations["storage.satellites"].apply.stdin
-    assert "lens-vol-1-mnt-lens-deploy-01" in script
+    assert "storage.satellites" not in operations
 
 
 def _adopted_storage_plan(
@@ -975,213 +937,6 @@ def _adopted_storage_plan(
             "secretNamespaceMode": "existing",
         },
     )
-
-
-def test_adopted_storage_satellites_accept_plan_owner_and_recorded_aliases(monkeypatch):
-    import llm_d_lens.storage.service as storage_service
-
-    monkeypatch.setattr(
-        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
-        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
-    )
-    monkeypatch.setattr(storage_service, "_storage_owner_aliases", lambda *_args: ["storage-recorded"])
-    plan = _adopted_storage_plan()
-    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
-    volume_id = plan.storage.volume_id
-
-    satellite = operations["storage.satellites"]
-    script = satellite.apply.stdin
-    assert f"ACCEPTED_STORAGE_VOLUME_IDS='{volume_id} storage-old storage-recorded'" in script
-    # The manifests applied after recovery relabel the adopted satellites to the
-    # new volume id, while the guarded names stay the adopted PVC/PV names.
-    assert f'"prism.ai/storage-volume-id": "{volume_id}"' in script
-    assert "prism-storage-storage-old-mnt-lens-deploy-01" in script
-    assert "prism-storage-storage-old-mnt-lens-deploy-02" in script
-    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
-    assert syntax.returncode == 0, syntax.stderr
-
-
-def test_adopted_storage_satellites_ignore_an_owner_id_owned_by_a_live_volume(monkeypatch):
-    import llm_d_lens.storage.service as storage_service
-
-    monkeypatch.setattr(
-        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
-        lambda _cluster_id: ["lens-deploy-01"],
-    )
-    monkeypatch.setattr(storage_service, "_storage_owner_aliases", lambda *_args: [])
-    monkeypatch.setattr(
-        storage_service,
-        "_live_volume_exclusions",
-        lambda _volume, _store=None: ({"storage-live-owner"}, set(), set()),
-    )
-    plan = _adopted_storage_plan(owner_id="storage-live-owner")
-    volume_id = plan.storage.volume_id
-
-    script = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["storage.satellites"].apply.stdin
-
-    assert f"\nACCEPTED_STORAGE_VOLUME_IDS={volume_id}\n" in script
-    assert "ACCEPTED_STORAGE_VOLUME_IDS=storage-live-owner" not in script
-
-
-def test_static_storage_satellites_accept_only_the_plan_volume_id(monkeypatch):
-    import llm_d_lens.storage.service as storage_service
-
-    monkeypatch.setattr(
-        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
-        lambda _cluster_id: ["lens-deploy-01"],
-    )
-    monkeypatch.setattr(storage_service, "_storage_owner_aliases", lambda *_args: [])
-    plan = _storage_kind_plan(namespaceMode="existing", purposes=["model-cache"], readOnly=False)
-    volume_id = plan.storage.volume_id
-
-    script = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["storage.satellites"].apply.stdin
-
-    assert f"\nACCEPTED_STORAGE_VOLUME_IDS={volume_id}\n" in script
-
-
-def test_adopted_storage_satellites_script_relabels_reused_namespaces_and_refuses_foreign(tmp_path, monkeypatch):
-    import os
-
-    monkeypatch.setattr(
-        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
-        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
-    )
-    plan = _adopted_storage_plan(
-        owner_id="storage-c37cec8b",
-        pvc_name="prism-storage-storage-c37cec8b",
-    )
-    volume_id = plan.storage.volume_id
-    script = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["storage.satellites"].apply.stdin
-
-    fake_kubectl = tmp_path / "kubectl"
-    fake_kubectl.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-all="$*"
-case "$1" in
-  get)
-    case "$2" in
-      namespace)
-        case "$all" in
-          *'jsonpath={.status.phase}'*) printf 'Active\\n' ;;
-          *) exit 0 ;;
-        esac
-        ;;
-      pvc)
-        if [[ "$all" == *"--namespace $HOME_PVC_NAMESPACE"* ]]; then
-          case "$all" in
-            *'jsonpath={.spec.volumeName}'*) printf '%s\\n' "$HOME_PV_NAME" ;;
-            *) exit 0 ;;
-          esac
-        else
-          if [[ "$all" == *"lens-deploy-02"* ]]; then
-            exit 0
-          fi
-          case "$all" in
-            *'-o name'*) printf 'persistentvolumeclaim/%s\\n' "$SATELLITE_PVC_NAME" ;;
-            *'jsonpath={.metadata.labels.prism\\.ai/storage-volume-id}'*) printf '%s\\n' "$LABEL_01" ;;
-            *'jsonpath={.metadata.uid}'*) printf 'uid-new\\n' ;;
-            *'jsonpath={.spec.volumeName}'*) printf '%s-mnt-lens-deploy-01\\n' "$SATELLITE_PVC_NAME" ;;
-            *'jsonpath={.status.phase}'*) printf 'Bound\\n' ;;
-            *) exit 0 ;;
-          esac
-        fi
-        ;;
-      pv)
-        if [ "$3" = "$HOME_PV_NAME" ]; then
-          case "$all" in
-            *'-o name'*) printf 'persistentvolume/%s\\n' "$HOME_PV_NAME" ;;
-            *'jsonpath={.spec.hostPath.path}'*) printf '%s\\n' "$HOME_HOST_PATH" ;;
-            *) exit 0 ;;
-          esac
-        else
-          if [[ "$all" == *"lens-deploy-01"* ]]; then
-            pv_label="$LABEL_01"; pv_phase="Bound"; claim_uid="uid-new"
-          else
-            pv_label="$LABEL_02"; pv_phase="Released"; claim_uid="old-uid"
-          fi
-          case "$all" in
-            *'-o name'*) printf 'persistentvolume/%s\\n' "$3" ;;
-            *'jsonpath={.metadata.labels.prism\\.ai/storage-volume-id}'*) printf '%s\\n' "$pv_label" ;;
-            *'jsonpath={.spec.capacity.storage}'*) printf '%s\\n' "$SATELLITE_CAPACITY" ;;
-            *'jsonpath={.spec.accessModes[0]}'*) printf 'ReadWriteMany\\n' ;;
-            *'jsonpath={.spec.storageClassName}'*) printf '' ;;
-            *'jsonpath={.spec.persistentVolumeReclaimPolicy}'*) printf 'Retain\\n' ;;
-            *'jsonpath={.spec.hostPath.path}'*) printf '%s\\n' "$HOME_HOST_PATH" ;;
-            *'jsonpath={.spec.nfs.server}'*) printf '' ;;
-            *'jsonpath={.spec.nfs.path}'*) printf '' ;;
-            *'jsonpath={.status.phase}'*) printf '%s\\n' "$pv_phase" ;;
-            *'jsonpath={.spec.claimRef.uid}'*) printf '%s\\n' "$claim_uid" ;;
-            *) exit 0 ;;
-          esac
-        fi
-        ;;
-      *) exit 0 ;;
-    esac
-    ;;
-  annotate|patch|delete)
-    printf '%s %s\\n' "$1" "$all" >> "$MUTATION_LOG"
-    ;;
-  apply)
-    printf 'APPLY_BEGIN\\n' >> "$APPLY_LOG"
-    cat >> "$APPLY_LOG"
-    printf '\\nAPPLY_END\\n' >> "$APPLY_LOG"
-    ;;
-  *) exit 0 ;;
-esac
-""",
-        encoding="utf-8",
-    )
-    fake_kubectl.chmod(0o755)
-    apply_log = tmp_path / "apply.log"
-    mutation_log = tmp_path / "mutations.log"
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "HOME_PVC_NAMESPACE": LENS_NAMESPACE,
-        "SATELLITE_PVC_NAME": "prism-storage-storage-c37cec8b",
-        "HOME_PV_NAME": "prism-storage-storage-c37cec8b",
-        "HOME_HOST_PATH": "/data/models",
-        "SATELLITE_CAPACITY": "50Gi",
-        "LABEL_01": "storage-c37cec8b",
-        "LABEL_02": "storage-c37cec8b",
-        "APPLY_LOG": str(apply_log),
-        "MUTATION_LOG": str(mutation_log),
-    }
-
-    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
-
-    assert result.returncode == 0, result.stderr
-    applied = apply_log.read_text(encoding="utf-8")
-    assert applied.count("APPLY_BEGIN") == 2
-    assert applied.count(f'"prism.ai/storage-volume-id": "{volume_id}"') == 4
-    assert '"kind": "PersistentVolume"' in applied
-    assert '"kind": "PersistentVolumeClaim"' in applied
-    mutations = mutation_log.read_text(encoding="utf-8")
-    patch_lines = [line for line in mutations.splitlines() if line.startswith("patch ")]
-    # lens-deploy-01 keeps its matching Bound pair; lens-deploy-02 has a
-    # Released PV without a live PVC, so only its stale claimRef is cleared.
-    assert len(patch_lines) == 1
-    assert "prism-storage-storage-c37cec8b-mnt-lens-deploy-02" in patch_lines[0]
-    assert "claimRef" in patch_lines[0]
-    assert not [line for line in mutations.splitlines() if line.startswith("delete ")]
-
-    foreign_apply_log = tmp_path / "foreign-apply.log"
-    foreign_mutation_log = tmp_path / "foreign-mutations.log"
-    foreign = subprocess.run(
-        ["bash", "-c", script],
-        env={
-            **env,
-            "LABEL_01": "storage-foreign-owner",
-            "APPLY_LOG": str(foreign_apply_log),
-            "MUTATION_LOG": str(foreign_mutation_log),
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert foreign.returncode != 0
-    assert "Refusing to delete PersistentVolumeClaim" in foreign.stderr
-    assert not foreign_apply_log.exists()
 
 
 def test_nfs_storage_uses_the_same_static_pv_and_pvc():

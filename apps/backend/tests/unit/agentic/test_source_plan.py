@@ -3,6 +3,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -22,6 +23,7 @@ def bundle(features=("prefix",)):
         "storageVolumeId": "volume",
         "model": "test/model",
         "revision": "pinned",
+        "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
         "pvcName": "weights",
         "namespace": "cache",
     }
@@ -203,6 +205,69 @@ def test_selecting_reviewed_source_candidate_restores_exact_parameters(workflow)
     selected.optimization = {"status": "running"}
     with pytest.raises(ValueError, match="Finish or clean up"):
         service.select_candidate(run.id, "b")
+
+
+@pytest.mark.parametrize("failure", ["model_binding_guide_error", "compose_auth_error"])
+def test_composition_route_maps_storage_auth_failure_to_401_and_preserves_plan(workflow, monkeypatch, failure):
+    from fastapi.responses import JSONResponse
+
+    from llm_d_lens.agentic import router
+    from llm_d_lens.auth import context as auth_context
+    from llm_d_lens.deploy.guide_planning import GuideError
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+
+    service, run, proposals = workflow
+    previous = asyncio.run(
+        source.render_source_plan(
+            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
+        )
+    )
+    prior_bundle = previous.configuration_plan.source_bundle
+    prior_revision = previous.revision
+    if failure == "model_binding_guide_error":
+
+        async def unauthorized(*_args, **_kwargs):
+            raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
+
+        monkeypatch.setattr(source, "model_binding", unauthorized)
+    else:
+
+        async def unauthorized_compose(*_args, **_kwargs):
+            raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+
+        monkeypatch.setattr(source, "compose", unauthorized_compose)
+    monkeypatch.setattr(router, "service", service)
+    monkeypatch.setattr(router, "_optimization_run", lambda _rid, _req: service.get(run.id))
+    monkeypatch.setattr(auth_context, "require_route_permission", AsyncMock())
+    request = SimpleNamespace(
+        state=SimpleNamespace(principal=None),
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": f"/api/agentic-deployments/{run.id}/composition",
+            "headers": [],
+            "query_string": b"",
+            "root_path": "",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("testclient", 123),
+        },
+    )
+    response = asyncio.run(
+        router.compose_deployment_plan(
+            run.id,
+            source.SourcePlanRequest(revision=prior_revision, compare=True, candidates=proposals),
+            request,
+        )
+    )
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 401
+    payload = json.loads(response.body)
+    assert payload["status"] == 401
+    assert payload["code"] == "kubeconfig_unauthorized"
+    unchanged = service.get(run.id)
+    assert unchanged.revision == prior_revision
+    assert unchanged.configuration_plan.source_bundle == prior_bundle
 
 
 @pytest.mark.parametrize("edit", [{"render_resources": True}, {"replicas": 2}])
@@ -577,6 +642,7 @@ def test_managed_artifact_uses_the_selected_service_and_exact_manifest(workflow,
     assert result.content["officialGuide"]["deployment"]["endpoint"]["serviceName"] == "inference"
     assert "--enable-prefix-caching" in result.content["officialGuide"]["renderedManifest"]
     assert result.content["runtime"]["storageVolumeId"] == "volume"
+    assert "modelPvcClaimName" not in result.content["runtime"]
 
 
 def test_shared_prometheus_address_is_not_rebound_to_the_deployment_namespace(workflow, monkeypatch):

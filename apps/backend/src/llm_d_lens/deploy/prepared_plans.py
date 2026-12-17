@@ -20,7 +20,12 @@ from llm_d_lens.configuration.disaggregated_set import (
 )
 from llm_d_lens.db.dao.deployment_plan import DeploymentPlanDao
 from llm_d_lens.deploy.contracts import DeploymentPreparedPlan, DeploymentRun
-from llm_d_lens.deploy.placement_preflight import max_feasible_slices, placement_preflight, slice_capacity
+from llm_d_lens.deploy.placement_preflight import (
+    max_feasible_slices,
+    placement_preflight,
+    pod_security_preflight,
+    slice_capacity,
+)
 from llm_d_lens.deploy.plan_service import DeploymentPlanService
 from llm_d_lens.deploy.providers.deployment_bundle import validate_review_resources
 from llm_d_lens.deploy.providers.guide_adapter import GuideDeploymentArtifact
@@ -118,22 +123,27 @@ def plan_documents(plan: DeploymentPreparedPlan, index: int | None = None) -> li
 async def preflight(plan: DeploymentPreparedPlan, index: int | None = None) -> dict:
     documents = plan_documents(plan, index)
     extra_unmodeled: list[str] = []
+    nodes: list[dict] = []
+    pods: list[dict] = []
+    inventory_source = "kubernetes"
+    inventory_complete = True
     try:
         nodes, pods, inventory_source = await fetch_cluster_nodes_and_pods(plan.cluster_id)
     except ClusterInventoryAuthError:
         raise
     except (ClusterInventoryForbiddenError, ValueError, TimeoutError, OSError):
-        return placement_preflight(documents, [], [], complete=False)
+        inventory_complete = False
 
     crds: list[dict] | None = None
-    try:
-        crds = await inventory(plan.cluster_id, "customresourcedefinitions")
-    except ClusterInventoryAuthError:
-        raise
-    except ClusterInventoryForbiddenError:
-        crds = None
-    except (ValueError, TimeoutError, OSError):
-        return placement_preflight(documents, [], [], complete=False)
+    if inventory_complete:
+        try:
+            crds = await inventory(plan.cluster_id, "customresourcedefinitions")
+        except ClusterInventoryAuthError:
+            raise
+        except ClusterInventoryForbiddenError:
+            crds = None
+        except (ValueError, TimeoutError, OSError):
+            inventory_complete = False
 
     namespaces: list[dict] | None = None
     try:
@@ -143,11 +153,12 @@ async def preflight(plan: DeploymentPreparedPlan, index: int | None = None) -> d
     except ClusterInventoryForbiddenError:
         namespaces = None
     except (ValueError, TimeoutError, OSError):
-        return placement_preflight(documents, [], [], complete=False)
+        namespaces = None
+        inventory_complete = False
 
     planned_volumes = {item["metadata"]["name"] for item in documents if item.get("kind") == "PersistentVolume"}
     volumes: list[dict] = []
-    if planned_volumes:
+    if inventory_complete and planned_volumes:
         try:
             volumes = await inventory(plan.cluster_id, "persistentvolumes")
         except ClusterInventoryAuthError:
@@ -155,11 +166,11 @@ async def preflight(plan: DeploymentPreparedPlan, index: int | None = None) -> d
         except ClusterInventoryForbiddenError:
             extra_unmodeled.append("Cluster-wide PersistentVolume inspection is restricted (403)")
         except (ValueError, TimeoutError, OSError):
-            return placement_preflight(documents, [], [], complete=False)
+            inventory_complete = False
 
     needs_runtime_classes = any(item["pod"].get("runtimeClassName") for item in workload_pods(documents))
     runtime_classes: list[dict] | None = []
-    if needs_runtime_classes:
+    if inventory_complete and needs_runtime_classes:
         try:
             runtime_classes = await inventory(plan.cluster_id, "runtimeclasses")
         except ClusterInventoryAuthError:
@@ -168,12 +179,13 @@ async def preflight(plan: DeploymentPreparedPlan, index: int | None = None) -> d
             runtime_classes = None
             extra_unmodeled.append("RuntimeClass inspection is restricted (403)")
         except (ValueError, TimeoutError, OSError):
-            return placement_preflight(documents, [], [], complete=False)
+            inventory_complete = False
 
     report = placement_preflight(
         documents,
         nodes,
         pods,
+        complete=inventory_complete,
         runtime_classes=runtime_classes,
         inventory_source=inventory_source,
     )
@@ -182,6 +194,43 @@ async def preflight(plan: DeploymentPreparedPlan, index: int | None = None) -> d
         if not report["errors"] and report["status"] == "pass":
             report["status"] = "unknown"
     selected = plan.payload["artifacts"] if index is None else [plan.payload["artifacts"][index]]
+    namespace_by_name = {
+        str((item.get("metadata") or {}).get("name")): item for item in namespaces or [] if isinstance(item, dict)
+    }
+    for case_index in range(len(plan.payload["artifacts"])) if index is None else [index]:
+        item = plan.payload["artifacts"][case_index]
+        case_namespace = item["context"]["namespace"]
+        contract = item["artifact"].get("deployment_contract") or {}
+        runtime = item["context"].get("runtime") or {}
+        planned_labels = {}
+        for source in (
+            runtime.get("namespaceLabels"),
+            contract.get("namespaceLabels"),
+            ((contract.get("preparedNamespace") or {}).get("metadata") or {}).get("labels"),
+        ):
+            if isinstance(source, Mapping):
+                planned_labels.update(source)
+        if namespaces is None:
+            actual_labels, unreadable = None, True
+        else:
+            namespace_item = namespace_by_name.get(str(case_namespace))
+            actual_labels = (
+                ((namespace_item or {}).get("metadata") or {}).get("labels") or {} if namespace_item is not None else {}
+            )
+            unreadable = False
+        security = pod_security_preflight(
+            plan_documents(plan, case_index),
+            namespace=case_namespace,
+            namespace_labels=actual_labels,
+            planned_namespace_labels=planned_labels,
+            namespace_labels_unreadable=unreadable,
+        )
+        if security["errors"]:
+            report["errors"].extend(security["errors"])
+            report["status"] = "fail"
+        report["warnings"].extend(security["warnings"])
+    if not inventory_complete:
+        return report
     bootstrapped_cache: dict[str, bool] = {}
 
     async def _is_bootstrapped(ns: str) -> bool:
@@ -189,25 +238,9 @@ async def preflight(plan: DeploymentPreparedPlan, index: int | None = None) -> d
             bootstrapped_cache[ns] = await _namespace_bootstrapped(plan.cluster_id, ns)
         return bootstrapped_cache[ns]
 
-    satellite_pvs_by_ns: dict[str, set[str]] = {}
-    for item in selected:
-        case_ns = item["context"]["namespace"]
-        for doc in item["artifact"]["deployment_contract"].get("preparedStorage", []):
-            if isinstance(doc, dict) and doc.get("kind") == "PersistentVolume":
-                pv_name = (doc.get("metadata") or {}).get("name")
-                if isinstance(pv_name, str) and pv_name:
-                    satellite_pvs_by_ns.setdefault(case_ns, set()).add(pv_name)
-
     for volume in volumes:
         pv_name = volume["metadata"]["name"]
         if pv_name in planned_volumes:
-            claim_ns = ((volume.get("spec") or {}).get("claimRef") or {}).get("namespace")
-            if (
-                isinstance(claim_ns, str)
-                and pv_name in satellite_pvs_by_ns.get(claim_ns, ())
-                and await _is_bootstrapped(claim_ns)
-            ):
-                continue
             report["errors"].append({"code": "PERSISTENT_VOLUME_ALREADY_EXISTS", "message": pv_name})
             report["status"] = "fail"
     if namespaces is not None:
@@ -306,30 +339,28 @@ def slice_preview(plan: DeploymentPreparedPlan, case_index: int, assignments, no
 
 async def storage_resources(context: dict) -> list[dict]:
     from llm_d_lens.storage.service import (
-        StorageVolumeKind,
-        _pvc_namespace,
-        _satellite_pv_manifest,
-        _satellite_pvc_manifest,
+        StorageVolumeProvisionError,
         get_ready_volume,
-        volume_source_unknown,
+        resolve_mount_source,
     )
 
-    volume_id = (context.get("runtime") or {}).get("storageVolumeId")
+    runtime = context.get("runtime") or {}
+    volume_id = runtime.get("storageVolumeId")
     if not volume_id:
         return []
-    volume = await get_ready_volume(volume_id, cluster_id=context["provenance"]["cluster_server_id"])
-    namespace = context["namespace"]
-    if namespace == _pvc_namespace(volume):
-        return []
-    if volume.kind == StorageVolumeKind.DYNAMIC_PVC:
-        raise ValueError("A dynamic PVC cannot be mirrored into the prepared deployment namespace")
-    if volume_source_unknown(volume):
-        raise ValueError(
-            f"storage volume {volume.id} reuses the retained claim {volume.pvc_name!r}, but its "
-            "PersistentVolume source (hostPath or NFS server/path) is unknown. Provide the source "
-            "on the adopted volume before preparing the deployment."
+    cluster_id = (context.get("provenance") or {}).get("cluster_server_id")
+    try:
+        volume = await get_ready_volume(volume_id, cluster_id=cluster_id)
+        await resolve_mount_source(
+            volume,
+            cluster_id=cluster_id,
+            model_source=runtime.get("modelSource") if isinstance(runtime.get("modelSource"), str) else None,
         )
-    return [_satellite_pv_manifest(volume, namespace=namespace), _satellite_pvc_manifest(volume, namespace=namespace)]
+    except ClusterInventoryAuthError:
+        raise
+    except (ValueError, StorageVolumeProvisionError) as error:
+        raise ValueError(f"storage volume {volume_id} cannot be mounted inline: {error}") from error
+    return []
 
 
 def restart_request(run, case_id):
@@ -454,7 +485,9 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
                 [item for item in yaml.safe_load_all(manifest) if item is not None], context["namespace"]
             )
             frozen = asdict(artifact)
-            frozen["deployment_contract"]["preparedStorage"] = await storage_resources(context)
+            await storage_resources(context)
+            frozen["deployment_contract"]["preparedStorage"] = []
+            frozen["deployment_contract"]["inlineMount"] = True
             frozen["manifest_ref"] = None
             frozen["manifest_checksum"] = text_checksum(manifest)
             artifacts.append({"artifact": frozen, "manifest": manifest, "context": context})
@@ -756,10 +789,11 @@ async def execution_artifact(request) -> tuple[GuideDeploymentArtifact, dict]:
         raise ValueError("Execution cluster differs from the reviewed plan")
     index = request.provenance["_prepared_case_index"]
     saved_artifact = plan.payload["artifacts"][index]
-    if await storage_resources(saved_artifact["context"]) != saved_artifact["artifact"]["deployment_contract"].get(
-        "preparedStorage", []
-    ):
-        raise ValueError("Storage resources differ from the reviewed plan")
+    contract = saved_artifact["artifact"].get("deployment_contract") or {}
+    if contract.get("preparedStorage") or contract.get("inlineMount") is not True:
+        raise ValueError(
+            "This prepared deployment uses legacy namespace-local storage manifests; re-prepare this deployment"
+        )
     original = plan.payload["run"]["cases"][index]["create_request"]
     if (
         request.request_id != original["request_id"]
@@ -768,6 +802,13 @@ async def execution_artifact(request) -> tuple[GuideDeploymentArtifact, dict]:
         != original["configuration_artifacts"]
     ):
         raise ValueError("Execution inputs differ from the reviewed case")
+    from llm_d_lens.deploy.providers.configuration_manifest import ensure_reviewed_inline_storage
+
+    await ensure_reviewed_inline_storage(
+        saved_artifact["manifest"],
+        (saved_artifact.get("context") or {}).get("runtime"),
+        cluster_id=plan.cluster_id,
+    )
     report = await preflight(plan, index)
     if (
         report["status"] == "fail"

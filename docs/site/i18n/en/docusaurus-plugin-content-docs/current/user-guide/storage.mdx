@@ -13,9 +13,9 @@ volume you explicitly deleted.
 
 A cluster plan can adopt a retained PVC/PV by reference (`adoptExisting`) instead
 of creating storage. Lens writes no PV or PVC in that mode, treats the source as
-optional/user-supplied, keeps satellite handling for cross-namespace mounts, and
-stops with a clear administrator-path error when a required source cannot be
-determined.
+optional/user-supplied, resolves serving Pods to an inline `hostPath` or NFS
+mount at `/model-cache`, and stops with a clear administrator-path error when a
+required source cannot be determined.
 
 ## Create a storage volume
 
@@ -47,6 +47,9 @@ click **Re-check** to verify the volume is ready and register it in Lens.
 | **Dynamic PVC** | Storage allocated by a Kubernetes StorageClass; not model-cache downloads | **StorageClass**, **Namespace**, **Access mode** |
 
 Model-cache volumes must be writable; selecting that purpose turns off **Read-only when mounted**.
+Only **hostPath** and **NFS** can serve model-cache downloads; **Dynamic PVC** stays unavailable
+for that purpose. Serving Pods mount a model-cache volume inline at `/model-cache`, so no
+per-namespace claim is created.
 
 ## Filter the volume list and inspect live status
 
@@ -78,15 +81,22 @@ Prometheus)** instead of failing.
 2. Read the warning in **Status**.
 3. Click **Acknowledge** to clear the warning after you have verified the node change.
 
-## Satellite readiness
+## Model Cache mounts
 
-For model-cache `hostPath` and NFS volumes, the volume row shows **Ready in X/Y
-pool namespaces**. Lens pre-creates the per-namespace satellite PV/PVCs for the
-standard `lens-deploy-NN` pool, so a deployment that mounts the volume needs no
-administrator for storage binding. The count is cached briefly and falls back to
-per-namespace checks for restricted kubeconfigs. A satellite belongs to the pool
-baseline: deployment cleanup and pool self-heal never delete it; deleting the
-storage volume is the only path that removes it.
+A model-cache `hostPath` or NFS volume keeps one home PV/PVC in the volume's
+namespace as the identity, reuse, cleanup, and Model Cache Job anchor. Serving
+Pods do not mount that claim: each deployment Pod mounts the same static source
+inline at `/model-cache`, so reuse needs no per-namespace PVC and no
+administrator binding step. `local-disk` hostPath volumes are node-agnostic:
+Lens does not pin Pods to a node, and the same directory must exist on every
+schedulable node (synchronize it before deploying; NFS is recommended). Pod
+Security admission at `baseline` blocks inline hostPath, and `restricted`
+blocks both hostPath and NFS; Lens checks namespace labels before deployment and
+never modifies them.
+
+The volume row has no pool readiness count; there are no per-namespace satellite
+PVCs. Legacy Lens-labelled satellite PVCs from older releases remain tolerated
+as pool baseline and are removed only when the storage volume is deleted.
 
 ## Delete a storage volume
 
@@ -106,13 +116,15 @@ kubeconfig has PVC and Job permissions in the target PVC namespace, the script
 is PV-only and deletes only the cluster-scoped PersistentVolume(s); ask your
 **Orchestration administrator** to run the script on the cluster, then click
 **Re-check & Delete** so Lens cleans up model files (if requested) and the PVC
-in that namespace and removes the record. Deleting a volume removes every
-satellite PVC and PV labelled with its volume id across deployment pool
-namespaces; pool namespaces themselves are never deleted. Immediately after the
-administrator cleanup script, deletion may still return `409` until the next
-Prometheus scrape (about 30–60 seconds) proves the PVC/PV are gone. If Prometheus
-is unavailable to confirm deletion automatically, you can use the manual
-confirmation fallback after running the script.
+in that namespace and removes the record. Deleting a volume removes its home
+PVC/PV and any legacy Lens-labelled satellite PVCs/PVs from older releases via
+the accepted owner selector (its volume id plus recorded owner aliases,
+excluding objects still owned by another live volume); deployment pool
+namespaces themselves are never deleted. Immediately after the administrator
+cleanup script, deletion may still return `409` until the next Prometheus scrape
+(about 30–60 seconds) proves the PVC/PV are gone. If Prometheus is unavailable
+to confirm deletion automatically, you can use the manual confirmation fallback
+after running the script.
 
 A volume deleted with **Keep PV and PVC** leaves Lens-labelled Kubernetes objects
 that a later registration can adopt: Lens matches the source path/server,
@@ -126,8 +138,11 @@ write.
 
 A volume adopted from an administrator-prepared PVC/PV is read-only to Lens. It
 is never relabelled, annotated, or replaced, and deleting it keeps the PVC, PV,
-and files regardless of the file or PV options while removing only Lens
-satellites. Status also resolves an adopted object by its recorded PVC/PV name
+and files regardless of the file or PV options while removing only legacy
+Lens-labelled satellite objects from older releases. Keep PV and PVC retains the
+home pair for Lens-owned volumes and refreshes its source annotation from the
+live PV before removing the record; an adopted foreign pair is never annotated.
+Status also resolves an adopted object by its recorded PVC/PV name
 when it has no Lens ownership label; a restricted namespace shows a degraded
 status for that namespace instead of blanking every volume.
 

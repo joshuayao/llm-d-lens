@@ -3923,7 +3923,7 @@ def test_permission_check_reports_pool_admin_and_remediation_renders_the_pool_sc
         assert "namespace-pool.admin" not in script
 
 
-def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_script(monkeypatch):
+def test_permission_check_model_cache_storage_needs_no_satellite_operation(monkeypatch):
     from llm_d_lens.cluster import component_detection
     from llm_d_lens.deploy import namespace_pool
 
@@ -3937,7 +3937,7 @@ def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_sc
             answered = []
             for item in body["items"]:
                 attrs = item["spec"]["resourceAttributes"]
-                # The edit identity may not create/patch/delete cluster-scoped PVs.
+                # The edit identity may not manage cluster-scoped PVs.
                 allowed = not (
                     attrs["resource"] == "persistentvolumes" and attrs["verb"] in {"create", "patch", "delete"}
                 )
@@ -3959,13 +3959,7 @@ def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_sc
 
     async def fake_states(_cluster, state, **_kwargs):
         return {
-            spec.key: {
-                "state": (
-                    component_detection.COMPONENT_STATE_ABSENT
-                    if spec.key.startswith("storage-satellites:")
-                    else component_detection.COMPONENT_STATE_SKIPPED
-                )
-            }
+            spec.key: {"state": component_detection.COMPONENT_STATE_SKIPPED}
             for spec in component_detection.component_specs(state.plan, cluster_id=_cluster.id)
         }
 
@@ -3994,7 +3988,7 @@ def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_sc
     monkeypatch.setattr(namespace_pool, "refresh_pool", fake_refresh)
     monkeypatch.setattr(namespace_pool, "pool_status", fake_status)
 
-    cluster = _cluster("storage-satellites-admin")
+    cluster = _cluster("storage-satellites-removed")
     with TestClient(app) as client:
         _store_plan(
             client,
@@ -4014,15 +4008,13 @@ def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_sc
         check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
         assert check.status_code == 200, check.text
         admin_ids = [entry["id"] for entry in check.json()["adminOperations"]]
-        assert "storage.satellites" in admin_ids
+        assert "storage.satellites" not in admin_ids
 
         remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
         assert remediation.status_code == 200, remediation.text
         script = remediation.json()["script"]
         assert "echo POOL_INIT" in script
-        assert "Pre-creating Model Cache satellites" in script
-        # Pool namespaces must exist before the satellite claims are applied.
-        assert script.index("echo POOL_INIT") < script.index("Pre-creating Model Cache satellites")
+        assert "Pre-creating Model Cache satellites" not in script
         import subprocess
 
         syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)

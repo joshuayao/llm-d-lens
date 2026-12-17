@@ -102,18 +102,21 @@ async def plan_configuration(
         # Local/remote manifests are selected by Lens' source loader, not the pinned official catalog.
         server, guide_variant = fields.get("modelServer") or "vllm", fields.get("guideVariant") or "base"
     reject_misplaced_pd_fields(fields, None if variant_id == LONE_DEPLOYMENT else variant_id)
-    if model_cache_volume_id and any(fields.get(key) for key in ("modelSource", "modelPath", "modelPvcClaimName")):
+    if model_cache_volume_id and any(
+        fields.get(key) for key in ("modelSource", "modelPath", "modelPvcClaimName", "storageVolumeId")
+    ):
         raise ToolError(
             "field_conflict",
             "model_cache_volume_id cannot be combined with explicit model storage fields.",
             field="model_cache_volume_id",
         )
-    if not fields.get("modelSource") and not fields.get("modelPath"):
+    if fields.get("storageVolumeId") and not fields.get("modelSource") and not fields.get("modelPath"):
+        fields = {**fields, "modelSource": "auto-cache"}
+    if not fields.get("modelSource") and not fields.get("modelPath") and not fields.get("storageVolumeId"):
         volume = await cached_volume(ctx, cluster_id, fields["model"], model_cache_volume_id)
         fields = {
             **fields,
             "modelSource": "auto-cache",
-            "modelPvcClaimName": volume.get("pvcName") or "",
             "modelStorageKind": volume.get("kind") or "",
             "storageVolumeId": volume["id"],
         }

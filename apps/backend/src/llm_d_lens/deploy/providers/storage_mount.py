@@ -12,7 +12,10 @@ untouched as the backward-compatible "ad-hoc" fallback.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _UNSUPPORTED_MODEL_ARGUMENTS = {"model", "model-path", "code-revision", "hf-config-path", "config", "download-dir"}
 
@@ -141,84 +144,48 @@ async def require_cached_model(
     overrides["_model_cache_dependencies"] = dependencies_by_role
 
 
-async def is_pvc_bound_in_namespace(pvc_name: str, *, namespace: str, cluster_id: str) -> bool:
-    """Return True when ``pvc_name`` already exists and is Bound in ``namespace``."""
-    import json
-
-    if not pvc_name or not namespace or not cluster_id:
-        return False
-    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError, is_unauthorized_result
-    from llm_d_lens.infrastructure.kubernetes import scoped_runner
-
-    try:
-        runner = scoped_runner(cluster_id)
-    except (FileNotFoundError, ValueError):
-        return False
-    try:
-        result = await runner.run(
-            ["kubectl", "get", "pvc", pvc_name, "--namespace", namespace, "--ignore-not-found=true", "-o", "json"],
-            timeout=15,
-        )
-    except (FileNotFoundError, OSError, TimeoutError, ValueError):
-        return False
-    if result.returncode:
-        if is_unauthorized_result(result):
-            raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
-        return False
-    if not (result.stdout or "").strip():
-        return False
-    try:
-        payload = json.loads(result.stdout)
-    except (TypeError, ValueError):
-        return False
-    return isinstance(payload, dict) and (payload.get("status") or {}).get("phase") == "Bound"
-
-
 async def resolve_mount(
     runtime: dict[str, Any], *, cluster_id: str | None, namespace: str | None = None
 ) -> dict[str, Any] | None:
-    """Resolve ``runtime.storageVolumeId`` into a mount descriptor, if present.
+    """Resolve ``runtime.storageVolumeId`` into an inline Pod mount descriptor.
 
     The returned dict has keys:
       - ``volume_source``: the Pod ``volumes[]`` entry body (merged with a
-        ``name`` key by the caller), e.g. ``{"persistentVolumeClaim": {...}}``.
+        ``name`` key by the caller), e.g. ``{"hostPath": {...}}`` or
+        ``{"nfs": {...}}``.
       - ``mount_path``: container mount path (always ``/model-cache`` today).
       - ``read_only``: whether the mount should be read-only.
-            - ``model_source``: ``"auto-cache"`` for a validated HF cache root, or
-                ``"shared-path"`` for a legacy read-only model directory.
+      - ``model_source``: ``"auto-cache"`` for a validated HF cache root, or
+        ``"shared-path"`` for a legacy read-only model directory.
 
-    Unlike an earlier revision, ``local-disk`` volumes are no longer pinned to
-    a single node: the registered ``hostPath`` is expected to resolve to an
-    identical directory on every node in the cluster (e.g. a pre-populated
-    model cache synced to all nodes), so the Pod may be scheduled anywhere.
-
-    ``namespace`` should be the actual namespace the rendered Pod will be
-    applied into (Deploy providers pass ``overrides["_deployment_namespace"]``,
-    set by ``deploy/service.py`` before calling ``render()``). PVCs are
-    namespace-scoped, but that namespace is virtually never the fixed one the
-    volume's own PVC was registered into by Storage, so without resolving a
-    namespace-local PVC here, the rendered Pod would reference a PVC that
-    doesn't exist in its own namespace and fail scheduling (see
-    ``storage.service.ensure_mount_in_namespace``). ``namespace`` is optional,
-    defaulting to ``None``, only so existing callers/tests that don't yet
-    thread it through keep working -- passing it is required to actually mount
-    successfully whenever the Deploy namespace differs from Storage's.
+    The inline body is namespace-independent, so ``namespace`` is accepted for
+    caller compatibility only.
     """
     volume_id = runtime.get("storageVolumeId")
     if not volume_id or not isinstance(volume_id, str):
         return None
-    from llm_d_lens.storage.service import _pvc_name, ensure_mount_in_namespace, get_ready_volume
+    from llm_d_lens.storage.service import get_ready_volume, resolve_mount_source
 
     volume = await get_ready_volume(volume_id, cluster_id=cluster_id)
-    read_only = volume.read_only or runtime.get("modelSource") == "auto-cache"
-    pvc_name = volume.pvc_name or (_pvc_name(volume) if isinstance(getattr(volume, "id", None), str) else "")
-    if namespace and not await is_pvc_bound_in_namespace(pvc_name, namespace=namespace, cluster_id=cluster_id or ""):
-        pvc_name = await ensure_mount_in_namespace(volume, namespace=namespace, cluster_id=cluster_id or "")
+    model_source = runtime.get("modelSource")
+    resolution = await resolve_mount_source(
+        volume,
+        cluster_id=cluster_id,
+        model_source=model_source if isinstance(model_source, str) else None,
+    )
+    if resolution.warning:
+        logger.warning(
+            "event=storage_mount_source_unverified volume_id=%s status=%s origin=%s detail=%s",
+            volume_id,
+            resolution.status,
+            resolution.source_origin,
+            resolution.warning,
+        )
     return {
-        "volume_source": {"persistentVolumeClaim": {"claimName": pvc_name}},
+        "volume_source": resolution.volume_source,
         "mount_path": "/model-cache",
-        "read_only": read_only,
+        "read_only": resolution.read_only,
         "model_source": "auto-cache"
-        if runtime.get("modelSource") == "auto-cache"
-        else ("shared-path" if read_only else "auto-cache"),
+        if model_source == "auto-cache"
+        else ("shared-path" if resolution.read_only else "auto-cache"),
     }

@@ -39,7 +39,14 @@ def workload(args=None, *, name="engine", role="serving", replicas=1):
     }
 
 
-BINDING = {"model": "example/model", "revision": "pinned", "pvcName": "weights", "namespace": "cache"}
+BINDING = {
+    "model": "example/model",
+    "revision": "pinned",
+    "storageVolumeId": "volume",
+    "namespace": "cache",
+    "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+    "pvcName": "weights",
+}
 
 
 def test_single_node_disaggregated_roles_preserve_controller_and_use_requested_sizing():
@@ -327,11 +334,55 @@ def test_model_binding_is_idempotent_and_preserves_user_resources():
     assert parsed == once
     pod = parsed[0]["spec"]["template"]["spec"]
     assert len(pod["volumes"]) == 1
+    assert pod["volumes"][0] == {
+        "name": "lens-model-cache",
+        **BINDING["volumeSource"],
+    }
     assert pod["containers"][0]["args"][0] == "example/model"
     assert "--revision=pinned" in pod["containers"][0]["args"]
+    assert pod["containers"][0]["volumeMounts"] == [
+        {"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}
+    ]
     pod["containers"][0]["volumeMounts"][0]["readOnly"] = False
     with pytest.raises(GuideError, match="Conflicting"):
         composition.bind_model(parsed, BINDING)
+
+
+def test_bind_model_replaces_matching_legacy_pvc_and_rejects_other_claims():
+    parsed = [workload()]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+        }
+    ]
+    pod["containers"][0]["volumeMounts"] = [{"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}]
+    composition.bind_model(parsed, BINDING)
+    assert pod["volumes"] == [{"name": "lens-model-cache", **BINDING["volumeSource"]}]
+
+    legacy = [workload()]
+    legacy_pod = legacy[0]["spec"]["template"]["spec"]
+    legacy_pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": "another-claim"},
+        }
+    ]
+    with pytest.raises(GuideError, match="Conflicting lens-model-cache volume"):
+        composition.bind_model(legacy, BINDING)
+
+    unresolved = [workload()]
+    unresolved_pod = unresolved[0]["spec"]["template"]["spec"]
+    unresolved_pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+        }
+    ]
+    binding_without_claim = {key: value for key, value in BINDING.items() if key != "pvcName"}
+    with pytest.raises(GuideError, match="Conflicting lens-model-cache volume"):
+        composition.bind_model(unresolved, binding_without_claim)
 
 
 def test_effective_facts_are_role_scoped_and_not_runtime_success():
@@ -819,7 +870,10 @@ async def test_compose_binds_only_the_precise_tokenizer_pool_and_rebinds_edited_
     assert pods["other-tokenizer"] == other["spec"]["template"]["spec"]
 
     tokenizer["args"][0] = "stale/model"
-    pods["tokenizer"]["volumes"][0]["persistentVolumeClaim"]["claimName"] = "stale"
+    pods["tokenizer"]["volumes"][0] = {
+        "name": "lens-model-cache",
+        "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+    }
     body["finalConfiguration"] = {"baseChecksum": result["compositionChecksum"], "content": composition.dump(docs)}
     edited = await composition.compose(None, body)
     assert edited["files"][0]["content"] == result["files"][0]["content"]
@@ -1541,9 +1595,10 @@ def test_discover_remote_environment_device_classes_verification_and_401(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
+async def test_model_binding_resolves_inline_sources_across_namespaces(monkeypatch):
     from llm_d_lens.model_cache import router as model_cache_router
     from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
 
     async def fake_require_internal(_request, _path):
         return None
@@ -1558,25 +1613,43 @@ async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
             "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
         }
 
+    def no_runner(_cluster_id):
+        raise FileNotFoundError("no kubeconfig")
+
     monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
     monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
-
-    for volume_payload in (
-        {
-            "id": "vol-1",
-            "clusterId": "cluster-1",
-            "status": "ready",
-            "pvcName": "prism-storage-vol-1",
-            "localDisk": {"hostPath": "/data/models", "namespace": "lens-edit"},
-        },
-        {
-            "id": "vol-1",
-            "clusterId": "cluster-1",
-            "status": "ready",
-            "pvcName": "prism-storage-vol-1",
-            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
-        },
-    ):
+    monkeypatch.setattr(storage_service, "scoped_runner", no_runner)
+    cases = (
+        (
+            {
+                "id": "vol-1",
+                "clusterId": "cluster-1",
+                "name": "models",
+                "status": "ready",
+                "kind": "local-disk",
+                "capacity": "10Gi",
+                "readOnly": True,
+                "purposes": ["model-cache"],
+                "localDisk": {"hostPath": "/data/models", "namespace": "lens-edit"},
+            },
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+        ),
+        (
+            {
+                "id": "vol-1",
+                "clusterId": "cluster-1",
+                "name": "models",
+                "status": "ready",
+                "kind": "nfs",
+                "capacity": "10Gi",
+                "readOnly": True,
+                "purposes": ["model-cache"],
+                "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+            },
+            {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+        ),
+    )
+    for volume_payload, expected_source in cases:
 
         async def fake_get_volume(_volume_id, _request, _payload=volume_payload):
             return _payload
@@ -1584,10 +1657,207 @@ async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
         monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
         binding = await composition.model_binding(
             None,
-            {"clusterId": "cluster-1", "namespace": "lens-edit", "modelCacheEntryId": "mc-1"},
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
         )
-        assert binding["namespace"] == "lens-edit"
-        assert binding["pvcName"] == "prism-storage-vol-1"
+        assert binding["namespace"] == "deploy-ns"
+        assert binding["volumeSource"] == expected_source
+        assert binding["storageVolumeId"] == "vol-1"
+        assert "pvcName" not in binding
+
+
+@pytest.mark.asyncio
+async def test_model_binding_reports_storage_auth_failure_as_401(monkeypatch):
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.model_cache import router as model_cache_router
+    from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
+
+    async def fake_require_internal(_request, _path):
+        return None
+
+    async def fake_get_entry(entry_id, _request):
+        return {
+            "id": entry_id,
+            "clusterId": "cluster-1",
+            "storageVolumeId": "vol-1",
+            "status": "ready",
+            "nodeProgress": [{"node": "*", "status": "ready"}],
+            "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
+        }
+
+    async def fake_get_volume(_volume_id, _request):
+        return {
+            "id": "vol-1",
+            "clusterId": "cluster-1",
+            "name": "models",
+            "status": "ready",
+            "kind": "nfs",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+
+    async def unauthorized(*_args, **_kwargs):
+        raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+
+    monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
+    monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
+    monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
+    monkeypatch.setattr(storage_service, "resolve_mount_source", unauthorized)
+    response = await source_response(
+        composition.model_binding(
+            None,
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
+        )
+    )
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("level", "volume", "allowed"),
+    [
+        ("baseline", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, True),
+        (
+            "baseline",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+        ("restricted", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, False),
+        (
+            "restricted",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+    ],
+)
+def test_check_target_enforces_pod_security_for_inline_storage(monkeypatch, level, volume, allowed):
+    parsed = [workload(replicas=1)]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["volumes"] = [{"name": "model-cache", **volume}]
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl(args, **kwargs):
+        if args[:2] == ["get", "namespace"]:
+            return SimpleNamespace(
+                ok=True,
+                stdout=json.dumps(
+                    {
+                        "metadata": {
+                            "name": "lens-deploy-1",
+                            "labels": {"pod-security.kubernetes.io/enforce": level},
+                        }
+                    }
+                ),
+                stderr="",
+            )
+        return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl)
+    body = {"clusterId": "fixture", "clusterSessionId": "session", "namespace": "lens-deploy-1"}
+    if allowed:
+        result = asyncio.run(composition.check_target(None, body, parsed))
+        assert result["demand"] == {}
+        assert not any("Pod Security" in warning for warning in result["warnings"])
+    else:
+        with pytest.raises(GuideError, match="Pod Security"):
+            asyncio.run(composition.check_target(None, body, parsed))
+
+
+def test_check_target_uses_planned_namespace_labels_and_warns_when_unreadable(monkeypatch):
+    parsed = [
+        {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "lens-deploy-1",
+                "labels": {"pod-security.kubernetes.io/enforce": "restricted"},
+            },
+        },
+        workload(replicas=1),
+    ]
+    parsed[1]["spec"]["template"]["spec"]["volumes"] = [
+        {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}
+    ]
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        if args[:2] == ["get", "namespace"]:
+            return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+        return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    body = {"clusterId": "fixture", "clusterSessionId": "session", "namespace": "lens-deploy-1"}
+    with pytest.raises(GuideError, match="Pod Security"):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+    parsed[0]["metadata"]["labels"] = {}
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert any("could not be read" in warning for warning in result["warnings"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry_override",
+    [
+        {"pendingSyncNodes": ["node-2"]},
+        {"nodeProgress": [{"node": "node-1", "status": "ready"}, {"node": "node-2", "status": "downloading"}]},
+        {"status": "downloading"},
+    ],
+)
+async def test_model_binding_rejects_pending_sync_and_unready_entries(monkeypatch, entry_override):
+    from llm_d_lens.model_cache import router as model_cache_router
+    from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
+
+    async def fake_require_internal(_request, _path):
+        return None
+
+    entry = {
+        "id": "mc-1",
+        "clusterId": "cluster-1",
+        "storageVolumeId": "vol-1",
+        "status": "ready",
+        "nodeProgress": [{"node": "*", "status": "ready"}],
+        "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
+        **entry_override,
+    }
+    volume = {
+        "id": "vol-1",
+        "clusterId": "cluster-1",
+        "name": "models",
+        "status": "ready",
+        "kind": "nfs",
+        "capacity": "10Gi",
+        "readOnly": True,
+        "purposes": ["model-cache"],
+        "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+    }
+
+    async def fake_get_entry(_entry_id, _request):
+        return entry
+
+    async def fake_get_volume(_volume_id, _request):
+        return volume
+
+    monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
+    monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
+    monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
+    monkeypatch.setattr(
+        storage_service, "scoped_runner", lambda _cluster_id: (_ for _ in ()).throw(FileNotFoundError("missing"))
+    )
+    with pytest.raises(GuideError, match="ready and synchronized") as error:
+        await composition.model_binding(
+            None,
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
+        )
+    assert error.value.status == 409
 
 
 @pytest.mark.asyncio

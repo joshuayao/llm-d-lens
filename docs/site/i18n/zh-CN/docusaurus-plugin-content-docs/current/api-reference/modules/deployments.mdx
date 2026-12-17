@@ -48,9 +48,10 @@ DisaggregatedSet 用例给出 `caseIndex`、`workload`、`slices`、`maxFeasible
 的估算，未知时为 `null`）、`placementPolicy`、`sliceRouting`（冻结的 Router values 包含亲和评分器时为
 `prefer`）、`roles`、`sliceRequests`、`acceleratorResources` 和 `placement`（每 Slice 的模拟 Pod 放置，含节点和域）。
 
-`storageResources` 包含已审核的附属 PV/PVC 清单；存储定义变化或已有 PV 同名冲突会被拒绝。
-`secretReference` 标识凭据来源，不含凭据字节，也不冻结凭据轮换。准备阶段拒绝将 dynamic-pvc
-镜像到新的部署命名空间。
+`storageResources` 保持为空，因为 Model Cache 卷在 serving Pod 中内联挂载，不会生成附属
+PV/PVC 清单。仍携带命名空间级存储清单或缺少内联挂载契约的旧 prepared plan 需要重新准备。
+`secretReference` 标识凭据来源，不含凭据字节，也不冻结凭据轮换。准备阶段会拒绝
+`dynamic-pvc` Model Cache 卷以及无法内联挂载的源。
 
 用例还包含可选的 `comparisonBudget`。既有用例重试接口
 对审核部署返回同样的审核响应，拒绝内联模型令牌，需轮换已配置的 Secret 来源。将返回的
@@ -110,7 +111,7 @@ async def probe_execution(execution_id, authenticated_request):
 的 P/D 路由与 KV 传输；没有关联证据时，这些维度保持未知。冻结执行跳过 Helm CRD 安装和
 hooks，兼容控制器与 CRD 需单独安装。审核仅接受已分类的命名空间级资源，拒绝嵌入的 Secret
 对象（包括嵌套 List）及其他命名空间。命名空间所有权标记防止清理已有或被替换的命名空间。
-计划唯一单独生成的集群级资源是经过审核的存储附属 PV；不接受任意集群级 YAML。
+Model Cache 存储在审核工作负载清单中内联挂载；计划不生成单独的集群级资源，也不接受任意集群级 YAML。
 
 对于已注入探针的 vLLM 0.26.0 NIXL pull worker，通过判定要求：响应与 decode 请求唯一对应、
 远端 prefill 请求身份明确、全部 TP rank 的非空接收完成及发送端确认、Pod/引擎身份稳定、
@@ -3573,8 +3574,8 @@ AIC 结果解析会在序列化前规范化缺失的可选数据值，并拒绝�
 | `POST /api/v1/deployments/namespace-claims` | 请求体：`cluster_id`。为部署草稿锁定第一个空闲池命名空间，返回 `claimId`、`namespace`、`state`、`leaseDurationSeconds`、`expiresAt`、`warnings` 和 `available`。池耗尽错误会携带 `adminScript`。 |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | 声明心跳。延长 Lease；过期时重新锁定；或改分配另一个命名空间，并返回 `reallocated: true`、`previousNamespace` 和 `message`。 |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | 立即释放配置声明，并返回命名空间是否回到池中。已占用的声明必须通过删除其部署来释放。 |
-| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、可选 `namespace_claim_id`（`namespaceClaimId`）、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`，以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查（包括 Lease 动词和池空盘检查），返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`missing`、`adminOperations`、`userOperations` 和 `warnings`。挂载存储卷时，检查会短暂等待刚创建的 satellite PVC 绑定；一旦为 Bound，即使无法读取集群级 PV，也不会再产生就绪警告。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
-| `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于为已声明的池命名空间授权：命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`、可选静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。它不会创建池命名空间本身。 |
+| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、可选 `namespace_claim_id`（`namespaceClaimId`）、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`、`uses_pvc_resources`（`usesPvcResources`），以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查（包括 Lease 动词和池空盘检查），返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`storageVolumeId`、`usesStorage`、`usesPvcResources`、`missing`、`adminOperations`、`userOperations` 和 `warnings`。`uses_pvc_resources` 从 manifest 或部署包中实际的 PersistentVolumeClaim 文档或 PVC 卷派生，因此内联 Model Cache 挂载无需 PVC 权限或绑定等待。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
+| `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于为已声明的池命名空间授权：命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。它不会创建池命名空间本身，且对内联 Model Cache 挂载省略存储 PV/PVC 资源。 |
 | `POST /api/v1/deployments/admin-handoff/verify` | 接收目标字段以及可选的 `expected_digest`（`expectedDigest`）。验证已声明命名空间中的 `lens-deployment-bootstrap` 标记 `ConfigMap` 及所需的命名空间级 SSAR 权限，返回 `verified`、`sufficient`、`status`（`verified`、`pending` 或 `stale`）、`remainingOperations`、`missing`、`marker`、`warnings` 和 `message`。 |
 | `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | 接收 `cleanupDigest`（`cleanup_digest`）、`deleteRecordOnVerify`（`delete_record_on_verify`）和 `forceDeleteRecord`（`force_delete_record`）。在运行清理脚本后验证该部署的资源已移除（或在 `canVerifyMarker` 为 `false` 且 `forceDeleteRecord` 为 `true` 时删除记录），返回 `verified`、`deleted`、`status`（`deleted`、`verified` 或 `pending_admin_cleanup`）、`remainingOperations`、`marker`、`canVerifyMarker`、`warnings` 和 `message`。池命名空间、其 RBAC 和标记保留。 |
 

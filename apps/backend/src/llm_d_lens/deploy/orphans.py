@@ -528,50 +528,6 @@ async def cleanup_in_namespace_resources(
     return sorted({ref.split("/", 1)[0] for ref in result.get("deleted") or ()})
 
 
-async def delete_satellite_pv(
-    cluster_id: str,
-    namespace: str,
-    storage_volume_id: str | None,
-    *,
-    runner: Any = None,
-) -> dict[str, Any]:
-    """Best-effort delete of one deployment namespace's Lens-created satellite PV.
-
-    A non-admin kubeconfig gets a permission error; the PV then stays Released
-    and the next bootstrap (or ``ensure_mount_in_namespace``) resets it. Only a
-    PV carrying the volume's Lens label is ever named here.
-    """
-    if not storage_volume_id:
-        return {"deleted": False, "reason": "no_storage_volume"}
-    from llm_d_lens.storage.contracts import StorageVolumeKind
-    from llm_d_lens.storage.service import _satellite_pv_name
-    from llm_d_lens.storage.store import default_store
-
-    volume = default_store().get(storage_volume_id)
-    if volume is None or volume.cluster_id != cluster_id:
-        return {"deleted": False, "reason": "storage_volume_not_found"}
-    if volume.kind not in {StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS}:
-        return {"deleted": False, "reason": "satellite_not_applicable"}
-    pv_name = _satellite_pv_name(volume, namespace=namespace)
-    active = runner or scoped_runner(cluster_id)
-    try:
-        result = await active.run(
-            ["kubectl", "delete", "pv", pv_name, "--ignore-not-found=true"],
-            timeout=30,
-        )
-    except (FileNotFoundError, TimeoutError, OSError) as error:
-        return {"deleted": False, "pvName": pv_name, "reason": f"unreachable: {error}"}
-    if result.returncode == 0:
-        return {"deleted": True, "pvName": pv_name}
-    detail = (result.stderr or result.stdout or "").strip()
-    _raise_if_unauthorized(result)
-    from llm_d_lens.cluster.service import _is_forbidden_output
-
-    if _is_forbidden_output(result):
-        return {"deleted": False, "pvName": pv_name, "reason": "permission_denied", "error": detail}
-    return {"deleted": False, "pvName": pv_name, "reason": "delete_failed", "error": detail}
-
-
 def _cluster_rbac_owned_by_deployment(
     item: Mapping[str, Any],
     namespace: str,
@@ -800,7 +756,6 @@ async def detect_cluster_cleanup_targets(
 ) -> list[dict[str, Any]]:
     """Build ordered cluster-scoped cleanup targets for ``namespace``."""
     target_ns = _require_deletable_namespace(namespace, cluster_id=cluster_id)
-    active_runner = runner if runner is not None else scoped_runner(cluster_id)
     operations: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -848,56 +803,6 @@ async def detect_cluster_cleanup_targets(
             entry["kind"],
             entry["name"],
         )
-
-    if storage_volume_id:
-        try:
-            from llm_d_lens.storage.contracts import StorageVolumeKind
-            from llm_d_lens.storage.service import _satellite_pv_name, get_ready_volume
-
-            volume = await get_ready_volume(storage_volume_id, cluster_id=cluster_id)
-            if volume.kind in {StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS}:
-                pv_name = _satellite_pv_name(volume, namespace=target_ns)
-                add_op(
-                    "cleanup.satellite_pv",
-                    f"Delete satellite PersistentVolume {pv_name}",
-                    "persistentvolume",
-                    pv_name,
-                )
-        except Exception as storage_err:
-            import logging
-
-            logging.getLogger(__name__).debug("Skipping satellite PV probe for %s: %s", target_ns, storage_err)
-
-    try:
-        pv_res = await active_runner.run(
-            [
-                "kubectl",
-                "get",
-                "pv",
-                "-l",
-                f"prism.ai/storage-mount-namespace={target_ns}",
-                "-o",
-                "json",
-            ],
-            timeout=15,
-        )
-    except (FileNotFoundError, TimeoutError, OSError):
-        pv_res = None
-    if isinstance(pv_res, CommandResult):
-        _raise_if_unauthorized(pv_res)
-        if pv_res.returncode == 0 and pv_res.stdout:
-            try:
-                for item in json.loads(pv_res.stdout).get("items") or ():
-                    pv_name = (item.get("metadata") or {}).get("name")
-                    if isinstance(pv_name, str) and pv_name:
-                        add_op(
-                            f"cleanup.pv.{pv_name}",
-                            f"Delete satellite PersistentVolume {pv_name}",
-                            "persistentvolume",
-                            pv_name,
-                        )
-            except (ValueError, AttributeError):
-                pass
 
     add_op(
         "cleanup.namespace_contents",

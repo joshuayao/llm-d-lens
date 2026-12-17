@@ -231,6 +231,7 @@ def test_ssar_preflight_admin_sufficient_and_non_admin_denied(monkeypatch):
         cluster_id="cluster-a",
         namespace="lens-deploy-45",
         uses_storage=True,
+        uses_pvc_resources=True,
         uses_lws=True,
         uses_router=True,
     )
@@ -1400,7 +1401,6 @@ def test_generate_bootstrap_script_resolves_prepared_request_from_prepared_plan(
             "usesRouter": False,
             "usesLws": True,
             "usesStorage": False,
-            "satelliteStorage": None,
             "warnings": [],
         }
 
@@ -2205,7 +2205,6 @@ def test_epp_auth_delegator_namespace_group_bootstrap_digest_compat_and_hints(mo
             "eppServiceAccounts": ["optimized-baseline-epp"],
         },
         epp_service_accounts=["very-long-truncated-release-name-epp"],
-        satellite_storage=None,
     )
     epp_op = next(op for op in ns_wide_ops if op["id"] == "deploy.epp_auth_delegator")
     assert epp_op["required"] is False
@@ -2225,7 +2224,6 @@ def test_epp_auth_delegator_namespace_group_bootstrap_digest_compat_and_hints(mo
             "eppServiceAccounts": ["optimized-baseline-epp"],
         },
         epp_service_accounts=["optimized-baseline-epp"],
-        satellite_storage=None,
     )
     assert next(op for op in legacy_match_ops if op["id"] == "deploy.epp_auth_delegator")["required"] is False
 
@@ -2241,7 +2239,6 @@ def test_epp_auth_delegator_namespace_group_bootstrap_digest_compat_and_hints(mo
             "eppServiceAccounts": ["optimized-baseline-epp"],
         },
         epp_service_accounts=["other-epp"],
-        satellite_storage=None,
     )
     assert next(op for op in legacy_mismatch_ops if op["id"] == "deploy.epp_auth_delegator")["required"] is True
 
@@ -2271,7 +2268,6 @@ def test_stale_pool_marker_with_matching_subject_and_covering_binding_is_valid()
         namespace_exists=True,
         marker=marker,
         epp_service_accounts=["optimized-baseline-epp"],
-        satellite_storage=None,
         epp_coverage=coverage,
     )
     assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is False
@@ -2329,7 +2325,6 @@ def test_marker_epp_coverage_is_identity_independent_but_requester_rbac_keeps_th
             namespace_exists=True,
             marker=marker_data,
             epp_service_accounts=accounts,
-            satellite_storage=None,
             # None mirrors a 403 on ClusterRoleBindings listing.
             epp_coverage=None,
         )
@@ -2374,7 +2369,6 @@ def test_live_narrowed_epp_coverage_requires_admin_op() -> None:
             "eppServiceAccounts": ["other-epp"],
         },
         epp_service_accounts=["optimized-baseline-epp"],
-        satellite_storage=None,
         epp_coverage={"lens-deploy-01": {"other-epp"}},
     )
     assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is True
@@ -2448,1142 +2442,137 @@ def test_reconcile_pool_labels_applies_removes_stale_and_honors_permissions(monk
     assert created.marker_payload == json.dumps({"team": "ai"}, sort_keys=True)
 
 
-def test_deployment_bootstrap_script_resets_a_released_satellite_pv() -> None:
-    import subprocess
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.storage.contracts import NfsSpec, StorageVolume, StorageVolumeKind, StorageVolumeStatus
-    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-cache1",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.NFS,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        nfs=NfsSpec(server="nfs.example.test", path="/exports/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-cache1",
-    )
-    satellite = {
-        "volumeId": volume.id,
-        "pvName": _satellite_pv_manifest(volume, namespace=namespace)["metadata"]["name"],
-        "pvcName": "prism-storage-storage-cache1",
-        "pvcBound": False,
-        "pvNeedsReset": True,
-        "pvSpecMatches": True,
-        "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
-        "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
-    }
-    rendered = caps.render_deployment_bootstrap_script(
-        cluster_id="cluster-a",
-        namespace=namespace,
-        identity={"kind": "User", "name": "alice", "subject": "alice", "overrideRequired": False},
-        satellite_storage=satellite,
-        admin_operations=("deploy.satellite_storage",),
-        namespace_exists=True,
-    )
-    script = rendered["script"]
-
-    assert 'PV_EXISTS="$(kubectl get pv "$PV_NAME" --ignore-not-found=true -o name)"' in script
-    assert (
-        'OWNER="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.metadata.labels.prism\\.ai/storage-volume-id}\')"' in script
-    )
-    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
-    assert (
-        'for accepted in $ACCEPTED_STORAGE_VOLUME_IDS; do [ "$OWNER" = "$accepted" ] && OWNER_ACCEPTED=true; done'
-        in script
-    )
-    assert 'if [ "$OWNER_ACCEPTED" != true ]; then' in script
-    assert 'CLAIM_UID="$(kubectl get pv "$PV_NAME" -o jsonpath=\'{.spec.claimRef.uid}\')"' in script
-    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
-    assert 'PVC_OWNER="$(kubectl get pvc "$PVC_NAME" --namespace "$TARGET_NAMESPACE"' in script
-    assert 'if [ "$PVC_ACCEPTED" != true ]; then' in script
-    assert "Refusing to delete PersistentVolumeClaim $PVC_NAME" in script
-    assert script.index("kubectl patch pv") < script.index("kubectl apply -f - <<'LENS_STORAGE")
-    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
-    assert syntax.returncode == 0, syntax.stderr
-
-
-def test_verify_reports_the_released_satellite_pv_reason() -> None:
-    from llm_d_lens.deploy import capabilities as caps
-
-    report = {
-        "namespace": "lens-deploy-01",
-        "sufficient": True,
-        "marker": {"present": True, "status": "complete", "verified": True},
-        "satelliteStorage": {
-            "volumeId": "storage-cache1",
-            "pvcName": "prism-storage-storage-cache1",
-            "pvcBound": False,
-            "pvPhase": "Released",
-            "pvNeedsReset": True,
-            "reason": (
-                "Satellite PersistentVolume prism-storage-storage-cache1-mnt-lens-deploy-01 is Released "
-                "and its claimRef UID old-uid does not match the live PVC UID new-uid; it must be reset "
-                "before the PVC can bind."
-            ),
-        },
-    }
-
-    verified, status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
-        report,
-        expected_digest=None,
-    )
-
-    assert verified is False
-    assert status == "pending"
-    assert any("claimRef UID" in warning and "Re-run" in warning for warning in warnings)
-
-
-def test_resolve_satellite_storage_reports_a_released_pv_as_needing_reset() -> None:
-    import asyncio
-    import json
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
-    from llm_d_lens.storage.store import default_store
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-reuse1",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-reuse1",
-    )
-    default_store().create(volume)
-    desired_pv = _satellite_pv_manifest(volume, namespace=namespace)
-    desired_pvc = _satellite_pvc_manifest(volume, namespace=namespace)
-    released = {
-        **desired_pv,
-        "spec": {
-            **desired_pv["spec"],
-            "claimRef": {"namespace": namespace, "name": desired_pvc["metadata"]["name"], "uid": "old-uid"},
-        },
-        "status": {"phase": "Released"},
-    }
-    pending = {
-        **desired_pvc,
-        "metadata": {**desired_pvc["metadata"], "uid": "new-uid"},
-        "status": {"phase": "Pending"},
-    }
-
-    class Runner:
-        async def run(self, argv, **_kwargs):
-            from llm_d_lens.infrastructure.process import CommandResult
-
-            joined = " ".join(str(arg) for arg in argv)
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
-                return CommandResult(tuple(argv), 0, json.dumps(released), "")
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
-                return CommandResult(tuple(argv), 0, json.dumps(pending), "")
-            raise AssertionError(joined)
-
-    status = asyncio.run(
-        caps._resolve_satellite_storage(
-            "cluster-a",
-            volume.id,
-            namespace,
-            runner=Runner(),
-        )
-    )
-
-    assert status is not None
-    assert status["pvcBound"] is False
-    assert status["pvPhase"] == "Released"
-    assert status["pvNeedsReset"] is True
-    assert "Released" in status["reason"]
-    # The deploy bootstrap recovery accepts the current id and adopted aliases.
-    assert volume.id in status["acceptedOwnerIds"]
-
-
-def test_bound_satellite_pvc_is_ready_despite_an_unreadable_pv() -> None:
-    import asyncio
-    import json
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.infrastructure.process import CommandResult
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
-    from llm_d_lens.storage.store import default_store
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-bound1",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-bound1",
-    )
-    default_store().create(volume)
-    bound_pvc = {
-        **_satellite_pvc_manifest(volume, namespace=namespace),
-        "status": {"phase": "Bound"},
-    }
-
-    class Runner:
-        async def run(self, argv, **_kwargs):
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
-                return CommandResult(
-                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumes is forbidden"
-                )
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
-                return CommandResult(tuple(argv), 0, json.dumps(bound_pvc), "")
-            raise AssertionError(" ".join(str(arg) for arg in argv))
-
-    status = asyncio.run(caps._resolve_satellite_storage("cluster-a", volume.id, namespace, runner=Runner()))
-
-    assert status is not None
-    assert status["pvcBound"] is True
-    # A Bound PVC implies its PV exists; the edit identity need not read the
-    # cluster-scoped PV for readiness.
-    assert status["pvExists"] is True
-    assert status["reason"] is None
-
-    # A pre-created Bound satellite therefore generates no administrator
-    # storage operation: the pool namespace Role only needs PVC get.
-    specs = caps._ssar_operation_specs(
-        namespace=namespace,
-        uses_storage=True,
-        uses_router=False,
-        uses_lws=False,
-        namespace_exists=True,
-        marker={"present": True, "status": "complete", "verified": True},
-        epp_service_accounts=(),
-        satellite_storage=status,
-        epp_bound=True,
-    )
-    satellite_spec = next(spec for spec in specs if spec["id"] == "deploy.satellite_storage")
-    assert satellite_spec["required"] is False
-    assert satellite_spec["keys"] == []
-
-    verified, verification_status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
-        {
-            "namespace": namespace,
-            "sufficient": True,
-            "marker": {"present": True, "status": "completed", "verified": True},
-            "satelliteStorage": status,
-        },
-        expected_digest=None,
-    )
-    assert verified is True
-    assert verification_status == "verified"
-    assert warnings == []
-    assert (
-        status["pvManifest"]["metadata"]["name"]
-        == _satellite_pv_manifest(volume, namespace=namespace)["metadata"]["name"]
-    )
-
-
-def test_verify_waits_for_a_just_created_satellite_pvc_to_bind(monkeypatch) -> None:
-    import asyncio
-    import json
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.infrastructure.process import CommandResult
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pvc_manifest
-    from llm_d_lens.storage.store import default_store
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-binding1",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-binding1",
-    )
-    default_store().create(volume)
-    pending_pvc = {
-        **_satellite_pvc_manifest(volume, namespace=namespace),
-        "status": {"phase": "Pending"},
-    }
-    bound_pvc = {
-        **_satellite_pvc_manifest(volume, namespace=namespace),
-        "status": {"phase": "Bound"},
-    }
-
-    class Runner:
-        def __init__(self) -> None:
-            self.pvc_reads = 0
-
-        async def run(self, argv, **_kwargs):
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
-                return CommandResult(
-                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumes is forbidden"
-                )
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
-                self.pvc_reads += 1
-                payload = bound_pvc if self.pvc_reads > 1 else pending_pvc
-                return CommandResult(tuple(argv), 0, json.dumps(payload), "")
-            raise AssertionError(" ".join(str(arg) for arg in argv))
-
-    runner = Runner()
-    monkeypatch.setattr(caps, "SATELLITE_BIND_POLL_SECONDS", 0)
-    status = asyncio.run(
-        caps._resolve_satellite_storage(
-            "cluster-a",
-            volume.id,
-            namespace,
-            runner=runner,
-            wait_for_bind_seconds=1,
-        )
-    )
-
-    assert runner.pvc_reads == 2
-    assert status is not None
-    assert status["pvcBound"] is True
-    assert status["reason"] is None
-
-
-def test_pending_satellite_pvc_reports_a_precise_binding_message() -> None:
-    import asyncio
-    import json
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.infrastructure.process import CommandResult
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pvc_manifest
-    from llm_d_lens.storage.store import default_store
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-binding-pending",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-binding-pending",
-    )
-    default_store().create(volume)
-    pending_pvc = {
-        **_satellite_pvc_manifest(volume, namespace=namespace),
-        "status": {"phase": "Pending"},
-    }
-
-    class Runner:
-        async def run(self, argv, **_kwargs):
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
-                return CommandResult(
-                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumes is forbidden"
-                )
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
-                return CommandResult(tuple(argv), 0, json.dumps(pending_pvc), "")
-            raise AssertionError(" ".join(str(arg) for arg in argv))
-
-    status = asyncio.run(caps._resolve_satellite_storage("cluster-a", volume.id, namespace, runner=Runner()))
-    assert status is not None
-    assert status["pvcBound"] is False
-    assert "still binding" in status["reason"]
-
-    verified, verification_status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
-        {
-            "namespace": namespace,
-            "sufficient": True,
-            "marker": {"present": True, "status": "completed", "verified": True},
-            "satelliteStorage": status,
-        },
-        expected_digest=None,
-    )
-    assert verified is False
-    assert verification_status == "pending"
-    assert any("still binding" in warning and "Re-check in a few seconds" in warning for warning in warnings)
-    assert not any("cannot read PersistentVolume" in warning for warning in warnings)
-
-
-def test_unreadable_satellite_pvc_does_not_poll_or_claim_binding(monkeypatch) -> None:
-    import asyncio
-    import json
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.infrastructure.process import CommandResult
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pv_manifest
-    from llm_d_lens.storage.store import default_store
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-pvc-forbidden",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-pvc-forbidden",
-    )
-    default_store().create(volume)
-    bound_pv = {
-        **_satellite_pv_manifest(volume, namespace=namespace),
-        "status": {"phase": "Bound"},
-    }
-
-    class Runner:
-        async def run(self, argv, **_kwargs):
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
-                return CommandResult(tuple(argv), 0, json.dumps(bound_pv), "")
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
-                return CommandResult(
-                    tuple(argv), 1, "", "Error from server (Forbidden): persistentvolumeclaims is forbidden"
-                )
-            raise AssertionError(" ".join(str(arg) for arg in argv))
-
-    sleeps: list[float] = []
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(caps.asyncio, "sleep", fake_sleep)
-    status = asyncio.run(
-        caps._resolve_satellite_storage(
-            "cluster-a",
-            volume.id,
-            namespace,
-            runner=Runner(),
-            wait_for_bind_seconds=5,
-        )
-    )
-
-    assert sleeps == []
-    assert status is not None
-    assert status["pvcExists"] is False
-    assert "cannot read PersistentVolumeClaim" in status["reason"]
-
-    _verified, _status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
-        {
-            "namespace": namespace,
-            "sufficient": True,
-            "marker": {"present": True, "status": "completed", "verified": True},
-            "satelliteStorage": status,
-        },
-        expected_digest=None,
-    )
-    assert any("cannot read PersistentVolumeClaim" in warning for warning in warnings)
-    assert any("Re-run" in warning for warning in warnings)
-    assert not any("still binding" in warning or "Re-check in a few seconds" in warning for warning in warnings)
-
-
-def test_stale_satellite_pv_does_not_poll_or_claim_binding(monkeypatch) -> None:
-    import asyncio
-    import json
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.infrastructure.process import CommandResult
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
-    from llm_d_lens.storage.store import default_store
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-stale-pv",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-stale-pv",
-    )
-    default_store().create(volume)
-    desired_pv = _satellite_pv_manifest(volume, namespace=namespace)
-    desired_pvc = _satellite_pvc_manifest(volume, namespace=namespace)
-    released_pv = {
-        **desired_pv,
-        "spec": {
-            **desired_pv["spec"],
-            "claimRef": {"namespace": namespace, "name": desired_pvc["metadata"]["name"], "uid": "old-uid"},
-        },
-        "status": {"phase": "Released"},
-    }
-    pending_pvc = {
-        **desired_pvc,
-        "metadata": {**desired_pvc["metadata"], "uid": "new-uid"},
-        "status": {"phase": "Pending"},
-    }
-
-    class Runner:
-        async def run(self, argv, **_kwargs):
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
-                return CommandResult(tuple(argv), 0, json.dumps(released_pv), "")
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
-                return CommandResult(tuple(argv), 0, json.dumps(pending_pvc), "")
-            raise AssertionError(" ".join(str(arg) for arg in argv))
-
-    sleeps: list[float] = []
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(caps.asyncio, "sleep", fake_sleep)
-    status = asyncio.run(
-        caps._resolve_satellite_storage(
-            "cluster-a",
-            volume.id,
-            namespace,
-            runner=Runner(),
-            wait_for_bind_seconds=5,
-        )
-    )
-
-    assert sleeps == []
-    assert status is not None
-    assert status["pvcExists"] is True
-    assert status["pvNeedsReset"] is True
-    assert "Released" in status["reason"]
-
-    _verified, _status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
-        {
-            "namespace": namespace,
-            "sufficient": True,
-            "marker": {"present": True, "status": "completed", "verified": True},
-            "satelliteStorage": status,
-        },
-        expected_digest=None,
-    )
-    assert any("Released" in warning and "Re-run" in warning for warning in warnings)
-    assert not any("still binding" in warning for warning in warnings)
-
-
-def test_absent_satellite_pvc_does_not_poll_or_claim_binding(monkeypatch) -> None:
-    import asyncio
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.infrastructure.process import CommandResult
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.store import default_store
-
-    volume = StorageVolume(
-        id="storage-pvc-absent",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-pvc-absent",
-    )
-    default_store().create(volume)
-
-    class Runner:
-        async def run(self, argv, **_kwargs):
-            if argv[:2] == ["kubectl", "get"] and argv[2] in {"pv", "pvc"}:
-                return CommandResult(tuple(argv), 0, "", "")
-            raise AssertionError(" ".join(str(arg) for arg in argv))
-
-    sleeps: list[float] = []
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(caps.asyncio, "sleep", fake_sleep)
-    status = asyncio.run(
-        caps._resolve_satellite_storage(
-            "cluster-a",
-            volume.id,
-            "lens-deploy-01",
-            runner=Runner(),
-            wait_for_bind_seconds=5,
-        )
-    )
-
-    assert sleeps == []
-    assert status is not None
-    assert status["pvcExists"] is False
-    assert status["reason"] is None
-
-    _verified, _status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
-        {
-            "namespace": "lens-deploy-01",
-            "sufficient": True,
-            "marker": {"present": True, "status": "completed", "verified": True},
-            "satelliteStorage": status,
-        },
-        expected_digest=None,
-    )
-    assert any("not Bound" in warning and "Re-run" in warning for warning in warnings)
-    assert not any("still binding" in warning for warning in warnings)
-
-
-def test_multi_target_verification_shares_one_satellite_bind_deadline(monkeypatch) -> None:
+def test_model_cache_storage_needs_no_pvc_permission_without_pvc_resources(monkeypatch) -> None:
     import asyncio
     from types import SimpleNamespace
 
-    from llm_d_lens.deploy import capabilities as caps
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+    from llm_d_lens.deploy import executions as deploy_executions
 
-    request = caps.DeploymentPermissionCheckRequest(
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(deploy_executions, "_store", SimpleNamespace(list_executions=lambda: []))
+    monkeypatch.setattr(
+        cluster_registry,
+        "get_cluster",
+        lambda _cid: type("C", (), {"hf_token_secret_namespace": None, "hf_token_secret_name": None})(),
+    )
+    req = caps.DeploymentPermissionCheckRequest(
         cluster_id="cluster-a",
-        targets=[
-            caps.DeploymentPermissionTarget(
-                key="a",
-                namespace="lens-deploy-01",
-                provider_ref="optimized-baseline",
-                storage_volume_id="vol-a",
-                uses_router=False,
-            ),
-            caps.DeploymentPermissionTarget(
-                key="b",
-                namespace="lens-deploy-02",
-                provider_ref="optimized-baseline",
-                storage_volume_id="vol-b",
-                uses_router=False,
-            ),
-        ],
+        namespace="lens-deploy-45",
+        storage_volume_id="storage-cache",
+        uses_storage=True,
+        uses_router=False,
+        manifest=(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: srv\nspec:\n  containers:\n"
+            "  - name: server\n    image: x\n  volumes:\n  - name: cache\n    hostPath:\n      path: /data\n"
+        ),
     )
-
-    monkeypatch.setattr(
-        caps,
-        "_resolve_multi_target_entries",
-        lambda _cluster_id, targets: [(target.key, target, target.namespace) for target in targets],
+    report = asyncio.run(caps.check_deployment_permissions(req, runner=_FakeBootstrapRunner()))
+    assert report["usesStorage"] is True
+    assert report["usesPvcResources"] is False
+    rbac = next(op for op in report["userOperations"] if op["id"] == "deploy.rbac")
+    assert rbac["id"] == "deploy.rbac"
+    assert all(op["id"] != "deploy.satellite_storage" for op in report["userOperations"] + report["adminOperations"])
+    specs = caps._ssar_operation_specs(
+        namespace="lens-deploy-45",
+        uses_storage=True,
+        uses_pvc_resources=False,
+        uses_router=False,
+        uses_lws=False,
+        namespace_exists=True,
+        marker={"present": True, "status": "completed"},
+        epp_service_accounts=(),
     )
-    monkeypatch.setattr(caps, "validate_namespace_labels", lambda _labels: {})
-    monkeypatch.setattr(
-        caps,
-        "_parse_manifest_hints",
-        lambda _manifest: {"uses_storage": True, "uses_lws": False, "uses_router": False},
-    )
-    monkeypatch.setattr(caps, "_resolve_epp_service_accounts", lambda *_a, **_kw: ())
-
-    async def fake_identity(*_a, **_kw):
-        return {"overrideRequired": False}
-
-    async def fake_namespace_exists(*_a, **_kw):
-        return True
-
-    async def fake_marker(*_a, **_kw):
-        return {"namespace": "x", "present": False, "status": "missing", "verified": False}
-
-    async def fake_ssar(*_a, **_kw):
-        return {}
-
-    async def fake_resolve(
-        _cluster_id, _volume_id, _namespace, *, runner, wait_for_bind_seconds=0.0, bind_deadline=None
-    ):
-        deadlines.append(bind_deadline)
-
-    deadlines: list[float | None] = []
-    monkeypatch.setattr(caps, "detect_kubeconfig_identity", fake_identity)
-    monkeypatch.setattr(caps, "_namespace_exists", fake_namespace_exists)
-    monkeypatch.setattr(caps, "read_bootstrap_marker", fake_marker)
-    monkeypatch.setattr(caps, "_run_ssar_checks", fake_ssar)
-    monkeypatch.setattr(caps, "_resolve_satellite_storage", fake_resolve)
-    monkeypatch.setattr(caps, "scoped_runner", lambda _cluster_id: SimpleNamespace())
-
-    asyncio.run(caps.check_deployment_permissions(request, runner=SimpleNamespace(), wait_for_satellite_bind=True))
-
-    assert len(deadlines) == 2
-    assert deadlines[0] is not None
-    assert deadlines[0] == deadlines[1]
+    assert not any(spec["id"] == "deploy.satellite_storage" for spec in specs)
+    rbac_spec = next(spec for spec in specs if spec["id"] == "deploy.rbac")
+    resources = {(key[1], key[2]) for key in rbac_spec["keys"]}
+    assert ("", "persistentvolumeclaims") not in resources
+    assert "/persistentvolumes" not in {f"/{resource}" for _group, resource in resources}
 
 
-def test_pending_foreign_satellite_pvc_reports_the_rejection_reason(monkeypatch) -> None:
-    import asyncio
-    import json
-
+def test_manifest_pvc_documents_and_volumes_set_uses_pvc_resources() -> None:
     from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.infrastructure.process import CommandResult
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
+
+    pvc_doc = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: data\nspec: {}\n"
+    pvc_volume = (
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: srv\nspec:\n  containers:\n"
+        "  - name: server\n    image: x\n  volumes:\n  - name: data\n"
+        "    persistentVolumeClaim:\n      claimName: data\n"
     )
-    from llm_d_lens.storage.service import _satellite_pvc_manifest
-    from llm_d_lens.storage.store import default_store
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-foreign-pvc",
-        clusterId="cluster-a",
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-foreign-pvc",
-    )
-    default_store().create(volume)
-    foreign_pvc = {
-        **_satellite_pvc_manifest(volume, namespace=namespace),
-        "metadata": {
-            **_satellite_pvc_manifest(volume, namespace=namespace)["metadata"],
-            "labels": {"app": "someone-else"},
-        },
-        "status": {"phase": "Pending"},
-    }
-
-    class Runner:
-        async def run(self, argv, **_kwargs):
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pv":
-                return CommandResult(tuple(argv), 0, "", "")
-            if argv[:2] == ["kubectl", "get"] and argv[2] == "pvc":
-                return CommandResult(tuple(argv), 0, json.dumps(foreign_pvc), "")
-            raise AssertionError(" ".join(str(arg) for arg in argv))
-
-    sleeps: list[float] = []
-
-    async def fake_sleep(seconds):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(caps.asyncio, "sleep", fake_sleep)
-    status = asyncio.run(
-        caps._resolve_satellite_storage(
-            "cluster-a",
-            volume.id,
-            namespace,
-            runner=Runner(),
-            wait_for_bind_seconds=5,
-        )
-    )
-
-    assert sleeps == []
-    assert status is not None
-    assert status["pvcExists"] is True
-    assert status["foreign"] is True
-    assert status["pvcForbidden"] is False
-    assert "not labelled" in status["reason"]
-
-    _verified, _status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
-        {
-            "namespace": namespace,
-            "sufficient": True,
-            "marker": {"present": True, "status": "completed", "verified": True},
-            "satelliteStorage": status,
-        },
-        expected_digest=None,
-    )
-    assert any("not labelled" in warning and "Re-run" in warning for warning in warnings)
-    assert not any("still binding" in warning or "Re-check in a few seconds" in warning for warning in warnings)
-
-
-def test_bound_satellite_pvc_needs_no_admin_storage_operation_on_redeploy() -> None:
-    from llm_d_lens.deploy import capabilities as caps
+    plain = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: srv\nspec:\n  containers:\n  - name: server\n    image: x\n"
+    assert caps._parse_manifest_hints(pvc_doc)["uses_pvc_resources"] is True
+    assert caps._parse_manifest_hints(pvc_volume)["uses_pvc_resources"] is True
+    assert caps._parse_manifest_hints(plain)["uses_pvc_resources"] is False
 
     specs = caps._ssar_operation_specs(
         namespace="lens-deploy-01",
         uses_storage=True,
+        uses_pvc_resources=True,
         uses_router=False,
         uses_lws=False,
         namespace_exists=True,
-        marker={"present": True, "status": "complete", "verified": True},
+        marker={"present": True, "status": "completed"},
         epp_service_accounts=(),
-        satellite_storage={
-            "volumeId": "storage-cache1",
-            "pvcName": "prism-storage-storage-cache1",
-            "pvName": "prism-storage-storage-cache1-mnt-lens-deploy-01",
-            "pvcBound": True,
-            "pvNeedsReset": False,
-            "pvSpecMatches": True,
-        },
-        epp_bound=True,
     )
+    rbac_spec = next(spec for spec in specs if spec["id"] == "deploy.rbac")
+    resources = {(key[1], key[2]) for key in rbac_spec["keys"]}
+    assert ("", "persistentvolumeclaims") in resources
+    assert all(key[2] != "persistentvolumes" for spec in specs for key in spec["keys"])
 
-    satellite = next(spec for spec in specs if spec["id"] == "deploy.satellite_storage")
-    assert satellite["required"] is False
-    assert satellite["keys"] == []
 
+def test_deployment_bootstrap_script_omits_satellite_storage_and_keeps_digest_compatible() -> None:
+    import hashlib
+    import json
 
-def test_satellite_storage_ssar_requests_the_right_pv_verbs() -> None:
     from llm_d_lens.deploy import capabilities as caps
 
-    base = {
-        "volumeId": "storage-cache1",
-        "pvcName": "prism-storage-storage-cache1",
-        "pvName": "prism-storage-storage-cache1-mnt-lens-deploy-01",
-        "pvcBound": False,
-        "pvNeedsReset": True,
-        "pvSpecMatches": True,
-        "pvNeedsClaimClear": False,
+    identity = {"kind": "User", "name": "alice", "subject": "alice", "overrideRequired": False}
+    rendered = caps.render_deployment_bootstrap_script(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-41",
+        identity=identity,
+        uses_router=False,
+        uses_storage=True,
+        storage_volume_id="storage-cache1",
+    )
+    script = rendered["script"]
+    assert "satelliteStorage" not in script
+    assert "SATELLITE_STORAGE" not in script
+    assert "PersistentVolume" not in script
+    assert "Reset/reuse the satellite" not in script
+    canonical = {
+        "clusterId": "cluster-a",
+        "namespace": "lens-deploy-41",
+        "namespaceLabels": {},
+        "subject": "alice",
+        "eppServiceAccounts": [],
+        "usesRouter": False,
+        "usesLws": False,
+        "usesStorage": True,
+        "satelliteVolumeId": "storage-cache1",
+        "preparedRequest": "",
     }
-    common = {
-        "namespace": "lens-deploy-01",
-        "uses_storage": True,
-        "uses_router": False,
-        "uses_lws": False,
-        "namespace_exists": True,
-        "marker": {"present": True, "status": "complete", "verified": True},
-        "epp_service_accounts": (),
-        "epp_bound": True,
+    expected = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    assert rendered["bootstrapDigest"] == expected
+
+    # An old marker that still carries satelliteStorage verifies with the same digest.
+    marker = {
+        "present": True,
+        "status": "completed",
+        "verified": True,
+        "bootstrapDigest": expected,
+        "satelliteStorage": "applied",
     }
-
-    absent = caps._ssar_operation_specs(
-        **common,
-        satellite_storage={**base, "pvExists": False, "pvNeedsReset": True},
+    verified, status, _marker, warnings = caps._evaluate_bootstrap_target_verification(
+        {"namespace": "lens-deploy-41", "sufficient": True, "marker": marker},
+        expected_digest=expected,
     )
-    absent_keys = next(spec for spec in absent if spec["id"] == "deploy.satellite_storage")["keys"]
-    assert absent_keys == [
-        caps._ssar_key("delete", "", "persistentvolumeclaims", "lens-deploy-01", name=base["pvcName"]),
-        caps._ssar_key("create", "", "persistentvolumes"),
-    ]
-
-    mismatched = caps._ssar_operation_specs(
-        **common,
-        satellite_storage={**base, "pvExists": True, "pvSpecMatches": False, "pvNeedsReset": True},
-    )
-    mismatch_keys = next(spec for spec in mismatched if spec["id"] == "deploy.satellite_storage")["keys"]
-    assert mismatch_keys == [
-        caps._ssar_key("delete", "", "persistentvolumeclaims", "lens-deploy-01", name=base["pvcName"]),
-        caps._ssar_key("delete", "", "persistentvolumes", name=base["pvName"]),
-        caps._ssar_key("create", "", "persistentvolumes"),
-    ]
-
-    stale = caps._ssar_operation_specs(
-        **common,
-        satellite_storage={
-            **base,
-            "pvExists": True,
-            "pvSpecMatches": True,
-            "pvNeedsReset": True,
-            "pvNeedsClaimClear": True,
-        },
-    )
-    stale_keys = next(spec for spec in stale if spec["id"] == "deploy.satellite_storage")["keys"]
-    assert stale_keys == [
-        caps._ssar_key("delete", "", "persistentvolumeclaims", "lens-deploy-01", name=base["pvcName"]),
-        caps._ssar_key("patch", "", "persistentvolumes", name=base["pvName"]),
-    ]
-
-    matching_unbound = caps._ssar_operation_specs(
-        **common,
-        satellite_storage={
-            **base,
-            "pvExists": True,
-            "pvSpecMatches": True,
-            "pvNeedsReset": False,
-            "pvNeedsClaimClear": False,
-        },
-    )
-    matching_keys = next(spec for spec in matching_unbound if spec["id"] == "deploy.satellite_storage")["keys"]
-    # The bootstrap still applies the existing matching PV manifest, so patch
-    # permission is required even without a claimRef reset.
-    assert matching_keys == [
-        caps._ssar_key("delete", "", "persistentvolumeclaims", "lens-deploy-01", name=base["pvcName"]),
-        caps._ssar_key("patch", "", "persistentvolumes", name=base["pvName"]),
-    ]
-
-
-def test_satellite_storage_bash_uses_adopted_volume_names() -> None:
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-562d1887",
-        clusterId="cluster-a",
-        name="adopted",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-955fe625",
-        pvName="prism-storage-storage-955fe625",
-    )
-    lines = caps._satellite_storage_bash(
-        {
-            "volumeId": volume.id,
-            "acceptedOwnerIds": ["storage-562d1887", "storage-prior", "storage-injected storage-live"],
-            "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
-            "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
-        }
-    )
-    script = "\n".join(lines)
-
-    assert "PV_NAME=prism-storage-storage-955fe625-mnt-lens-deploy-01" in script
-    assert "PVC_NAME=prism-storage-storage-955fe625" in script
-    # A Released satellite PV with a stale claimRef is reset in place.
-    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
-    # The owner check accepts the current id and recorded adopted aliases.
-    assert "ACCEPTED_STORAGE_VOLUME_IDS='storage-562d1887 storage-prior'" in script
-    assert "for accepted in $ACCEPTED_STORAGE_VOLUME_IDS" in script
-
-
-def test_satellite_storage_bash_aborts_before_any_write_when_the_home_pv_source_mismatches(tmp_path) -> None:
-    import os
-    import subprocess
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
-
-    namespace = "lens-deploy-01"
-    home_namespace = "lens-system-a"
-    volume = StorageVolume(
-        id="storage-spoof",
-        clusterId="cluster-a",
-        name="spoof",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace=home_namespace),
-        pvcName="prism-storage-storage-spoof",
-    )
-    lines = caps._satellite_storage_bash(
-        {
-            "volumeId": volume.id,
-            "acceptedOwnerIds": [volume.id],
-            "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
-            "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
-            "homePvcName": volume.pvc_name,
-            "homePvcNamespace": home_namespace,
-        }
-    )
-    script = "\n".join(["set -euo pipefail", f"TARGET_NAMESPACE={namespace}", *lines])
-
-    fake_kubectl = tmp_path / "kubectl"
-    fake_kubectl.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -e\n"
-        'all="$*"\n'
-        'case "$1" in\n'
-        "  get)\n"
-        '    case "$2" in\n'
-        "      pvc)\n"
-        '        case "$all" in\n'
-        "          *'jsonpath={.spec.volumeName}'*) printf '%s\\n' \"$HOME_PV\" ;;\n"
-        "          *) exit 0 ;;\n"
-        "        esac ;;\n"
-        "      pv)\n"
-        '        case "$all" in\n'
-        "          *'-o name'*) printf 'persistentvolume/%s\\n' \"$HOME_PV\" ;;\n"
-        "          *'jsonpath={.spec.hostPath.path}'*) printf '%s\\n' \"$LIVE_HOST_PATH\" ;;\n"
-        "          *'jsonpath={.spec.nfs.server}'*) printf '' ;;\n"
-        "          *'jsonpath={.spec.nfs.path}'*) printf '' ;;\n"
-        "          *) exit 0 ;;\n"
-        "        esac ;;\n"
-        "      *) exit 0 ;;\n"
-        "    esac ;;\n"
-        "  annotate|apply|delete|patch)\n"
-        '    printf \'%s\\n\' "$*" >> "$MUTATION_LOG" ;;\n'
-        "  *) exit 0 ;;\n"
-        "esac\n"
-    )
-    fake_kubectl.chmod(0o755)
-    mutation_log = tmp_path / "mutations.log"
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "HOME_PV": "prism-storage-storage-spoof",
-        "LIVE_HOST_PATH": "/spoofed",
-        "MUTATION_LOG": str(mutation_log),
-    }
-
-    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
-
-    assert result.returncode != 0
-    assert "does not match the plan source" in result.stderr
-    assert not mutation_log.exists()
-
-
-def test_satellite_storage_bash_actually_resets_a_released_pv_and_refuses_foreign(tmp_path) -> None:
-    import os
-    import subprocess
-
-    from llm_d_lens.deploy import capabilities as caps
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
-
-    namespace = "lens-deploy-01"
-    volume = StorageVolume(
-        id="storage-recover1",
-        clusterId="cluster-a",
-        name="recover",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-recover1",
-    )
-    old_owner_id = "storage-recover-old"
-    lines = caps._satellite_storage_bash(
-        {
-            "volumeId": volume.id,
-            "acceptedOwnerIds": [volume.id, old_owner_id],
-            "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
-            "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
-        }
-    )
-    script = "\n".join(["set -euo pipefail", f"TARGET_NAMESPACE={namespace}", *lines])
-
-    fake_kubectl = tmp_path / "kubectl"
-    fake_kubectl.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -e\n"
-        'all="$*"\n'
-        'case "$1" in\n'
-        "  get)\n"
-        '    case "$2" in\n'
-        "      pvc)\n"
-        '        case "$all" in\n'
-        "          *'-o name'*) printf 'persistentvolumeclaim/%s\\n' \"$PVC_NAME\" ;;\n"
-        "          *'jsonpath={.metadata.labels.prism\\.ai/storage-volume-id}'*) printf '%s\\n' \"$PVC_OWNER\" ;;\n"
-        "          *'jsonpath={.metadata.uid}'*) printf 'new-uid\\n' ;;\n"
-        "          *'jsonpath={.spec.volumeName}'*) printf '%s\\n' \"${PVC_VOLUME:-$PV_NAME}\" ;;\n"
-        "          *'jsonpath={.status.phase}'*) printf 'Pending\\n' ;;\n"
-        "          *) printf 'unexpected pvc call: %s\\n' \"$all\" >&2; exit 1 ;;\n"
-        "        esac ;;\n"
-        "      pv)\n"
-        '        case "$all" in\n'
-        "          *'-o name'*) printf 'persistentvolume/%s\\n' \"$PV_NAME\" ;;\n"
-        "          *'jsonpath={.metadata.labels.prism\\.ai/storage-volume-id}'*) printf '%s\\n' \"$PV_OWNER\" ;;\n"
-        "          *'jsonpath={.spec.capacity.storage}'*) printf '%s\\n' \"$PV_CAPACITY\" ;;\n"
-        "          *'jsonpath={.spec.accessModes[0]}'*) printf 'ReadWriteMany\\n' ;;\n"
-        "          *'jsonpath={.spec.storageClassName}'*) printf '' ;;\n"
-        "          *'jsonpath={.spec.persistentVolumeReclaimPolicy}'*) printf 'Retain\\n' ;;\n"
-        "          *'jsonpath={.spec.hostPath.path}'*) printf '%s\\n' \"$HOST_PATH\" ;;\n"
-        "          *'jsonpath={.status.phase}'*) printf 'Released\\n' ;;\n"
-        "          *'jsonpath={.spec.claimRef.uid}'*) printf 'old-uid\\n' ;;\n"
-        "          *) printf 'unexpected pv call: %s\\n' \"$all\" >&2; exit 1 ;;\n"
-        "        esac ;;\n"
-        "      *) exit 1 ;;\n"
-        "    esac ;;\n"
-        '  patch|apply|delete) printf \'%s\\n\' "$*" >> "$PATCH_LOG" ;;\n'
-        "  *) printf 'unexpected call: %s\\n' \"$all\" >&2; exit 1 ;;\n"
-        "esac\n"
-    )
-    fake_kubectl.chmod(0o755)
-    patch_log = tmp_path / "patches.log"
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "PVC_NAME": "prism-storage-storage-recover1",
-        "PVC_OWNER": volume.id,
-        "PV_NAME": "prism-storage-storage-recover1-mnt-lens-deploy-01",
-        "PV_CAPACITY": "50Gi",
-        "HOST_PATH": "/data/models",
-        "PATCH_LOG": str(patch_log),
-    }
-
-    accepted = subprocess.run(
-        ["bash", "-c", script], env={**env, "PV_OWNER": volume.id}, capture_output=True, text=True
-    )
-    assert accepted.returncode == 0, accepted.stderr
-    patched = patch_log.read_text()
-    assert '"spec":{"claimRef":null}' in patched
-
-    patch_log.unlink()
-    accepted_old_owner = subprocess.run(
-        ["bash", "-c", script],
-        env={**env, "PVC_OWNER": old_owner_id, "PV_OWNER": old_owner_id},
-        capture_output=True,
-        text=True,
-    )
-    assert accepted_old_owner.returncode == 0, accepted_old_owner.stderr
-    patched = patch_log.read_text()
-    assert '"spec":{"claimRef":null}' in patched
-
-    patch_log.unlink()
-    foreign = subprocess.run(
-        ["bash", "-c", script], env={**env, "PV_OWNER": "storage-someone-else"}, capture_output=True, text=True
-    )
-    assert foreign.returncode != 0
-    assert "Refusing to modify PersistentVolume" in foreign.stderr
-    assert not patch_log.exists()
-
-    foreign_pvc = subprocess.run(
-        ["bash", "-c", script],
-        env={**env, "PVC_OWNER": "storage-someone-else", "PV_OWNER": old_owner_id},
-        capture_output=True,
-        text=True,
-    )
-    assert foreign_pvc.returncode != 0
-    assert (
-        "Refusing to delete PersistentVolumeClaim prism-storage-storage-recover1: "
-        "it is not owned by Lens storage volume storage-recover1."
-    ) in foreign_pvc.stderr
-    assert not patch_log.exists()
-
-    patch_log.unlink(missing_ok=True)
-    bound_to_other_pv = subprocess.run(
-        ["bash", "-c", script],
-        env={
-            **env,
-            "PVC_OWNER": old_owner_id,
-            "PV_OWNER": old_owner_id,
-            "PVC_VOLUME": "prism-storage-storage-older-pv",
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert bound_to_other_pv.returncode == 0, bound_to_other_pv.stderr
-    mutations = patch_log.read_text()
-    assert '"spec":{"claimRef":null}' in mutations
-    assert "delete pvc prism-storage-storage-recover1 --namespace lens-deploy-01" in mutations
+    assert verified is True
+    assert status == "verified"
+    assert warnings == []
 
 
 def test_multi_target_bootstrap_collects_failures_and_continues(monkeypatch, tmp_path):

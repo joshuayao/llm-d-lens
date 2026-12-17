@@ -20,13 +20,13 @@ from tests.unit.configuration.test_manifest_facts import _deployment, _manifest
 def content():
     manifest = _manifest(
         _deployment(
-            volumes=[{"name": "cache", "persistentVolumeClaim": {"claimName": "cache-pvc"}}],
+            volumes=[{"name": "cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}],
             mounts=[{"name": "cache", "mountPath": "/model-cache", "readOnly": True}],
         )
     )
     return {
         "model": {"name": "example/model"},
-        "runtime": {"modelSource": "cached-readonly", "storageVolumeId": "volume", "modelPvcClaimName": "cache-pvc"},
+        "runtime": {"modelSource": "cached-readonly"},
         "officialGuide": {
             "renderedManifest": manifest,
             "manifestChecksum": text_checksum(manifest),
@@ -174,8 +174,6 @@ async def test_router_rbac_is_namespace_owned_and_never_overwrites_foreign_resou
 
     runner = AsyncMock(side_effect=command)
     monkeypatch.setattr(module, "accelerator_supported", lambda _: True)
-    monkeypatch.setattr(module, "get_ready_volume", AsyncMock(return_value="volume"))
-    monkeypatch.setattr(module, "ensure_mount_in_namespace", AsyncMock())
     monkeypatch.setattr(module, "configured_target_node", lambda: None)
     monkeypatch.setattr(module, "instrument_manifest", lambda artifact, _: artifact)
     adapter = SourceCompositionAdapter(runner, "llmd-", 30, output_root=tmp_path)
@@ -411,8 +409,6 @@ async def test_source_deploy_marks_namespaced_rbac_and_preserves_chart_metadata(
 
     runner = AsyncMock(return_value=(0, "ok", ""))
     monkeypatch.setattr(module, "accelerator_supported", lambda _: True)
-    monkeypatch.setattr(module, "get_ready_volume", AsyncMock(return_value="volume"))
-    monkeypatch.setattr(module, "ensure_mount_in_namespace", AsyncMock())
     monkeypatch.setattr(module, "configured_target_node", lambda: None)
     monkeypatch.setattr(module, "instrument_manifest", lambda artifact, _: artifact)
     monkeypatch.setattr(module, "register_artifacts", lambda *args, **kwargs: None)
@@ -484,13 +480,12 @@ async def test_source_deploy_marks_namespaced_rbac_and_preserves_chart_metadata(
 
 @pytest.mark.asyncio
 async def test_lifecycle_mounts_cache_applies_exact_resources_and_cleans_only_managed_namespace(monkeypatch, tmp_path):
+    from pathlib import Path
+
     import llm_d_lens.deploy.providers.configuration_manifest as module
 
     runner = AsyncMock(return_value=(0, "ok", ""))
-    mount = AsyncMock()
     monkeypatch.setattr(module, "accelerator_supported", lambda _: True)
-    monkeypatch.setattr(module, "get_ready_volume", AsyncMock(return_value="volume"))
-    monkeypatch.setattr(module, "ensure_mount_in_namespace", mount)
     monkeypatch.setattr(module, "configured_target_node", lambda: None)
     monkeypatch.setattr(module, "instrument_manifest", lambda artifact, _: artifact)
     monkeypatch.setattr(module, "register_artifacts", lambda *args, **kwargs: None)
@@ -503,13 +498,13 @@ async def test_lifecycle_mounts_cache_applies_exact_resources_and_cleans_only_ma
     execution["_artifact"] = artifact
     assert (await adapter.readiness(execution)).accepted
     assert execution["endpoint_url"] == "http://modelserver.llmd-owned.svc.cluster.local:8000"
-    mount.assert_awaited_once_with("volume", namespace="llmd-owned", cluster_id="cluster")
+    rendered = list(yaml.safe_load_all(Path(artifact.manifest_ref).read_text(encoding="utf-8")))
+    model_pod = next(doc for doc in rendered if doc["kind"] == "Deployment")["spec"]["template"]["spec"]
+    assert {"name": "cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}} in model_pod["volumes"]
     assert (await adapter.stop(execution, artifact))["stopped"]
     await adapter.cleanup(execution, artifact)
     commands = [call.args[0] for call in runner.await_args_list]
     assert ["kubectl", "apply", "--namespace", "llmd-owned", "--filename", artifact.manifest_ref] in commands
-    from pathlib import Path
-
     namespace_file = Path(commands[0][-1])
     assert yaml.safe_load(namespace_file.read_text())["metadata"] == {
         "name": "llmd-owned",
@@ -685,7 +680,7 @@ async def test_source_composition_render_applies_runtime_class_on_restricted_clu
     monkeypatch.setattr(module, "discover_runtime_classes", AsyncMock(return_value=capabilities))
 
     model_doc = _deployment(
-        volumes=[{"name": "cache", "persistentVolumeClaim": {"claimName": "cache-pvc"}}],
+        volumes=[{"name": "cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}],
         mounts=[{"name": "cache", "mountPath": "/model-cache", "readOnly": True}],
     )
     model_doc["spec"]["template"]["spec"]["containers"][0]["resources"] = resources

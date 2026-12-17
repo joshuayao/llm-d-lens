@@ -2059,14 +2059,7 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
         )
 
 
-def test_admin_script_adopted_storage_satellites_accepts_plan_owner_id(monkeypatch):
-    import llm_d_lens.storage.service as storage_service
-
-    monkeypatch.setattr(
-        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
-        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
-    )
-    monkeypatch.setattr(storage_service, "_storage_owner_aliases", lambda *_args: [])
+def test_admin_script_omits_legacy_storage_satellites_operation():
     plan = _plan(
         storage={
             "kind": "local-disk",
@@ -2085,13 +2078,14 @@ def test_admin_script_adopted_storage_satellites_accepts_plan_owner_id(monkeypat
             },
         }
     )
-    volume_id = plan.storage.volume_id
+    operations = _operations(plan)
+    assert "storage.satellites" not in {operation.id for operation in operations}
+    with pytest.raises(AdminScriptValidationError, match="unknown admin operations"):
+        _render(plan, ["storage.satellites"])
 
-    script = _render(plan, ["storage.satellites"]).script
-
-    assert "Pre-creating Model Cache satellites" in script
-    assert f"ACCEPTED_STORAGE_VOLUME_IDS='{volume_id} storage-old'" in script
-    assert "PVC_NAME=prism-storage-storage-old" in script
+    script = _render(plan, ["gateway.manifests"]).script
+    assert "Pre-creating Model Cache satellites" not in script
+    assert "ACCEPTED_STORAGE_VOLUME_IDS" not in script
     syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
 
@@ -7582,7 +7576,6 @@ def _run_stateful_admin_chain(tmp_path, plan, state, url_crds, lws_crd_yaml):
             "stack.crds",
             "lws.crds",
             "lws.controller",
-            "storage.satellites",
         ),
         completed_operation_ids=("lws.namespace",),
         resolver=lambda _source: ResolvedChartCRDs(
@@ -7615,7 +7608,7 @@ def _run_stateful_admin_chain(tmp_path, plan, state, url_crds, lws_crd_yaml):
     }
 
 
-def test_full_admin_chain_upgrades_lws_and_adopts_old_labeled_satellites_in_real_bash(tmp_path, monkeypatch):
+def test_full_admin_chain_upgrades_lws_without_satellite_operations_in_real_bash(tmp_path, monkeypatch):
     from llm_d_lens.cluster import component_detection
 
     pool_namespaces = _admin_chain_pool_namespaces()
@@ -7633,10 +7626,8 @@ def test_full_admin_chain_upgrades_lws_and_adopts_old_labeled_satellites_in_real
     combined = result.stdout + result.stderr
     assert "Refusing to delete" not in combined
     assert "cannot be used" not in combined
-    assert "storage-80b3b205" in script
-    assert "storage-c37cec8b" in script
-    assert "ACCEPTED_STORAGE_VOLUME_IDS='storage-80b3b205 storage-c37cec8b'" in script
-    assert "PVC_NAME=prism-storage-storage-c37cec8b" in script
+    assert "ACCEPTED_STORAGE_VOLUME_IDS" not in script
+    assert "storage.satellites" not in script
 
     helm_log = chain["helm_log"]
     guard_calls = [line for line in helm_log.splitlines() if line == "helm status lws --namespace lws-system"]
@@ -7675,28 +7666,34 @@ def test_full_admin_chain_upgrades_lws_and_adopts_old_labeled_satellites_in_real
         annotations = crd["metadata"].get("annotations") or {}
         assert version in annotations.values()
 
+    # Legacy satellite PVC/PV resources are left untouched as baseline.
     pvc_name = "prism-storage-storage-c37cec8b"
     mutations = chain["mutation_log"]
-    assert "patch PersistentVolume prism-storage-storage-c37cec8b-mnt-lens-deploy-02" in mutations
-    assert "delete PersistentVolumeClaim" not in mutations
+    for verb_kind in (
+        "apply PersistentVolume ",
+        "apply PersistentVolumeClaim ",
+        "patch PersistentVolume ",
+        "delete PersistentVolume ",
+        "delete PersistentVolumeClaim ",
+    ):
+        assert verb_kind not in mutations
     for namespace in pool_namespaces:
-        pvc = final_state["pvcs"][f"{namespace}/{pvc_name}"]
-        assert pvc["metadata"]["labels"]["prism.ai/storage-volume-id"] == "storage-80b3b205"
-        assert pvc["metadata"]["labels"]["prism.ai/storage-mount-namespace"] == namespace
-        assert pvc["status"]["phase"] == "Bound"
+        pvc_key = f"{namespace}/{pvc_name}"
+        if pvc_key in state["pvcs"]:
+            pvc = final_state["pvcs"][pvc_key]
+            assert pvc["metadata"]["labels"]["prism.ai/storage-volume-id"] == "storage-c37cec8b"
+        else:
+            assert pvc_key not in final_state["pvcs"]
         pv = final_state["pvs"][f"{pvc_name}-mnt-{namespace}"]
-        assert pv["metadata"]["labels"]["prism.ai/storage-volume-id"] == "storage-80b3b205"
-        assert pv["metadata"]["labels"]["prism.ai/storage-mount-namespace"] == namespace
-    assert f"apply PersistentVolumeClaim lens-deploy-02/{pvc_name}" in mutations
-    assert f"apply PersistentVolumeClaim lens-deploy-01/{pvc_name}" in mutations
-    assert "apply PersistentVolume prism-storage-storage-c37cec8b-mnt-lens-deploy-02" in mutations
+        assert pv["metadata"]["labels"]["prism.ai/storage-volume-id"] == "storage-c37cec8b"
 
     marker_name = chain["generated"].marker["name"]
     marker = final_state["configmaps"][f"default/{marker_name}"]
     data = marker["data"]
     assert data["status"] == "complete"
-    assert "storage.satellites" in data["operations"]
-    assert data["op.storage.satellites.state"] == "done"
+    assert "storage.satellites" not in data["operations"]
+    assert "op.storage.satellites.state" not in data
+    assert "component.storage-satellites-storage-80b3b205.state" not in data
     assert data["component.lws.state"] == "installed"
     assert data["component.lws.namespace"] == "lws-system"
     assert data["component.lws.version"] == "v1.1.0"
@@ -7706,22 +7703,21 @@ def test_full_admin_chain_upgrades_lws_and_adopts_old_labeled_satellites_in_real
     assert data["component.lws.crds.versionVerified"] == "true"
     assert data["component.gateway.crds.state"] == "installed"
     assert data["component.gateway.crds.versionVerified"] == "true"
-    assert data["component.storage-satellites-storage-80b3b205.state"] == "installed"
     assert data[f"storage.{pvc_name}.sourceKind"] == "local-disk"
     assert data[f"storage.{pvc_name}.hostPath"] == "/data/models"
 
     record = final_state["configmaps"][f"{plan.lens_namespace}/lens-admin-verification"]
     record_data = record["data"]
     assert record_data["status"] == "complete"
-    assert record_data["op.storage.satellites.state"] == "done"
+    assert "op.storage.satellites.state" not in record_data
+    assert "component.storage-satellites-storage-80b3b205.state" not in record_data
     assert record_data["component.lws.state"] == "installed"
     assert record_data["component.lws.namespace"] == "lws-system"
     assert record_data["component.lws.versionVerified"] == "true"
     assert record_data["component.lws.versionSource"] == "lens-apply"
-    assert record_data["component.storage-satellites-storage-80b3b205.state"] == "installed"
 
 
-def test_full_admin_chain_refuses_a_foreign_satellite_owner_without_mutation(tmp_path, monkeypatch):
+def test_full_admin_chain_tolerates_foreign_legacy_satellite_without_mutation(tmp_path, monkeypatch):
     pool_namespaces = _admin_chain_pool_namespaces()
     monkeypatch.setattr(
         "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
@@ -7735,11 +7731,7 @@ def test_full_admin_chain_refuses_a_foreign_satellite_owner_without_mutation(tmp
     chain = _run_stateful_admin_chain(tmp_path, plan, state, url_crds, lws_crd_yaml)
     result = chain["result"]
 
-    assert result.returncode != 0
-    assert (
-        "Refusing to delete PersistentVolumeClaim prism-storage-storage-c37cec8b: "
-        "it is not owned by Lens storage volume storage-80b3b205."
-    ) in result.stderr
+    assert result.returncode == 0, result.stderr
     final_state = chain["state"]
     assert (
         final_state["pvcs"][f"lens-deploy-01/{pvc_name}"]["metadata"]["labels"]["prism.ai/storage-volume-id"] == foreign
@@ -7749,9 +7741,17 @@ def test_full_admin_chain_refuses_a_foreign_satellite_owner_without_mutation(tmp
         == "storage-c37cec8b"
     )
     assert "lens-deploy-01" not in chain["mutation_log"]
+    for verb_kind in (
+        "apply PersistentVolume ",
+        "apply PersistentVolumeClaim ",
+        "patch PersistentVolume ",
+        "delete PersistentVolume ",
+        "delete PersistentVolumeClaim ",
+    ):
+        assert verb_kind not in chain["mutation_log"]
     marker = final_state["configmaps"][f"default/{chain['generated'].marker['name']}"]
-    assert marker["data"]["status"] == "failed"
-    assert marker["data"]["op.storage.satellites.state"] == "failed"
+    assert marker["data"]["status"] == "complete"
+    assert "op.storage.satellites.state" not in marker["data"]
 
 
 def test_full_admin_chain_refuses_an_external_namespace_old_lws(tmp_path, monkeypatch):

@@ -2344,293 +2344,77 @@ async def test_admin_record_persists_namespace_creation_proof(monkeypatch):
     assert detection.namespace_ownership(stored, "record-ns")["createdByLens"] is True
 
 
-@pytest.mark.asyncio
-async def test_satellite_storage_detection_accepts_recorded_adoption_aliases():
-    spec = detection.DetectionSpec(
-        key="storage-satellites:storage-new",
-        title="Model Cache storage satellites",
-        namespace="lens-system-a",
-        kind="satellite-storage",
-        storage_pvc_name="prism-storage-storage-old",
-        storage_owner_ids=("storage-new", "storage-old"),
-        storage_pool_namespaces=("lens-deploy-01", "lens-deploy-02"),
-    )
-
-    class Runner:
-        def __init__(self, owner: str, *, phase: str = "Bound") -> None:
-            self.owner = owner
-            self.phase = phase
-
-        async def run(self, argv, **_kwargs):
-            namespace = argv[argv.index("--namespace") + 1]
-            item = {
-                "metadata": {
-                    "name": "prism-storage-storage-old",
-                    "namespace": namespace,
-                    "labels": {"prism.ai/storage-volume-id": self.owner},
-                },
-                "status": {"phase": self.phase},
-            }
-            return CommandResult(tuple(argv), 0, json.dumps({"items": [item]}), "")
-
-    reused = await detection.detect_component(
-        detection._Inventory(runner=Runner("storage-old")),
-        spec,
-    )
-    assert reused.state == detection.COMPONENT_STATE_SKIPPED
-
-    unrelated = await detection.detect_component(
-        detection._Inventory(runner=Runner("storage-other")),
-        spec,
-    )
-    assert unrelated.state == detection.COMPONENT_STATE_ABSENT
-
-    # A Pending satellite (for example after a Released PV) is not satisfied.
-    pending = await detection.detect_component(
-        detection._Inventory(runner=Runner("storage-old", phase="Pending")),
-        spec,
-    )
-    assert pending.state == detection.COMPONENT_STATE_ABSENT
-
-
-def test_satellite_storage_detection_ignores_owner_id_owned_by_a_live_volume():
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumeStatus,
-    )
-    from llm_d_lens.storage.store import default_store
-
-    live = StorageVolume(
-        id="storage-live",
-        clusterId="other-cluster",
-        name="live-cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-other"),
-    )
-    default_store().create(live)
-    plan = _plan(
-        storage={
-            "kind": "local-disk",
-            "hostPath": "/data/models",
-            "capacity": "50Gi",
-            "purposes": ["model-cache"],
-            "readOnly": False,
-            "adoptExisting": {
-                "pvcName": "prism-storage-storage-old",
-                "pvName": "prism-storage-storage-old",
-                "ownerId": "storage-live",
-                "capacity": "50Gi",
-                "accessMode": "ReadWriteMany",
-            },
-        }
-    )
-
-    spec = next(
-        item
-        for item in detection.component_specs(plan, cluster_id="abc12345")
-        if item.key.startswith("storage-satellites:")
-    )
-
-    assert spec.storage_owner_ids == (plan.storage.volume_id,)
-
-
-def test_satellite_storage_detection_script_requires_bound_phase():
-    spec = detection.DetectionSpec(
-        key="storage-satellites:storage-new",
-        title="Model Cache storage satellites",
-        namespace="lens-system-a",
-        kind="satellite-storage",
-        storage_pvc_name="prism-storage-storage-old",
-        storage_owner_ids=("storage-new", "storage-old"),
-        storage_pool_namespaces=("lens-deploy-01",),
-    )
-
-    script = "\n".join(detection._render_detection_function(spec))
-
-    assert '[[ "$ok" == 1 && "$phase" == "Bound" ]]' in script
-    assert "storage-satellites:storage-new" in script
-
-
-def test_satellite_storage_spec_uses_lens_primary_and_legacy_alias():
-    def spec_for(volume_id: str):
-        plan = _plan(
+def test_model_cache_storage_has_no_satellite_detection_spec():
+    plans = [
+        _plan(
             storage={
                 "kind": "local-disk",
-                "volumeId": volume_id,
                 "hostPath": "/data/models",
                 "capacity": "50Gi",
                 "purposes": ["model-cache"],
                 "readOnly": False,
             }
-        )
-        return next(
-            item
-            for item in detection.component_specs(plan, cluster_id="abc12345")
-            if item.key.startswith("storage-satellites:")
-        )
+        ),
+        _plan(
+            storage={
+                "kind": "nfs",
+                "nfsServer": "nfs.example.test",
+                "nfsPath": "/exports/models",
+                "capacity": "50Gi",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+            }
+        ),
+        _plan(
+            storage={
+                "kind": "local-disk",
+                "hostPath": "/data/models",
+                "capacity": "50Gi",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+                "adoptExisting": {
+                    "pvcName": "prism-storage-storage-old",
+                    "pvName": "prism-storage-storage-old",
+                    "ownerId": "storage-old",
+                    "capacity": "50Gi",
+                    "accessMode": "ReadWriteMany",
+                },
+            }
+        ),
+    ]
+    for plan in plans:
+        specs = detection.component_specs(plan, cluster_id="abc12345")
+        assert not any(spec.key.startswith("storage-satellites:") for spec in specs)
+        assert not any(spec.kind == "satellite-storage" for spec in specs)
 
-    default_spec = spec_for("storage-3e9a0f52")
-    assert default_spec.storage_pvc_name == "lens-storage-3e9a0f52"
-    assert default_spec.storage_pvc_aliases == ("prism-storage-storage-3e9a0f52",)
-    custom_spec = spec_for("vol-1")
-    assert custom_spec.storage_pvc_name == "lens-vol-1"
-    assert custom_spec.storage_pvc_aliases == ("prism-storage-vol-1",)
 
-
-def test_satellite_storage_spec_prefers_recorded_adoption_name_without_alias():
+def test_legacy_satellite_marker_and_record_entries_are_ignored():
     plan = _plan(
         storage={
             "kind": "local-disk",
-            "volumeId": "storage-new",
-            "namespaceMode": "existing",
             "hostPath": "/data/models",
             "capacity": "50Gi",
-            "accessMode": "ReadWriteMany",
             "purposes": ["model-cache"],
             "readOnly": False,
-            "adoptExisting": {
-                "pvcName": "prism-storage-storage-old",
-                "pvName": "prism-storage-storage-old",
-                "ownerId": "storage-old",
-                "capacity": "50Gi",
-                "accessMode": "ReadWriteMany",
-            },
         }
     )
-
-    spec = next(
-        item
-        for item in detection.component_specs(plan, cluster_id="abc12345")
-        if item.key.startswith("storage-satellites:")
+    legacy_record = {
+        "status": "complete",
+        "clusterId": "abc12345",
+        "component.storage-satellites-storage-x.key": "storage-satellites:storage-x",
+        "component.storage-satellites-storage-x.state": "skipped-existing",
+        "component.storage-satellites-storage-x.namespace": "lens-system-a",
+        "op.storage.satellites.state": "done",
+        "op.storage.satellites.clusterId": "abc12345",
+        "satelliteStorage": "applied",
+    }
+    merged = detection.merge_admin_record_results(
+        {},
+        legacy_record,
+        detection.component_specs(plan, cluster_id="abc12345"),
     )
-
-    assert spec.storage_pvc_name == "prism-storage-storage-old"
-    assert spec.storage_pvc_aliases == ()
-    assert "storage-new" in spec.storage_owner_ids
-    assert "storage-old" in spec.storage_owner_ids
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("pvc_name", "phase", "owner", "expected"),
-    [
-        ("prism-storage-storage-new", "Bound", "storage-new", detection.COMPONENT_STATE_SKIPPED),
-        ("lens-storage-new", "Bound", "storage-new", detection.COMPONENT_STATE_SKIPPED),
-        ("prism-storage-storage-new", "Pending", "storage-new", detection.COMPONENT_STATE_ABSENT),
-        ("prism-storage-storage-new", "Bound", "storage-other", detection.COMPONENT_STATE_ABSENT),
-        ("unrelated-pvc", "Bound", "storage-new", detection.COMPONENT_STATE_ABSENT),
-    ],
-)
-async def test_satellite_storage_detection_accepts_legacy_alias_only_when_bound_and_owned(
-    pvc_name,
-    phase,
-    owner,
-    expected,
-):
-    spec = detection.DetectionSpec(
-        key="storage-satellites:storage-new",
-        title="Model Cache storage satellites",
-        namespace="lens-system-a",
-        kind="satellite-storage",
-        storage_pvc_name="lens-storage-new",
-        storage_pvc_aliases=("prism-storage-storage-new",),
-        storage_owner_ids=("storage-new",),
-        storage_pool_namespaces=("lens-deploy-01", "lens-deploy-02"),
-    )
-
-    class Runner:
-        async def run(self, argv, **_kwargs):
-            namespace = argv[argv.index("--namespace") + 1]
-            item = {
-                "metadata": {
-                    "name": pvc_name,
-                    "namespace": namespace,
-                    "labels": {"prism.ai/storage-volume-id": owner},
-                },
-                "status": {"phase": phase},
-            }
-            return CommandResult(tuple(argv), 0, json.dumps({"items": [item]}), "")
-
-    result = await detection.detect_component(detection._Inventory(runner=Runner()), spec)
-    assert result.state == expected
-
-
-def test_admin_bash_satellite_storage_detection_accepts_legacy_alias_and_rejects_unbound_or_missing(tmp_path):
-    spec = detection.DetectionSpec(
-        key="storage-satellites:storage-3e9a0f52",
-        title="Model Cache storage satellites",
-        namespace="lens-system-a",
-        kind="satellite-storage",
-        storage_pvc_name="lens-storage-3e9a0f52",
-        storage_pvc_aliases=("prism-storage-storage-3e9a0f52",),
-        storage_owner_ids=("storage-3e9a0f52",),
-        storage_pool_namespaces=("lens-deploy-01",),
-    )
-    kubectl = tmp_path / "kubectl"
-    kubectl.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-if [[ "$1" == "get" && "$2" == "namespace" ]]; then
-  exit "${NAMESPACE_RC:-0}"
-fi
-if [[ "$1" == "get" && "$2" == "pvc" ]]; then
-  if [[ "$3" == "${EXPECTED_PVC:-}" && "$5" == "lens-deploy-01" ]]; then
-    printf '%s|%s\\n' "${OWNER:-}" "${PHASE:-Bound}"
-    exit 0
-  fi
-  exit 1
-fi
-exit 1
-""",
-        encoding="utf-8",
-    )
-    kubectl.chmod(0o755)
-    script = (
-        "#!/usr/bin/env bash\nset -euo pipefail\n"
-        + "\n".join(detection.render_admin_detection_lines([spec]))
-        + "\n"
-        + "lens_detect_component 'storage-satellites:storage-3e9a0f52'\n"
-        + 'printf "STATE=%s\\n" "$LENS_DETECT_STATE"\n'
-    )
-
-    def run(**env):
-        return subprocess.run(
-            ["/bin/bash", "-c", script],
-            env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}", **env},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    legacy_bound = run(EXPECTED_PVC="prism-storage-storage-3e9a0f52", OWNER="storage-3e9a0f52", PHASE="Bound")
-    assert legacy_bound.returncode == 0, legacy_bound.stderr
-    assert "STATE=skipped-existing" in legacy_bound.stdout
-
-    primary_bound = run(EXPECTED_PVC="lens-storage-3e9a0f52", OWNER="storage-3e9a0f52", PHASE="Bound")
-    assert primary_bound.returncode == 0, primary_bound.stderr
-    assert "STATE=skipped-existing" in primary_bound.stdout
-
-    legacy_pending = run(EXPECTED_PVC="prism-storage-storage-3e9a0f52", OWNER="storage-3e9a0f52", PHASE="Pending")
-    assert legacy_pending.returncode == 0, legacy_pending.stderr
-    assert "STATE=absent" in legacy_pending.stdout
-
-    legacy_missing = run(EXPECTED_PVC="other-pvc", OWNER="storage-3e9a0f52", PHASE="Bound")
-    assert legacy_missing.returncode == 0, legacy_missing.stderr
-    assert "STATE=absent" in legacy_missing.stdout
-
-    namespace_missing = run(
-        EXPECTED_PVC="prism-storage-storage-3e9a0f52",
-        OWNER="storage-3e9a0f52",
-        PHASE="Bound",
-        NAMESPACE_RC="1",
-    )
-    assert namespace_missing.returncode == 0, namespace_missing.stderr
-    assert "STATE=absent" in namespace_missing.stdout
+    assert not any(key.startswith("storage-satellites:") for key in merged)
+    assert not any(spec.kind == "satellite-storage" for spec in detection.component_specs(plan, cluster_id="abc12345"))
 
 
 def test_controller_namespace_survives_authoritative_storage_and_merge():
@@ -4489,53 +4273,6 @@ exit 1
     assert "STATE=skipped-existing" in result.stdout
 
 
-@pytest.mark.asyncio
-async def test_satellite_storage_detection_reports_missing_and_unreadable_pool_namespaces():
-    spec = detection.DetectionSpec(
-        key="storage-satellites:storage-x",
-        title="Model Cache storage satellites",
-        namespace="lens-system",
-        kind="satellite-storage",
-        storage_pvc_name="prism-storage-storage-x",
-        storage_owner_ids=("storage-x",),
-        storage_pool_namespaces=("lens-deploy-01", "lens-deploy-02"),
-    )
-
-    def _bound(namespace: str) -> dict:
-        return {
-            "items": [
-                {
-                    "metadata": {
-                        "name": "prism-storage-storage-x",
-                        "namespace": namespace,
-                        "labels": {"prism.ai/storage-volume-id": "storage-x"},
-                    },
-                    "status": {"phase": "Bound"},
-                }
-            ]
-        }
-
-    class _Runner:
-        def __init__(self, *, missing_pool: str | None = None, forbidden_pool: str | None = None):
-            self.missing_pool = missing_pool
-            self.forbidden_pool = forbidden_pool
-
-        async def run(self, argv, *, timeout=30, input=None):  # noqa: A002
-            argv = list(argv)
-            namespace = argv[argv.index("--namespace") + 1]
-            if namespace == self.forbidden_pool:
-                return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden): forbidden")
-            if namespace == self.missing_pool:
-                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
-            return CommandResult(tuple(argv), 0, json.dumps(_bound(namespace)), "")
-
-    missing = await detection.detect_component(detection._Inventory(_Runner(missing_pool="lens-deploy-02")), spec)
-    unreadable = await detection.detect_component(detection._Inventory(_Runner(forbidden_pool="lens-deploy-02")), spec)
-
-    assert missing.state == detection.COMPONENT_STATE_ABSENT
-    assert unreadable.state == detection.COMPONENT_STATE_UNKNOWN
-
-
 def test_admin_bash_authz_detection_accepts_the_live_gateway_uid(tmp_path):
     spec = detection.DetectionSpec(
         key="gateway.authz",
@@ -5959,15 +5696,6 @@ def test_admin_detection_bash_uses_bash32_safe_empty_array_expansions(tmp_path):
 
     specs = (
         detection.DetectionSpec(
-            key="storage.satellites",
-            title="Satellite storage",
-            namespace="lens-ns",
-            kind="satellite-storage",
-            storage_pvc_name="model-cache",
-            storage_owner_ids=(),
-            storage_pool_namespaces=("pool-a",),
-        ),
-        detection.DetectionSpec(
             key="monitoring.grafana",
             title="Grafana",
             namespace="monitoring",
@@ -5992,40 +5720,21 @@ def test_admin_detection_bash_uses_bash32_safe_empty_array_expansions(tmp_path):
     assert _uncovered('echo "${values[@]}"') == ["${values[@]}"]
     assert _uncovered('${values[@]+"${values[@]}"}') == []
 
-    kubectl = tmp_path / "kubectl"
-    kubectl.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-case "$1 $2" in
-  "get namespace") exit 0 ;;
-  "get pvc") printf 'unexpected|Pending\\n' ;;
-esac
-""",
-        encoding="utf-8",
-    )
-    kubectl.chmod(0o755)
     script = (
         "#!/usr/bin/env bash\nset -euo pipefail\n"
         + "\n".join(rendered)
         + "\n"
         + "lens_component_installed cold-key 1.0.0 lens-ns\n"
         + 'printf "after_installed=%s\\n" "${MARKER_COMPONENT_LINES[0]}"\n'
-        + "MARKER_COMPONENT_LINES=()\n"
-        + "lens_detect_component storage.satellites\n"
-        + 'printf "sat_state=%s\\n" "$LENS_DETECT_STATE"\n'
-        + 'printf "sat_line=%s\\n" "${MARKER_COMPONENT_LINES[0]}"\n'
     )
     result = subprocess.run(
         ["/bin/bash", "-c", script],
         text=True,
         capture_output=True,
         check=False,
-        env={"PATH": f"{tmp_path}:{os.environ.get('PATH', '')}"},
     )
     assert result.returncode == 0, result.stderr
     assert "after_installed=cold-key|installed|lens-ns|1.0.0|1.0.0||||" in result.stdout
-    assert "sat_state=absent" in result.stdout
-    assert "sat_line=storage.satellites|absent|lens-ns|" in result.stdout
 
 
 def test_admin_detection_gateway_authz_preserves_legacy_ids_with_gateway_uid(tmp_path):

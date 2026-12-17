@@ -423,3 +423,142 @@ async def test_saved_bundle_router_version_skips_the_crd_preflight(tmp_path, cac
 
     assert execution.status == DeploymentStatus.READY
     ensure.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_persists_materialized_legacy_inline_storage_artifact(tmp_path, cached_model, monkeypatch):
+    import json
+    from pathlib import Path
+
+    import yaml
+
+    from llm_d_lens.deploy.contracts import DeploymentExecution
+    from llm_d_lens.deploy.providers import storage_mount
+    from llm_d_lens.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
+    from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
+
+    legacy = yaml.safe_dump(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "modelserver"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "modelserver",
+                                "image": "model:v1",
+                                "command": ["vllm", "serve"],
+                                "args": ["org/model"],
+                                "volumeMounts": [
+                                    {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}
+                                ],
+                            }
+                        ],
+                        "volumes": [
+                            {"name": "model-cache", "persistentVolumeClaim": {"claimName": "prism-storage-volume"}}
+                        ],
+                    }
+                }
+            },
+        }
+    )
+    legacy_path = tmp_path / "legacy-manifest.yaml"
+    legacy_path.write_text(legacy, encoding="utf-8")
+
+    class LegacyDelegate:
+        def discover(self):
+            return GuideDefinition("baseline-vllm", "saved", "hash", "stable")
+
+        def validate_inputs(self, *_):
+            return ValidationResult(True)
+
+        async def render(self, *_):
+            return GuideDeploymentArtifact(
+                guide_id="baseline-vllm",
+                artifact_hash="legacy-hash",
+                manifest_ref=str(legacy_path),
+                manifest_checksum=text_checksum(legacy),
+                source_ref="a" * 40,
+                deployment_contract={
+                    "readinessDeployments": ["modelserver"],
+                    "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+                },
+            )
+
+    class Runner:
+        def __init__(self):
+            self.commands: list[list[str]] = []
+
+        async def __call__(self, command):
+            self.commands.append(list(command))
+            return 0, "ok", ""
+
+    monkeypatch.setattr(
+        storage_mount,
+        "resolve_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"nfs": {"server": "nfs.example.com", "path": "/export/models"}},
+                "mount_path": "/model-cache",
+                "read_only": False,
+                "model_source": "auto-cache",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.service.resolve_data_plane",
+        AsyncMock(return_value=("external", None)),
+    )
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.providers.configuration_manifest.discover_runtime_classes",
+        AsyncMock(return_value={"items": [], "nodes": []}),
+    )
+    runner = Runner()
+    adapter = ConfigurationManifestAdapter(
+        LegacyDelegate(), runner, "lens-deploy-", 30, output_root=tmp_path / "rendered"
+    )
+    catalog = GuideCatalog([adapter])
+    service = GuideAdapterDeploymentService(catalog, lambda _: "lens-deploy-1", ExecutionLogArchive(tmp_path))
+    request = DeploymentCreateRequest(
+        provenance={"cluster_server_id": "cluster"},
+        configuration_artifacts=[
+            ConfigurationArtifact(
+                schema_version="v1",
+                kind="helm-values",
+                provider_ref="baseline-vllm",
+                media_type="application/json",
+                checksum="hash",
+                content=json.dumps({"model": {"name": "org/model"}, "runtime": {"storageVolumeId": "volume"}}),
+            )
+        ],
+    )
+
+    execution = await service.create(request)
+
+    assert execution.status == DeploymentStatus.READY
+    assert execution.artifact.manifest_ref != str(legacy_path)
+    applied = [cmd for cmd in runner.commands if cmd[:2] == ["kubectl", "apply"]]
+    assert len(applied) == 1
+    assert applied[0][-1] == execution.artifact.manifest_ref
+    documents = list(yaml.safe_load_all(Path(execution.artifact.manifest_ref).read_text(encoding="utf-8")))
+    rewritten = next(doc for doc in documents if isinstance(doc, dict) and doc.get("kind") == "Deployment")
+    volume = rewritten["spec"]["template"]["spec"]["volumes"][0]
+    assert volume["nfs"] == {"server": "nfs.example.com", "path": "/export/models"}
+    assert "persistentVolumeClaim" not in volume
+    assert execution.artifact.artifact_hash != "legacy-hash"
+    contract = execution.artifact.rendered_payload.value["deployment_contract"]
+    assert contract["inlineMount"] is True
+    stored_adapter, stored_artifact, provider_execution = service._provider_executions[execution.execution_id]
+    assert stored_adapter is adapter
+    assert stored_artifact.manifest_ref == execution.artifact.manifest_ref
+    assert provider_execution["_artifact"].manifest_ref == execution.artifact.manifest_ref
+
+    restarted = GuideAdapterDeploymentService(catalog, lambda _: "lens-deploy-1", ExecutionLogArchive(tmp_path))
+    restored = DeploymentExecution.model_validate_json(execution.model_dump_json())
+    restarted.restore_execution(restored)
+    _, restored_artifact, restored_context = restarted._restored_provider_state(restored)
+    assert restored_artifact.manifest_ref == execution.artifact.manifest_ref
+    assert restored_artifact.deployment_contract["inlineMount"] is True
+    assert restored_context["_artifact"].manifest_ref == execution.artifact.manifest_ref

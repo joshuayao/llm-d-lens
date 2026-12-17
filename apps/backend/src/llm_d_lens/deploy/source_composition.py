@@ -633,9 +633,95 @@ def compose_documents(groups: list[list[dict]], namespace: str) -> list[dict]:
     return list(by_identity.values())
 
 
+def _storage_volume_record(volume: dict) -> Any:
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    payload = dict(volume)
+    payload.setdefault("name", payload.get("name") or payload.get("id") or "")
+    payload.setdefault("capacity", "1Gi")
+    payload.setdefault("readOnly", True)
+    payload.setdefault("purposes", ["model-cache"])
+    if not payload.get("kind"):
+        if payload.get("localDisk") is not None:
+            payload["kind"] = "local-disk"
+        elif payload.get("nfs") is not None:
+            payload["kind"] = "nfs"
+        elif payload.get("dynamicPvc") is not None:
+            payload["kind"] = "dynamic-pvc"
+    allowed = {}
+    for name, field in StorageVolume.model_fields.items():
+        key = field.alias or name
+        if key in payload:
+            allowed[key] = payload[key]
+        elif name in payload:
+            allowed[name] = payload[name]
+    return StorageVolume.model_validate(allowed)
+
+
+def _has_inline_storage(documents: list[dict]) -> bool:
+    for workload in workload_roles(documents):
+        for volume in workload["pod"].get("volumes") or []:
+            if isinstance(volume, Mapping) and (volume.get("hostPath") is not None or volume.get("nfs") is not None):
+                return True
+    return False
+
+
+def _source_namespace_security_context(body: dict, documents: list[dict]) -> tuple[str | None, dict[str, str]]:
+    namespace = str(body.get("namespace") or "").strip() or None
+    labels: dict[str, str] = {}
+    source_plan = body.get("sourcePlan")
+    if isinstance(source_plan, Mapping):
+        planned = source_plan.get("namespaceLabels")
+        if isinstance(planned, Mapping):
+            labels.update({str(key): str(value) for key, value in planned.items() if isinstance(key, str)})
+    namespace_documents = [
+        document
+        for document in documents
+        if isinstance(document, Mapping)
+        and document.get("kind") == "Namespace"
+        and isinstance(document.get("metadata"), Mapping)
+    ]
+    if namespace is None and len(namespace_documents) == 1:
+        namespace = str(namespace_documents[0]["metadata"].get("name") or "").strip() or None
+    for document in namespace_documents:
+        metadata = document["metadata"]
+        if namespace is not None and str(metadata.get("name") or "") != namespace:
+            continue
+        document_labels = metadata.get("labels")
+        if isinstance(document_labels, Mapping):
+            labels.update({str(key): str(value) for key, value in document_labels.items() if isinstance(key, str)})
+    return namespace, labels
+
+
+async def _source_namespace_security_labels(namespace: str | None, session_id: str) -> tuple[dict[str, str], bool]:
+    if not namespace:
+        return {}, True
+    from .slice_capacity import is_unauthorized_result
+
+    try:
+        result = await run_kubectl(["get", "namespace", namespace, "-o", "json"], timeout=15, cluster_id=session_id)
+    except (OSError, TimeoutError):
+        return {}, True
+    if not result.ok:
+        if is_unauthorized_result(result):
+            raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
+        return {}, True
+    try:
+        payload = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return {}, True
+    metadata = payload.get("metadata") if isinstance(payload, Mapping) else None
+    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+    if not isinstance(labels, Mapping):
+        return {}, True
+    return {str(key): str(value) for key, value in labels.items() if isinstance(key, str)}, False
+
+
 async def model_binding(request, body: dict) -> dict:
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
     from llm_d_lens.model_cache.router import get_entry
     from llm_d_lens.storage.router import get_volume
+    from llm_d_lens.storage.service import StorageVolumeProvisionError, resolve_mount_source
 
     entry_id = body.get("modelCacheEntryId")
     if not isinstance(entry_id, str) or not entry_id:
@@ -645,18 +731,12 @@ async def model_binding(request, body: dict) -> dict:
     volume_id = entry["storageVolumeId"]
     await require_internal_permission(request, f"/api/v1/storage/volumes/{volume_id}")
     volume = await get_volume(volume_id, request)
-    namespace = (
-        volume.get("namespace")
-        or (volume.get("dynamicPvc") or {}).get("namespace")
-        or (volume.get("localDisk") or {}).get("namespace")
-        or (volume.get("nfs") or {}).get("namespace")
-        or ""
-    )
-    if entry["clusterId"] != body["clusterId"] or volume["clusterId"] != body["clusterId"]:
+    cluster_id = body.get("clusterId")
+    if entry["clusterId"] != cluster_id or volume.get("clusterId") != cluster_id:
         raise GuideError("Cached model and storage must belong to the selected cluster.")
     if (
         entry["status"] != "ready"
-        or volume["status"] != "ready"
+        or volume.get("status") != "ready"
         or entry.get("pendingSyncNodes")
         or any(node.get("status") != "ready" for node in entry.get("nodeProgress", []))
     ):
@@ -664,16 +744,28 @@ async def model_binding(request, body: dict) -> dict:
     source = entry.get("source", {})
     if source.get("kind") != "huggingface" or not source.get("huggingface", {}).get("repoId"):
         raise GuideError("The cached model has no deployable repository identity.")
-    if body.get("namespace") != namespace or not volume.get("pvcName"):
-        raise GuideError(f"Use the selected cache PVC namespace: {namespace}.")
-    return {
+    namespace = str(body.get("namespace") or "").strip()
+    if not namespace:
+        raise GuideError("Enter a valid Kubernetes namespace.")
+    try:
+        record = _storage_volume_record(volume)
+        resolution = await resolve_mount_source(record, cluster_id=cluster_id)
+    except ClusterInventoryAuthError as error:
+        raise GuideError(str(error), 401) from error
+    except (ValueError, StorageVolumeProvisionError) as error:
+        raise GuideError(str(error)) from error
+    binding = {
         "entryId": entry_id,
         "storageVolumeId": volume_id,
         "namespace": namespace,
-        "pvcName": volume["pvcName"],
+        "volumeSource": resolution.volume_source,
         "model": source["huggingface"]["repoId"],
         "revision": source["huggingface"].get("revision") or "main",
     }
+    pvc_name = volume.get("pvcName")
+    if isinstance(pvc_name, str) and pvc_name:
+        binding["pvcName"] = pvc_name
+    return binding
 
 
 def _is_hf_secret_env(item: object) -> bool:
@@ -703,6 +795,9 @@ def _strip_hf_secret_env(container: object) -> None:
 
 
 def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> None:
+    volume_source = binding.get("volumeSource")
+    if not isinstance(volume_source, Mapping) or not volume_source or set(volume_source) - {"hostPath", "nfs"}:
+        raise GuideError("Model cache storage requires an inline hostPath or NFS source.")
     count = 0
     for workload in workload_roles(parsed):
         leader = workload["spec"].get("leaderWorkerTemplate", {}).get("leaderTemplate", {}).get("spec", {})
@@ -715,17 +810,30 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
                 _strip_hf_secret_env(container)
                 continue
             has_modelserver = True
-            if workload["document"]["metadata"].get("namespace") != binding["namespace"]:
-                raise GuideError("Model workloads and cache PVC must share a namespace.")
             configure_model_server(container, binding["model"], 0, binding["model"], True)
             apply_runtime_overrides(container, [{"kind": "argument", "name": "revision", "value": binding["revision"]}])
             if image:
                 container["image"] = image
             name = "lens-model-cache"
-            volume = {"name": name, "persistentVolumeClaim": {"claimName": binding["pvcName"], "readOnly": True}}
-            existing = next((item for item in pod.get("volumes", []) if item.get("name") == name), None)
-            if existing is not None and existing != volume:
-                raise GuideError("Conflicting lens-model-cache volume.")
+            volume = {"name": name, **deepcopy(dict(volume_source))}
+            volumes = pod.setdefault("volumes", [])
+            existing_index = next((index for index, item in enumerate(volumes) if item.get("name") == name), None)
+            if existing_index is not None:
+                existing = volumes[existing_index]
+                if existing != volume:
+                    claim_name = (existing.get("persistentVolumeClaim") or {}).get("claimName")
+                    legacy_keys = set(existing) - {"name"}
+                    if (
+                        legacy_keys == {"persistentVolumeClaim"}
+                        and isinstance(claim_name, str)
+                        and claim_name
+                        and claim_name == binding.get("pvcName")
+                    ):
+                        volumes[existing_index] = volume
+                    else:
+                        raise GuideError("Conflicting lens-model-cache volume.")
+            else:
+                volumes.append(volume)
             mount = {"name": name, "mountPath": "/model-cache", "readOnly": True}
             mounts = container.setdefault("volumeMounts", [])
             if any(
@@ -733,8 +841,6 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
                 for item in mounts
             ):
                 raise GuideError("Conflicting /model-cache mount.")
-            if existing is None:
-                pod.setdefault("volumes", []).append(volume)
             if mount not in mounts:
                 mounts.append(mount)
             env = {"HF_HOME": "/model-cache", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
@@ -1693,6 +1799,18 @@ async def check_target(
         or workload["pod"].get("affinity", {}).get("nodeAffinity")
         for workload in workload_roles(parsed)
     )
+    inline_storage = _has_inline_storage(parsed)
+    target_namespace, planned_namespace_labels = _source_namespace_security_context(body, parsed)
+    actual_namespace_labels, namespace_labels_unreadable = (
+        await _source_namespace_security_labels(target_namespace, session_id) if inline_storage else ({}, False)
+    )
+    security_args = {
+        "namespace": target_namespace,
+        "namespace_labels": actual_namespace_labels,
+        "planned_namespace_labels": planned_namespace_labels,
+        "namespace_labels_unreadable": namespace_labels_unreadable,
+    }
+    security = None
     if constrained:
         from .placement_preflight import placement_preflight
 
@@ -1702,6 +1820,7 @@ async def check_target(
             pod_items,
             complete=inventory_source != "unavailable",
             inventory_source=inventory_source,
+            **security_args,
         )
         if placement["status"] == "fail":
             raise GuideError(
@@ -1712,6 +1831,23 @@ async def check_target(
             if message:
                 warnings.append(str(message))
         unmodeled.extend(placement.get("unmodeled") or [])
+        if inventory_source == "unavailable" and inline_storage:
+            from .placement_preflight import pod_security_preflight
+
+            security = pod_security_preflight(parsed, **security_args)
+    elif inline_storage:
+        from .placement_preflight import pod_security_preflight
+
+        security = pod_security_preflight(parsed, **security_args)
+    if security is not None:
+        if security["errors"]:
+            raise GuideError(
+                "Placement validation failed: " + "; ".join(item["message"] for item in security["errors"])
+            )
+        for item in security["warnings"]:
+            message = item.get("message") if isinstance(item, dict) else str(item)
+            if message:
+                warnings.append(str(message))
     if inventory_source == "prometheus" and not any("prometheus" in note.lower() for note in unmodeled):
         unmodeled.append("Node capacity derived from Prometheus metrics (cluster-wide Kubernetes read restricted).")
     elif inventory_source == "unavailable":

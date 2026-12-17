@@ -1431,23 +1431,42 @@ The wizard runs inspection after Basic Info. Later reused steps become compact
 on …)**. An adopted-storage card asks for hostPath/NFS only when the retained
 PV's source is unreadable, and records whether the operator supplied it.
 
-`storage.adoptExisting` reuses a named PVC/PV by reference: Lens writes no PV or
-PVC, treats the source as optional/user-supplied, keeps satellite handling for
-cross-namespace mounts, and fails with a clear administrator-path error when a
-required source is unknown. Storage source discovery uses readable PV first, then
-the same-cluster administrator record, then a retained Lens storage record, and
-finally the home PVC's source annotation. The annotation is written only from a
-verified PV and is marked unverified when it merely prefills the wizard; every
-write path re-reads the live home PV and refuses a mismatch or unreadable PV
-before creating or resetting a satellite. Deleting a volume with **Keep PV and
-PVC** rewrites the annotation from the live PV before removing the record, so a
-later reuse does not need the cluster-scoped PV. A recorded HF Secret name is
-reused even when listing Secrets is denied. An adopted administrator-owned home
-PVC/PV is marked `adoptedForeign`: Lens never creates, relabels, annotates, or
-replaces it, and deleting the volume ignores the file/PV options, keeps the PVC,
-PV, and files, and removes only Lens satellites. The accelerator monitor
-reconcile also removes legacy Lens-labelled per-cluster ServiceMonitors for the
-same provider.
+`storage.adoptExisting` reuses a named PVC/PV by reference. Static
+`local-disk`/`nfs` Model Cache volumes mount inline Pod volumes directly at
+`/model-cache` (`hostPath: {path, type: DirectoryOrCreate}` or
+`nfs: {server, path}`); no per-namespace satellite PV/PVC is created, bound, or
+copied, so any serving Pod points at the same source and a reused pool namespace
+needs no storage binding or administrator. `dynamic-pvc` remains rejected for
+model-cache. Lens keeps one home PV/PVC per storage volume as the identity,
+reuse, cleanup, and Model Cache Job anchor; serving Pods do not mount it.
+
+Storage source discovery reads the live home PV first, then the same-cluster
+administrator record, then the retained Lens storage record. The home PVC's
+source annotation is prefill/UI metadata only and is never authoritative for a
+mount. Every render path shares one tri-state resolver returning
+`verified_match`, `verified_mismatch`, or `unverifiable` with the source origin
+(`persistent-volume` or `storage-record`). A live readable PV that differs from
+the recorded source fails closed; `401` propagates as an authentication error;
+`403`, `404`, malformed responses, and transport failures fall back only to the
+persisted StorageVolume record, plan, or administrator record, never to the PVC
+annotation. A missing source fails closed with an actionable error, and a
+readable PV whose backing is CSI or otherwise non-static fails closed. An
+`adoptedForeign` volume may use an operator-supplied source even when the live
+PV cannot be verified, with an unverified warning. Every write path re-reads the
+live home PV and refuses a mismatch. Lens-owned retained pairs still receive
+Lens relabels, source annotations, and adoption aliases; only `adoptedForeign`
+objects are write-free.
+
+Deleting a volume with **Keep PV and PVC** rewrites the annotation from the live
+PV before removing the record for Lens-owned pairs, so a later reuse does not
+need the cluster-scoped PV; an `adoptedForeign` object is never annotated. A
+recorded HF Secret name is reused even when listing Secrets is denied. An
+adopted administrator-owned home PVC/PV is marked `adoptedForeign`: Lens never
+creates, relabels, annotates, or replaces it, and deleting the volume ignores
+the file/PV options, keeps the PVC, PV, and files, and removes only legacy
+Lens-labelled satellite PVC/PV objects through the accepted owner selector. The
+accelerator monitor reconcile also removes legacy Lens-labelled per-cluster
+ServiceMonitors for the same provider.
 
 ### Tokenless completion and draft discard
 
@@ -1547,16 +1566,20 @@ The following are baseline objects and do not make a namespace non-empty:
 - the Kubernetes-created `default` ServiceAccount, its token, and
   `kube-root-ca.crt`; the OpenShift service CA ConfigMap; Istio CA ConfigMaps;
 - Lens's own Role/RoleBinding, bootstrap marker ConfigMap, and claim Lease;
-- a Bound satellite PVC of a ready Lens storage volume;
+- a Bound satellite PVC of a ready Lens storage volume left by an older release
+  (new deployments create none);
 - extra objects named by `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS`
   (comma-separated `kind/name` entries) for other mesh or policy controllers.
 
-A namespace that is unavailable only because of Lens-labelled satellite storage
-leftovers is self-healed by deleting those leftovers (never foreign resources)
-and re-observed. A namespace referenced by a non-terminal deployment or a model
-service member is never considered empty. Pool namespaces are never deleted, and
-deleting a deployment removes only that deployment's resources; the namespace,
-its RBAC, and its bootstrap marker stay for reuse.
+Legacy Lens-labelled satellite PVCs are tolerated pool baseline: pool refresh,
+self-heal, and deployment cleanup never delete them, and storage-volume deletion
+is the only path that removes them. A namespace that is unavailable only because
+of other Lens-labelled storage leftovers is self-healed by deleting those
+leftovers (never foreign resources) and re-observed. A namespace referenced by a
+non-terminal deployment or a model service member is never considered empty.
+Pool namespaces are never deleted, and deleting a deployment removes only that
+deployment's resources; the namespace, its RBAC, and its bootstrap marker stay
+for reuse.
 
 #### Expansion and warnings
 
@@ -1673,13 +1696,45 @@ administrator cleanup script when required.
 
 A standalone Storage volume with no explicit namespace defaults to the cluster's
 lens namespace, not a per-cluster `lens-storage-*` namespace and not the legacy
-`llm-d-bench-storage`. Deleting a volume removes every satellite PVC and PV
-labelled with its `prism.ai/storage-volume-id` across pool namespaces; the
-deployment-reuse path keeps a Bound satellite PVC so a redeploy needs no
-administrator intervention and resets a Released satellite PV before rebinding.
-Deployment permission verification waits briefly for a just-created satellite PVC
-to bind; once the PVC is Bound, an unreadable cluster-scoped PV no longer produces
-a readiness warning for that volume.
+`llm-d-bench-storage`. A static `local-disk`/`nfs` volume keeps one home
+PersistentVolume/PersistentVolumeClaim in that namespace as the identity, reuse,
+cleanup, and Model Cache Job anchor: download, scan, and delete Jobs run against
+it. Serving Pods do not mount the home claim. They mount the static source
+directly as an inline Pod volume at `/model-cache`: `local-disk` becomes
+`hostPath: {path, type: DirectoryOrCreate}` and `nfs` becomes
+`nfs: {server, path}`. `dynamic-pvc` remains rejected for model-cache, and a
+readable PV using CSI or any other non-static backing fails closed.
+
+All render paths resolve through the shared mount-source resolver: ordinary
+providers (`storage_mount.resolve_mount`), Guide planning and source composition,
+Configuration manifest rewriting at render/prepare, and prepared plans. A new
+model-cache plan requires a mountable source, including `adoptExisting`;
+`dynamic-pvc` and source-unknown volumes are rejected with a clear error. The
+resolver returns `verified_match` (live readable PV), `verified_mismatch`, or
+`unverifiable` (persisted StorageVolume record, plan, or administrator record)
+with the source origin. A live readable PV that differs from the recorded source
+fails closed; `401` propagates as an authentication error; `403`, `404`,
+malformed responses, and transport failures fall back only to the persisted
+record, never to the PVC source annotation, which is prefill/UI metadata only. A
+missing source fails closed with an actionable error. An `adoptedForeign` volume
+may use an operator-supplied source accepted as unverifiable with a warning.
+Source annotations on retained Lens-owned PVCs still receive Lens writes; only
+`adoptedForeign` objects are write-free. Legacy saved Configuration manifests
+whose `/model-cache` volume is a PVC are rewritten inline at render/prepare or
+require regeneration; legacy directory/Kustomize artifacts that would need an
+inline rewrite are rejected with a clear re-preparation error, and legacy
+prepared plans without the inline-mount contract return an explicit
+re-preparation error.
+
+Local-disk hostPath stays node-agnostic: no `nodeAffinity` or node pinning is
+imposed, and the same directory is expected on every schedulable node (a shared
+volume synced to all nodes, with the Storage node-drift guard; NFS is
+recommended). Render preflight checks Pod Security admission labels without
+modifying them: `baseline` blocks only serving Pods using inline `hostPath` (NFS
+is allowed), `restricted` blocks both `hostPath` and `nfs`, `privileged`,
+absent, and exempt namespaces allow both, and an unreadable enforce label or
+unrecognized level degrades to a warning. Violations report
+`POD_SECURITY_ENFORCE` with namespace, workload, level, and volume kind.
 
 Deleting a volume can keep model files, keep the PV and PVC, or both; keeping
 the Kubernetes objects implies keeping the files because Lens no longer deletes
@@ -1687,7 +1742,13 @@ through a retained claim. On a later registration Lens scans Lens-labelled
 PV/PVC pairs and adopts the one whose source path/server, capacity, access mode,
 and namespace match the new volume spec, re-labels it with the new volume id,
 and then runs the normal model scan. Multiple matching pairs fail rather than
-guessing. The delete route accepts `keep_model_files`,
+guessing. Keep PV/PVC retains the home pair; Lens-owned retention rewrites the
+source annotation from the live PV before removing the record, while an
+`adoptedForeign` pair is never annotated. Deleting a volume removes its home
+objects and any legacy Lens-labelled per-namespace satellite PVC/PV objects
+through the accepted owner selector (the volume id plus recorded owner aliases,
+excluding ids still owned by another live volume); legacy satellite objects are
+baseline and ignored. The delete route accepts `keep_model_files`,
 `keep_kubernetes_objects`, `keepKubernetesObjects`, and `keepPvAndPvc`; any
 other query parameter returns `422`. When the identity cannot verify or delete
 the PV, DELETE returns `409 storage_cleanup_required` with the administrator
@@ -1696,37 +1757,33 @@ in `failed` by this path. After the administrator cleanup script runs, DELETE ma
 still return `409` briefly until the next Prometheus metrics scrape (~30–60 s)
 proves the PV/PVC are gone.
 
-The plan adds a `storage.satellites` operation for a planned or adopted
-model-cache `local-disk`/`nfs` volume. It applies the satellite PV/PVC manifests
-for every standard `lens-deploy-NN` pool name, so it is valid before the pool has
-been initialized. The operation is `lens_fallback`: Lens runs it when every
-required check is permitted and the evaluator resolves it to `lens`; otherwise it
-is promoted to the administrator script. Resolution is per evaluation and fails
-closed (blocked/unresolved stays admin). In the administrator script the embedded
-pool block runs before the satellite block, creating the namespaces first. Live
-detection requires a Bound satellite PVC owned by the volume (or a recorded
-adoption alias) in *every* pool namespace; an unreadable namespace keeps the
-component unknown rather than satisfied. Pool expansion creates satellites for
-existing volumes, and the storage create script/Lens direct path pre-create them
-as well.
+The plan has no `storage.satellites` operation, and component detection has no
+`storage-satellites:*` spec in either the Python or bash-fallback path. Deploy
+bootstrap and verification scripts have no satellite storage step or bind wait,
+pool initialization and storage creation do not pre-create satellites, and
+deployment cleanup has no per-deployment satellite PV deletion. Legacy stored
+operations, components, and markers are ignored; an existing draft recomputes
+without blocking. Bootstrap marker digest compatibility is preserved: the legacy
+`satelliteVolumeId` input is still derived from `storage_volume_id`, and
+`BOOTSTRAP_CONTRACT_VERSION` and the pool RBAC stay unchanged. Pool cleanup and
+self-heal still tolerate and skip legacy satellite PVCs; they are removed only
+with the storage volume.
 
-Satellites are pool baseline: pool refresh and self-heal never delete them.
-Storage-volume deletion is the only path that removes them, using a selector that
-accepts the volume id plus recorded owner aliases and excludes ids still owned by
-another live volume. A Released satellite PV with a stale claimRef is recovered
-by the shared recovery block in admin scripts, Lens direct execution, and the
-deploy bootstrap; non-Lens PV/PVC objects are refused rather than modified.
+Deployment permissions split PVC SSAR from model-cache storage:
+`uses_pvc_resources` is derived only from actual PersistentVolumeClaim documents
+or PVC-backed volumes in the manifest or deployment bundle, and Guide bundle PVC
+resources are still checked. No `deploy.satellite_storage` operation and no
+cluster-scoped PV satellite permission are required; non-admin deployments mount
+static Model Cache storage inline without writing any cluster-scoped PV.
 
 Storage status resolves a live PVC/PV to a volume by the volume id or an accepted
 owner alias, or by the recorded PVC/PV name when an adopted administrator object
 has no Lens label. Reads are scoped to the volume namespaces rather than an
 all-namespace list, and a forbidden namespace degrades only that namespace's
-status instead of blanking every volume. The Storage list reports
-`satelliteReadiness` as **Ready in X/Y pool namespaces**, cached briefly and
-falling back to bounded per-namespace reads for restricted identities. With satellites pre-created, a deployment mounting model-cache storage
-needs no administrator for binding. The planned storage volume is registered (and
-satellites pre-created) only after completion's missing-operation and token checks
-pass, so a `409` leaves no storage record behind.
+status instead of blanking every volume. The `satelliteReadiness` API field and
+its **Ready in X/Y pool namespaces** Storage badge are removed. The planned
+storage volume is registered only after completion's missing-operation and token
+checks pass, so a `409` leaves no storage record behind.
 
 Model Cache entries carry an `origin` of `downloaded`, `imported`, or `unknown`.
 Only `downloaded` entries are file-deletable; imported, adopted, and legacy rows

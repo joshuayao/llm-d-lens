@@ -831,11 +831,11 @@ de-duplicated before SSAR, so a cluster-admin wildcard does not produce a false
 `lens-namespace.rbac` operation. When the shared Gateway lives in the
 Lens namespace, the operator Role also grants the edit identity HTTPRoute and
 ConfigMap writes there; reusing a namespace without them adds the
-`lens-namespace.rbac` administrator operation. A planned/adopted model-cache
-`local-disk`/`nfs` volume adds the `storage.satellites` operation, which is
-`lens_fallback`: Lens runs it when every required check is permitted and the
-evaluator resolves it to `lens`, otherwise it is promoted to the administrator
-script. In that script the embedded pool block runs before the satellite block.
+`lens-namespace.rbac` administrator operation. A planned or adopted model-cache
+`local-disk`/`nfs` volume mounts inline in serving Pods and adds no
+`storage.satellites` operation; component detection has no `storage-satellites:*`
+spec. Legacy stored satellite operations and components are ignored, so an
+existing draft recomputes without blocking.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

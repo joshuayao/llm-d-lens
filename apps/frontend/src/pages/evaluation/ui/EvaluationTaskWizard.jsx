@@ -336,7 +336,7 @@ export function DeploymentPlanReview({
                 {[
                     ['Namespace', JSON.stringify(item.namespaceManifest, null, 2)],
                     ['Comparison budget', item.comparisonBudget ? JSON.stringify(item.comparisonBudget, null, 2) : null],
-                    ['Storage PV/PVC', item.storageResources?.length ? JSON.stringify(item.storageResources, null, 2) : null],
+                    ['Model Cache storage', item.storageResources?.length ? JSON.stringify(item.storageResources, null, 2) : null],
                     ['Secret source reference', item.secretReference?.mode !== 'none' ? JSON.stringify(item.secretReference, null, 2) : null],
                     ['Workload YAML', item.manifest],
                     ['Router YAML and values', `${item.routerManifest}\n${item.routerValues}`],

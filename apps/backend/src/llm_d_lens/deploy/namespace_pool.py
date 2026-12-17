@@ -251,9 +251,8 @@ def standard_pool_namespaces(cluster_id: str | None) -> list[str]:
     """The fixed ``lens-deploy-NN`` names the pool ensures for this cluster.
 
     Uses the initial pool size even before the registry is populated, plus any
-    higher numbers an expansion already recorded. This is the plan's stable
-    target set for storage satellites, independent of whether Lens or an
-    administrator has created the namespace yet.
+    higher numbers an expansion already recorded, independent of whether Lens
+    or an administrator has created the namespace yet.
     """
     entries = _dao().list(cluster_id) if cluster_id else []
     highest = max((entry.number for entry in entries), default=0)
@@ -565,7 +564,7 @@ def _is_live_bound_satellite_pvc(item: Mapping[str, Any], volume_id: str) -> boo
     PVC, or one whose volume was deleted/not ready, is a removable leftover.
     """
     from llm_d_lens.storage.contracts import StorageVolumeKind, StorageVolumeStatus
-    from llm_d_lens.storage.service import _satellite_pv_name
+    from llm_d_lens.storage.service import _pvc_name
     from llm_d_lens.storage.store import default_store
 
     volume = default_store().get(volume_id)
@@ -579,7 +578,7 @@ def _is_live_bound_satellite_pvc(item: Mapping[str, Any], volume_id: str) -> boo
         or not namespace
     ):
         return False
-    expected_pv = _satellite_pv_name(volume, namespace=namespace)
+    expected_pv = f"{_pvc_name(volume)}-mnt-{namespace}"[:253].rstrip("-")
     if str(spec.get("volumeName") or "") != expected_pv:
         return False
     return str((item.get("status") or {}).get("phase") or "") == "Bound"
@@ -872,7 +871,6 @@ def deployment_access_keys(namespace: str) -> list[tuple[str, ...]]:
         namespace_exists=True,
         marker={},
         epp_service_accounts=(),
-        satellite_storage=None,
     )
     keys = [key for spec in specs if spec["id"] == "deploy.rbac" for key in spec["keys"]]
     keys = [(*key[:3], namespace, *key[4:]) for key in keys]
@@ -1153,7 +1151,7 @@ async def _refresh_pool_locked(cluster_id: str, active: Any) -> list[DeploymentP
 
     An unavailable namespace that is not held by a live Lease and has no
     deployment/model-service reference is self-healed by deleting only
-    Lens-labelled satellite storage leftovers before the live re-observation.
+    Lens-labelled storage leftovers before the live re-observation.
     Foreign (unlabelled) leftovers stay and keep it unavailable.
     """
     entries = _dao().list(cluster_id)
@@ -1239,26 +1237,6 @@ async def _create_pool_namespace(
         }
     )
     await _run(runner, ["kubectl", "create", "-f", "-", "-o", "json"], stdin=marker)
-    # The pool namespace now exists; pre-create the Model Cache satellites for
-    # every ready volume so a later deployment never needs an administrator
-    # just to bind the claim here. Best-effort: the deploy bootstrap remains.
-    from llm_d_lens.storage.service import (  # noqa: PLC0415 - optional module dependency
-        invalidate_satellite_readiness_cache,
-        model_cache_volumes_for_cluster,
-        precreate_satellites,
-    )
-
-    invalidate_satellite_readiness_cache(cluster_id)
-    for volume in model_cache_volumes_for_cluster(cluster_id):
-        try:
-            await precreate_satellites(volume, cluster_id=cluster_id, namespaces=[namespace])
-        except Exception:  # noqa: BLE001 - pool creation must not fail on satellite pre-creation
-            logger.warning(
-                "Could not pre-create Model Cache satellites for volume %s in %s",
-                volume.id,
-                namespace,
-                exc_info=True,
-            )
 
 
 async def _ensure_pool_locked(
@@ -1538,26 +1516,8 @@ async def render_pool_admin_script(
         "",
         _bash_helpers(_live_satellite_pvc_refs()),
     ]
-    from llm_d_lens.deploy.capabilities import _satellite_storage_bash  # noqa: PLC0415
-    from llm_d_lens.storage.service import (  # noqa: PLC0415 - optional module dependency
-        _accepted_satellite_owner_ids,
-        _pvc_name,
-        model_cache_volumes_for_cluster,
-        pvc_namespace,
-        satellite_manifests_for_namespaces,
-    )
-
-    satellite_volumes = [
-        (volume, sorted(_accepted_satellite_owner_ids(volume)))
-        for volume in model_cache_volumes_for_cluster(cluster_id)
-    ]
     digests: dict[str, str] = {}
     for entry in entries:
-        entry_satellites = [
-            (volume, accepted, manifests)
-            for volume, accepted in satellite_volumes
-            if (manifests := satellite_manifests_for_namespaces(volume, [entry.namespace], cluster_id=cluster_id))
-        ]
         spec = _build_target_bootstrap_spec(
             clean_cluster_id=cluster_id,
             validated_identity=validated,
@@ -1591,43 +1551,6 @@ async def render_pool_admin_script(
         if spec["eppYaml"]:
             epp_delim = _unique_heredoc_delimiter("LENS_EPP_EOF", spec["eppYaml"])
             target_lines.extend([f"kubectl apply -f - <<'{epp_delim}'", spec["eppYaml"].rstrip("\n"), epp_delim])
-        for volume, accepted_owner_ids, manifests in entry_satellites:
-            pv_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolume"), None)
-            pvc_manifest = next((item for item in manifests if item.get("kind") == "PersistentVolumeClaim"), None)
-            if pv_manifest is None or pvc_manifest is None:
-                continue
-            recovery = _satellite_storage_bash(
-                {
-                    "volumeId": volume.id,
-                    "acceptedOwnerIds": accepted_owner_ids,
-                    "pvManifest": pv_manifest,
-                    "pvcManifest": pvc_manifest,
-                    "homePvcName": volume.pvc_name or _pvc_name(volume),
-                    "homePvcNamespace": pvc_namespace(volume),
-                }
-            )
-            satellite_json = json.dumps(
-                {"apiVersion": "v1", "kind": "List", "items": manifests},
-                indent=2,
-            )
-            satellite_delim = _unique_heredoc_delimiter("LENS_POOL_SATELLITES_EOF", satellite_json)
-            target_lines.extend(
-                [
-                    f"# Pre-create the Model Cache satellite PV/PVC for {volume.id} in {entry.namespace}",
-                    'if kubectl get namespace "$TARGET_NAMESPACE" >/dev/null 2>&1; then',
-                    '  TARGET_PHASE="$(kubectl get namespace "$TARGET_NAMESPACE" '
-                    "-o jsonpath='{.status.phase}' 2>/dev/null || true)\"",
-                    '  if [ "$TARGET_PHASE" != "Terminating" ]; then',
-                    "    (",
-                    *recovery,
-                    f"      kubectl apply -f - <<'{satellite_delim}'",
-                    satellite_json.rstrip("\n"),
-                    satellite_delim,
-                    "    )",
-                    "  fi",
-                    "fi",
-                ]
-            )
         target_lines.extend(
             [
                 'kubectl create configmap "$MARKER_NAME" \\',
@@ -2236,10 +2159,9 @@ async def release_claim(
     taken_over = False
     try:
         claimed_at = lease.acquire_time if lease is not None else None
-        # A cancelled configuration may still have a satellite PVC/materialized
-        # token Secret from an administrator bootstrap that ran before the
-        # deployment was submitted. Remove Lens-labelled leftovers and only return
-        # the namespace when the live inventory is empty.
+        # A cancelled configuration may still have Lens-labelled leftovers
+        # from a bootstrap that ran before the deployment was submitted. Remove
+        # them and only return the namespace when the live inventory is empty.
         cleanup_error: str | None = None
         try:
             result = await clean_namespace_resources(active, entry.namespace, lens_only=True)

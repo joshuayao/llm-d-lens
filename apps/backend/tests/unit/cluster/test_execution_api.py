@@ -8142,24 +8142,6 @@ def _adopted_model_cache_stored(client, cluster):
     )
 
 
-def _satellite_plan_states(*, satellite_skipped: bool):
-    async def states(_cluster, state, **_kwargs):
-        from llm_d_lens.cluster import component_detection
-
-        return {
-            spec.key: {
-                "state": (
-                    component_detection.COMPONENT_STATE_SKIPPED
-                    if satellite_skipped or not spec.key.startswith("storage-satellites:")
-                    else component_detection.COMPONENT_STATE_ABSENT
-                )
-            }
-            for spec in component_detection.component_specs(state.plan, cluster_id=_cluster.id)
-        }
-
-    return states
-
-
 def _patch_completion_mocks(monkeypatch, executed: list[str]):
     async def fake_lens(_cluster_id, _plan, operation, **_kwargs):
         executed.append(operation.id)
@@ -8188,95 +8170,164 @@ def _patch_completion_mocks(monkeypatch, executed: list[str]):
     monkeypatch.setattr("llm_d_lens.monitoring.prometheus.reconcile_monitoring_nodeport_host", fake_reconcile)
 
 
-def _mock_fallback_report(monkeypatch, state, satellite_id: str, *, permitted: bool):
-    entry = {"id": satellite_id, "executor": "lens" if permitted else "admin"}
-    report = OperationReport(
-        plan_hash=state.plan_hash,
-        plan_version=state.plan_version,
-        status="ready" if permitted else "admin_required",
-        sufficient=permitted,
-        checked_at=datetime(2026, 1, 1, tzinfo=UTC),
-        user_operations=[],
-        admin_operations=[] if permitted else [entry],
-        lens_operations=[entry] if permitted else [],
-        blocked_operations=[],
-        missing=[],
-        marker={"namespace": "lens-edit", "name": "marker", "status": "missing", "verified": False},
-    )
+def test_model_cache_storage_operations_omit_satellites_and_keep_home_storage(monkeypatch):
+    from llm_d_lens.infrastructure.network import hostinfo
 
-    async def fake(*_args, **_kwargs):
-        return report
-
-    monkeypatch.setattr(cluster_router, "evaluate_operations", fake)
-
-
-def test_tokenless_complete_runs_a_permitted_satellite_operation_as_lens(monkeypatch):
-    cluster = _cluster("fallback-permitted")
-    executed: list[str] = []
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    cluster = _cluster("storage-ops-no-satellites")
+    gateway = {
+        "provider": "istio",
+        "namespace": LENS_NAMESPACE,
+        "namespaceMode": "existing",
+        "name": "lens-gateway",
+    }
+    hf_token_secret = {
+        "tokenSource": "existing-secret:hf-tok",
+        "secretName": "hf-tok",
+        "secretNamespace": LENS_NAMESPACE,
+        "secretNamespaceMode": "existing",
+    }
+    cases = [
+        (
+            "planned-local-disk",
+            {
+                "kind": "local-disk",
+                "namespaceMode": "existing",
+                "namespace": LENS_NAMESPACE,
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+                "hostPath": "/data/models",
+            },
+        ),
+        (
+            "adopted-local-disk",
+            {
+                "kind": "local-disk",
+                "namespaceMode": "existing",
+                "namespace": LENS_NAMESPACE,
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+                "hostPath": "/data/models",
+                "adoptExisting": {
+                    "pvcName": "prism-storage-storage-old",
+                    "pvName": "prism-storage-storage-old",
+                    "ownerId": "storage-old",
+                    "capacity": "50Gi",
+                    "accessMode": "ReadWriteMany",
+                },
+            },
+        ),
+        (
+            "planned-nfs",
+            {
+                "kind": "nfs",
+                "namespaceMode": "existing",
+                "namespace": LENS_NAMESPACE,
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+                "nfsServer": "10.0.0.50",
+                "nfsPath": "/exports/models",
+            },
+        ),
+        (
+            "adopted-nfs",
+            {
+                "kind": "nfs",
+                "namespaceMode": "existing",
+                "namespace": LENS_NAMESPACE,
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+                "purposes": ["model-cache"],
+                "readOnly": False,
+                "nfsServer": "10.0.0.50",
+                "nfsPath": "/exports/models",
+                "adoptExisting": {
+                    "pvcName": "prism-storage-storage-old",
+                    "pvName": "prism-storage-storage-old",
+                    "ownerId": "storage-old",
+                    "capacity": "50Gi",
+                    "accessMode": "ReadWriteMany",
+                },
+            },
+        ),
+    ]
     with TestClient(app) as client:
-        stored = _adopted_model_cache_stored(client, cluster)
-        state = _stored_state(cluster.id)
-        satellite_id = next(
-            operation.id
-            for operation in cluster_router.build_operations(state.plan, cluster_id=cluster.id)
-            if operation.id == "storage.satellites"
-        )
-        _patch_completion_mocks(monkeypatch, executed)
-        monkeypatch.setattr(cluster_router, "_plan_component_states", _satellite_plan_states(satellite_skipped=False))
-        _mock_fallback_report(monkeypatch, state, satellite_id, permitted=True)
-
-        response = client.post(
-            f"/api/cluster/clusters/{cluster.id}/execution/complete",
-            headers=_headers(stored["planHash"]),
-        )
-
-    assert response.status_code == 204, response.text
-    assert "storage.satellites" in executed
-
-
-def test_complete_reports_an_unsatisfied_denied_satellite_as_incomplete(monkeypatch):
-    cluster = _cluster("fallback-denied")
-    executed: list[str] = []
-    with TestClient(app) as client:
-        stored = _adopted_model_cache_stored(client, cluster)
-        state = _stored_state(cluster.id)
-        satellite_id = next(
-            operation.id
-            for operation in cluster_router.build_operations(state.plan, cluster_id=cluster.id)
-            if operation.id == "storage.satellites"
-        )
-        _patch_completion_mocks(monkeypatch, executed)
-        monkeypatch.setattr(cluster_router, "_plan_component_states", _satellite_plan_states(satellite_skipped=False))
-        _mock_fallback_report(monkeypatch, state, satellite_id, permitted=False)
-        token = execution.acquire(cluster.id)
-        try:
-            response = client.post(
-                f"/api/cluster/clusters/{cluster.id}/execution/complete",
-                headers=_headers(stored["planHash"], token),
+        for name, storage in cases:
+            _store_plan(
+                client,
+                cluster,
+                gateway=gateway,
+                hfTokenSecret=hf_token_secret,
+                storage=storage,
+                stack={"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+                monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
             )
-        finally:
-            execution.release(cluster.id, token)
+            state = _stored_state(cluster.id)
+            operations = {
+                operation.id: operation
+                for operation in cluster_router.build_operations(
+                    state.plan,
+                    cluster_id=cluster.id,
+                    storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+                )
+            }
+            assert "storage.satellites" not in operations, name
+            if name.startswith("planned-"):
+                assert {"storage.namespace", "storage.pv", "storage.pvc"} <= set(operations), name
+                assert operations["storage.pv"].apply.manifests[0]["kind"] == "PersistentVolume"
+                assert operations["storage.pvc"].apply.manifests[0]["kind"] == "PersistentVolumeClaim"
 
-    assert response.status_code == 409, response.text
-    assert response.json()["code"] == "execution_incomplete"
-    assert "storage.satellites" in response.json()["missing_operations"]
-    assert "storage.satellites" not in executed
 
-
-def test_complete_accepts_a_denied_satellite_detected_bound(monkeypatch):
-    cluster = _cluster("fallback-detected")
+def test_tokenless_complete_ignores_legacy_satellite_operation_detection_and_marker(monkeypatch):
+    cluster = _cluster("legacy-satellite-recompute")
     executed: list[str] = []
     with TestClient(app) as client:
         stored = _adopted_model_cache_stored(client, cluster)
         state = _stored_state(cluster.id)
-        satellite_id = next(
-            operation.id
-            for operation in cluster_router.build_operations(state.plan, cluster_id=cluster.id)
-            if operation.id == "storage.satellites"
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
         )
+        assert not any(operation.id == "storage.satellites" for operation in operations)
+
+        legacy_token = execution.acquire(cluster.id)
+        assert execution.mark_operation(cluster.id, legacy_token, "storage.satellites", "admin_done") is True
+        execution.release(cluster.id, legacy_token)
+        ClusterDao().mutate_component_detections(
+            cluster.id,
+            lambda current: {
+                **current,
+                "recordClusterId": cluster.id,
+                "recordOperationStates": {"storage.satellites": "done"},
+                "cache": {
+                    "planHash": state.plan_hash,
+                    "computedAt": datetime.now(UTC).isoformat(),
+                    "components": {"storage-satellites:storage-old": {"state": "absent"}},
+                },
+            },
+        )
+        legacy_marker = {
+            "namespace": state.plan.handoff.namespace or "default",
+            "name": f"lens-admin-handoff-{state.plan_hash[:16]}",
+            "status": "complete",
+            "verified": True,
+            "operations": ["storage.satellites"],
+        }
+
+        async def legacy_record_states(*_args, **_kwargs):
+            return {"storage.satellites": "done"}
+
         _patch_completion_mocks(monkeypatch, executed)
-        monkeypatch.setattr(cluster_router, "_plan_component_states", _satellite_plan_states(satellite_skipped=True))
-        _mock_fallback_report(monkeypatch, state, satellite_id, permitted=False)
+        monkeypatch.setattr(cluster_router, "_plan_component_states", _skip_every_component)
+        monkeypatch.setattr(cluster_router, "_read_handoff_marker", _async_marker(legacy_marker))
+        monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", legacy_record_states)
 
         response = client.post(
             f"/api/cluster/clusters/{cluster.id}/execution/complete",
@@ -8284,6 +8335,8 @@ def test_complete_accepts_a_denied_satellite_detected_bound(monkeypatch):
         )
 
     assert response.status_code == 204, response.text
+    assert execution.is_completed(cluster.id, stored["planHash"]) is True
+    assert registry.get_cluster(cluster.id).draft is False
     assert "storage.satellites" not in executed
 
 

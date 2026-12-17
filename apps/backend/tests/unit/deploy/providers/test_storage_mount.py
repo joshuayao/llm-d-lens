@@ -1,5 +1,6 @@
 """Tests for the shared storage-volume mount resolver used by Deploy providers."""
 
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -17,6 +18,7 @@ from llm_d_lens.storage.contracts import (
     NfsSpec,
     StorageVolume,
     StorageVolumeKind,
+    StorageVolumePurpose,
     StorageVolumeStatus,
 )
 
@@ -274,6 +276,72 @@ async def test_rendered_argument_validation_checks_role_and_tokenizer(cached_mod
         validate_cached_model_arguments(overrides, yaml.safe_dump_all(documents))
 
 
+class _Result:
+    def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = ""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class _ReadOnlyRunner:
+    def __init__(
+        self,
+        *,
+        pvc=None,
+        pv=None,
+        pvc_result: _Result | None = None,
+        pv_result: _Result | None = None,
+        exc: BaseException | None = None,
+    ):
+        self.pvc = pvc
+        self.pv = pv
+        self.pvc_result = pvc_result
+        self.pv_result = pv_result
+        self.exc = exc
+        self.calls: list[list[str]] = []
+
+    async def run(self, argv, timeout=15):
+        self.calls.append([str(item) for item in argv])
+        if self.exc is not None:
+            raise self.exc
+        if argv[:3] == ["kubectl", "get", "pvc"]:
+            if self.pvc_result is not None:
+                return self.pvc_result
+            return _Result(0, json.dumps(self.pvc) if self.pvc is not None else "")
+        if argv[:3] == ["kubectl", "get", "pv"]:
+            if self.pv_result is not None:
+                return self.pv_result
+            return _Result(0, json.dumps(self.pv) if self.pv is not None else "")
+        raise AssertionError(f"unexpected kubectl call: {argv}")
+
+
+def _volume(**overrides):
+    defaults = {
+        "clusterId": "cluster-1",
+        "name": "cache",
+        "kind": StorageVolumeKind.LOCAL_DISK,
+        "status": StorageVolumeStatus.READY,
+        "capacity": "100Gi",
+        "readOnly": True,
+        "purposes": [StorageVolumePurpose.MODEL_CACHE],
+        "localDisk": LocalDiskSpec(hostPath="/data/models"),
+        "pvcName": "prism-storage-abc",
+    }
+    defaults.update(overrides)
+    return StorageVolume(**defaults)
+
+
+def _pvc_payload(volume, *, annotations=None, volume_name="prism-pv-abc"):
+    metadata = {"name": volume.pvc_name, "namespace": "llm-d-bench-storage"}
+    if annotations:
+        metadata["annotations"] = annotations
+    return {"metadata": metadata, "spec": {"volumeName": volume_name}}
+
+
+def _pv_payload(*, spec):
+    return {"metadata": {"name": "prism-pv-abc"}, "spec": spec}
+
+
 @pytest.mark.asyncio
 async def test_resolve_mount_returns_none_without_storage_volume_id():
     assert await resolve_mount({}, cluster_id="cluster-1") is None
@@ -281,298 +349,229 @@ async def test_resolve_mount_returns_none_without_storage_volume_id():
 
 
 @pytest.mark.asyncio
-async def test_resolve_mount_local_disk_read_only_has_no_node_pinning(monkeypatch):
-    volume = StorageVolume(
-        clusterId="cluster-1",
-        name="qwen-cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="100Gi",
-        readOnly=True,
-        localDisk=LocalDiskSpec(hostPath="/data/models"),
-        pvcName="prism-storage-abc",
+async def test_resolve_mount_local_disk_returns_verified_inline_hostpath_without_writes(monkeypatch):
+    volume = _volume()
+    runner = _ReadOnlyRunner(
+        pvc=_pvc_payload(volume),
+        pv=_pv_payload(spec={"hostPath": {"path": "/data/models"}}),
     )
-
-    async def fake_get_ready_volume(volume_id, *, cluster_id=None):
-        assert volume_id == volume.id
-        assert cluster_id == "cluster-1"
-        return volume
-
-    monkeypatch.setattr(storage_service, "get_ready_volume", fake_get_ready_volume)
-
-    result = await resolve_mount({"storageVolumeId": volume.id}, cluster_id="cluster-1")
-    assert result == {
-        "volume_source": {"persistentVolumeClaim": {"claimName": "prism-storage-abc"}},
-        "mount_path": "/model-cache",
-        "read_only": True,
-        "model_source": "shared-path",
-    }
-
-
-@pytest.mark.asyncio
-async def test_resolve_mount_nfs_writable(monkeypatch):
-    volume = StorageVolume(
-        clusterId="cluster-1",
-        name="shared-cache",
-        kind=StorageVolumeKind.NFS,
-        status=StorageVolumeStatus.READY,
-        capacity="10Gi",
-        readOnly=False,
-        nfs=NfsSpec(server="nfs.example.com", path="/export/shared"),
-        pvcName="prism-storage-def",
-    )
-
-    async def fake_get_ready_volume(volume_id, *, cluster_id=None):
-        return volume
-
-    monkeypatch.setattr(storage_service, "get_ready_volume", fake_get_ready_volume)
-
-    result = await resolve_mount({"storageVolumeId": volume.id}, cluster_id="cluster-1")
-    assert result["model_source"] == "auto-cache"
-    assert result["read_only"] is False
-
-    result = await resolve_mount({"storageVolumeId": volume.id, "modelSource": "auto-cache"}, cluster_id="cluster-1")
-    assert result["model_source"] == "auto-cache"
-    assert result["read_only"] is True
-
-
-@pytest.mark.asyncio
-async def test_resolve_mount_ensures_cross_namespace_pvc_when_namespace_given(monkeypatch):
-    """Reproduces the sprocean-cluster incident: without threading the actual
-    Deploy namespace through, the returned claimName pointed at a PVC that
-    only exists in Storage's fixed namespace, so the rendered Pod failed
-    scheduling with 'persistentvolumeclaim ... not found' in its own (a
-    different, per-run) namespace.
-    """
-    volume = StorageVolume(
-        clusterId="cluster-1",
-        name="shared-cache",
-        kind=StorageVolumeKind.NFS,
-        status=StorageVolumeStatus.READY,
-        capacity="10Gi",
-        readOnly=False,
-        nfs=NfsSpec(server="nfs.example.com", path="/export/shared"),
-        pvcName="prism-storage-def",
-    )
-
-    async def fake_get_ready_volume(volume_id, *, cluster_id=None):
-        return volume
-
-    ensure_calls = []
-
-    async def fake_ensure_mount_in_namespace(vol, *, namespace, cluster_id):
-        ensure_calls.append((vol.id, namespace, cluster_id))
-        return vol.pvc_name
-
-    monkeypatch.setattr(storage_service, "get_ready_volume", fake_get_ready_volume)
-    monkeypatch.setattr(storage_service, "ensure_mount_in_namespace", fake_ensure_mount_in_namespace)
+    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=volume))
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: runner)
 
     result = await resolve_mount(
         {"storageVolumeId": volume.id}, cluster_id="cluster-1", namespace="llmd-optimized-baseline-1-1-xyz"
     )
-    assert ensure_calls == [(volume.id, "llmd-optimized-baseline-1-1-xyz", "cluster-1")]
-    assert result["volume_source"] == {"persistentVolumeClaim": {"claimName": "prism-storage-def"}}
+
+    assert result == {
+        "volume_source": {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+        "mount_path": "/model-cache",
+        "read_only": True,
+        "model_source": "shared-path",
+    }
+    assert [call[:3] for call in runner.calls] == [["kubectl", "get", "pvc"], ["kubectl", "get", "pv"]]
 
 
 @pytest.mark.asyncio
-async def test_resolve_mount_skips_namespace_resolution_when_namespace_not_given(monkeypatch):
-    """Backward-compat: callers that don't yet thread a namespace through
-    (or tests) keep getting the volume's own PVC name directly."""
-    volume = StorageVolume(
-        clusterId="cluster-1",
-        name="shared-cache",
+async def test_resolve_mount_nfs_inline_body_and_read_only_semantics(monkeypatch):
+    volume = _volume(
         kind=StorageVolumeKind.NFS,
-        status=StorageVolumeStatus.READY,
-        capacity="10Gi",
         readOnly=False,
+        localDisk=None,
         nfs=NfsSpec(server="nfs.example.com", path="/export/shared"),
-        pvcName="prism-storage-def",
     )
-
-    async def fake_get_ready_volume(volume_id, *, cluster_id=None):
-        return volume
-
-    async def fail_if_called(*args, **kwargs):
-        raise AssertionError("ensure_mount_in_namespace should not be called without a namespace")
-
-    monkeypatch.setattr(storage_service, "get_ready_volume", fake_get_ready_volume)
-    monkeypatch.setattr(storage_service, "ensure_mount_in_namespace", fail_if_called)
+    runner = _ReadOnlyRunner(
+        pvc=_pvc_payload(volume),
+        pv=_pv_payload(spec={"nfs": {"server": "nfs.example.com", "path": "/export/shared"}}),
+    )
+    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=volume))
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda _cid: runner)
 
     result = await resolve_mount({"storageVolumeId": volume.id}, cluster_id="cluster-1")
-    assert result["volume_source"] == {"persistentVolumeClaim": {"claimName": "prism-storage-def"}}
+    assert result["volume_source"] == {"nfs": {"server": "nfs.example.com", "path": "/export/shared"}}
+    assert result["model_source"] == "auto-cache"
+    assert result["read_only"] is False
+
+    result = await resolve_mount({"storageVolumeId": volume.id, "modelSource": "auto-cache"}, cluster_id="cluster-1")
+    assert result["volume_source"] == {"nfs": {"server": "nfs.example.com", "path": "/export/shared"}}
+    assert result["model_source"] == "auto-cache"
+    assert result["read_only"] is True
+    assert all(call[:3] in (["kubectl", "get", "pvc"], ["kubectl", "get", "pv"]) for call in runner.calls)
 
 
 @pytest.mark.asyncio
-async def test_resolve_mount_directly_mounts_home_pvc_when_deployment_namespace_matches_volume_namespace(monkeypatch):
-    from unittest.mock import AsyncMock
-
-    from llm_d_lens.deploy.providers import storage_mount
-
-    volume = StorageVolume(
-        clusterId="cluster-1",
-        name="edit-cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="100Gi",
-        readOnly=True,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-edit"),
-        pvcName="prism-storage-edit1",
+async def test_resolve_mount_rejects_dynamic_pvc_and_non_model_cache_volumes(monkeypatch):
+    dynamic = _volume(
+        kind=StorageVolumeKind.DYNAMIC_PVC,
+        localDisk=None,
+        dynamicPvc={"storageClass": "standard", "namespace": "llm-d-bench-storage"},
     )
-    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=volume))
-    monkeypatch.setattr(storage_mount, "is_pvc_bound_in_namespace", AsyncMock(return_value=False))
-    monkeypatch.setattr(
-        storage_service,
-        "_ensure_namespace",
-        AsyncMock(side_effect=AssertionError("satellite namespace should not be ensured")),
-    )
-    monkeypatch.setattr(
-        storage_service,
-        "_kubectl_apply_list",
-        AsyncMock(side_effect=AssertionError("satellite PV/PVC should not be created")),
-    )
+    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=dynamic))
+    with pytest.raises(ValueError, match="dynamic-pvc"):
+        await resolve_mount({"storageVolumeId": dynamic.id}, cluster_id="cluster-1")
 
-    mount = await resolve_mount({"storageVolumeId": volume.id}, cluster_id="cluster-1", namespace="lens-edit")
-    assert mount["volume_source"] == {"persistentVolumeClaim": {"claimName": "prism-storage-edit1"}}
+    other = _volume(purposes=[])
+    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=other))
+    with pytest.raises(ValueError, match="model cache"):
+        await resolve_mount({"storageVolumeId": other.id}, cluster_id="cluster-1")
 
 
 @pytest.mark.asyncio
-async def test_is_pvc_bound_uses_only_namespace_scoped_pvc_and_skips_satellite_provision(monkeypatch, tmp_path):
-    import json
-
-    import yaml
-
-    from llm_d_lens.deploy.providers import configuration_manifest as cm_module
-
-    volume = StorageVolume(
-        clusterId="cluster-1",
-        name="bootstrapped-cache",
-        kind=StorageVolumeKind.NFS,
-        status=StorageVolumeStatus.READY,
-        capacity="100Gi",
-        readOnly=True,
-        nfs=NfsSpec(server="nfs.example.com", path="/export/models"),
-        pvcName=None,
-    )
-    observed_kubectl_cmds: list[list[str]] = []
-
-    class _NamespaceScopedPvcRunner:
-        async def run(self, argv, timeout=15):
-            observed_kubectl_cmds.append(list(argv))
-            assert "pv" not in argv and "persistentvolumes" not in argv
-            assert argv == [
-                "kubectl",
-                "get",
-                "pvc",
-                f"lens-{volume.id}",
-                "--namespace",
-                "llmd-bootstrapped-1",
-                "--ignore-not-found=true",
-                "-o",
-                "json",
-            ]
-            return SimpleNamespace(returncode=0, stdout=json.dumps({"status": {"phase": "Bound"}}), stderr="")
-
-    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: _NamespaceScopedPvcRunner())
-    monkeypatch.setattr(storage_service, "get_ready_volume", AsyncMock(return_value=volume))
-    monkeypatch.setattr(
-        storage_service,
-        "ensure_mount_in_namespace",
-        AsyncMock(
-            side_effect=AssertionError("cluster-scoped ensure_mount_in_namespace must not run when PVC is Bound")
-        ),
+async def test_resolve_mount_source_verifies_match_and_uses_live_source(monkeypatch):
+    volume = _volume()
+    runner = _ReadOnlyRunner(
+        pvc=_pvc_payload(volume),
+        pv=_pv_payload(spec={"hostPath": {"path": "/data/models"}}),
     )
 
-    mount = await resolve_mount(
-        {"storageVolumeId": volume.id},
-        cluster_id="cluster-1",
-        namespace="llmd-bootstrapped-1",
-    )
-    assert mount["volume_source"] == {"persistentVolumeClaim": {"claimName": f"lens-{volume.id}"}}
-    assert len(observed_kubectl_cmds) == 1
-
-    # Also verify ConfigurationManifestAdapter.deploy reuses the Bound PVC without calling ensure_mount_in_namespace
-    monkeypatch.setattr(cm_module, "get_ready_volume", AsyncMock(return_value=volume))
-    monkeypatch.setattr(
-        cm_module,
-        "ensure_mount_in_namespace",
-        AsyncMock(
-            side_effect=AssertionError("ConfigurationManifestAdapter.deploy must skip ensure_mount_in_namespace")
-        ),
-    )
-    manifest_path = tmp_path / "manifest.yaml"
-    manifest_path.write_text(
-        yaml.safe_dump({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "modelserver"}}),
-        encoding="utf-8",
-    )
-    artifact = cm_module.GuideDeploymentArtifact(
-        guide_id="optimized-baseline",
-        artifact_hash="hash-1",
-        manifest_ref=str(manifest_path),
-        manifest_checksum="sha256:123",
-        source_ref="a" * 40,
-        deployment_contract={
-            "readinessDeployments": ["modelserver"],
-            "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
-        },
+    resolution = await storage_service.resolve_mount_source(
+        volume, cluster_id="cluster-1", runner=runner, model_source="auto-cache"
     )
 
-    async def adapter_runner(cmd):
-        if cmd[:3] == ["kubectl", "create", "namespace"]:
-            return 1, "", "is forbidden"
-        if cmd[:3] == ["kubectl", "get", "serviceaccounts"]:
-            return 0, "serviceaccount/default\n", ""
-        if cmd[:2] == ["kubectl", "apply"]:
-            return 0, "applied", ""
-        return 1, "", f"unexpected: {cmd}"
-
-    adapter = cm_module.ConfigurationManifestAdapter(None, adapter_runner, "llmd-", 30, output_root=tmp_path)
-    deployed = await adapter.deploy(
-        artifact,
-        {
-            "namespace": "llmd-bootstrapped-1",
-            "runtime": {"storageVolumeId": volume.id},
-            "provenance": {"cluster_server_id": "cluster-1"},
-        },
-    )
-    assert deployed["namespace"] == "llmd-bootstrapped-1"
-    assert len(observed_kubectl_cmds) == 2
+    assert resolution.status == "verified_match"
+    assert resolution.source_origin == "persistent-volume"
+    assert resolution.volume_source == {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}}
+    assert resolution.read_only is True
+    assert resolution.warning is None
 
 
 @pytest.mark.asyncio
-async def test_resolve_mount_adopted_volume_uses_the_recorded_pvc_name(monkeypatch):
-    """An adopted volume's satellite PVC uses the retained name, so the
-    edit identity's bound check finds it instead of re-applying a cluster-scoped
-    PV it cannot touch."""
-    from llm_d_lens.deploy.providers import storage_mount
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _Result(1, stderr="Error from server (Forbidden): pvc is forbidden"),
+        _Result(1, stderr="Error from server (NotFound): pvc not found"),
+        _Result(0, stdout="{not-json"),
+        _Result(0, stdout="[]"),
+    ],
+)
+async def test_resolve_mount_source_unverifiable_falls_back_to_recorded_source(failure):
+    volume = _volume()
+    runner = _ReadOnlyRunner(pvc=None, pv=None, pvc_result=failure)
 
-    volume = StorageVolume(
-        id="storage-562d1887",
-        clusterId="cluster-1",
-        name="adopted",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="100Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models"),
-        pvcName="prism-storage-storage-955fe625",
-        pvName="prism-storage-storage-955fe625",
+    resolution = await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=runner)
+
+    assert resolution.status == "unverifiable"
+    assert resolution.source_origin == "storage-record"
+    assert resolution.volume_source == {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}}
+    assert resolution.read_only is True
+    assert resolution.warning
+    assert len(runner.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_mount_source_unverifiable_on_pv_read_or_transport_failure():
+    volume = _volume()
+    pvc = _pvc_payload(volume)
+    pv_forbidden = _ReadOnlyRunner(
+        pvc=pvc,
+        pv_result=_Result(1, stderr="Error from server (Forbidden): pv is forbidden"),
+    )
+    resolution = await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=pv_forbidden)
+    assert resolution.status == "unverifiable"
+    assert resolution.source_origin == "storage-record"
+    assert resolution.volume_source == {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}}
+
+    transport = _ReadOnlyRunner(exc=TimeoutError("timed out"))
+    resolution = await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=transport)
+    assert resolution.status == "unverifiable"
+    assert resolution.source_origin == "storage-record"
+
+
+@pytest.mark.asyncio
+async def test_resolve_mount_source_unauthorized_propagates():
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+
+    volume = _volume()
+    runner = _ReadOnlyRunner(pvc_result=_Result(1, stderr="Unauthorized"))
+
+    with pytest.raises(ClusterInventoryAuthError):
+        await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=runner)
+
+
+@pytest.mark.asyncio
+async def test_resolve_mount_source_verified_mismatch_fails_closed():
+    volume = _volume()
+    runner = _ReadOnlyRunner(
+        pvc=_pvc_payload(volume),
+        pv=_pv_payload(spec={"hostPath": {"path": "/different/models"}}),
     )
 
-    async def fake_get_ready_volume(_volume_id, *, cluster_id=None):
-        return volume
+    with pytest.raises(storage_service.StorageVolumeProvisionError, match="does not match"):
+        await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=runner)
 
-    async def already_bound(pvc_name, *, namespace, cluster_id):
-        assert pvc_name == "prism-storage-storage-955fe625"
-        assert namespace == "lens-deploy-01"
-        return True
 
-    async def fail_ensure(*_args, **_kwargs):
-        raise AssertionError("the satellite already exists; ensure_mount_in_namespace must not run")
+@pytest.mark.asyncio
+async def test_resolve_mount_source_readable_csi_pv_fails_closed():
+    volume = _volume()
+    runner = _ReadOnlyRunner(
+        pvc=_pvc_payload(volume),
+        pv=_pv_payload(spec={"csi": {"driver": "csi.example.com", "volumeHandle": "handle"}}),
+    )
 
-    monkeypatch.setattr(storage_service, "get_ready_volume", fake_get_ready_volume)
-    monkeypatch.setattr(storage_mount, "is_pvc_bound_in_namespace", already_bound)
-    monkeypatch.setattr(storage_service, "ensure_mount_in_namespace", fail_ensure)
+    with pytest.raises(storage_service.StorageVolumeProvisionError, match="no supported"):
+        await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=runner)
 
-    result = await resolve_mount({"storageVolumeId": volume.id}, cluster_id="cluster-1", namespace="lens-deploy-01")
 
-    assert result["volume_source"] == {"persistentVolumeClaim": {"claimName": "prism-storage-storage-955fe625"}}
+@pytest.mark.asyncio
+async def test_resolve_mount_source_without_readable_or_recorded_source_fails_closed():
+    volume = _volume(localDisk=None)
+    runner = _ReadOnlyRunner(pvc_result=_Result(1, stderr="Forbidden"))
+
+    with pytest.raises(storage_service.StorageVolumeProvisionError, match="source.*unknown"):
+        await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=runner)
+
+
+@pytest.mark.asyncio
+async def test_resolve_mount_source_annotation_only_with_unverifiable_pv_fails_closed():
+    volume = _volume(localDisk=None)
+    annotations = {
+        storage_service.STORAGE_SOURCE_KIND_ANNOTATION: "local-disk",
+        storage_service.STORAGE_SOURCE_HOST_PATH_ANNOTATION: "/annotated/models",
+    }
+    runner = _ReadOnlyRunner(
+        pvc=_pvc_payload(volume, annotations=annotations),
+        pv_result=_Result(1, stderr="Forbidden"),
+    )
+
+    with pytest.raises(storage_service.StorageVolumeProvisionError, match="source.*unknown"):
+        await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=runner)
+
+
+@pytest.mark.asyncio
+async def test_resolve_mount_source_adopted_foreign_accepts_operator_source_with_warning():
+    volume = _volume(adoptedForeign=True)
+    runner = _ReadOnlyRunner(pvc_result=_Result(1, stderr="Forbidden"))
+
+    resolution = await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=runner)
+
+    assert resolution.status == "unverifiable"
+    assert resolution.source_origin == "storage-record"
+    assert resolution.volume_source == {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}}
+    assert "Operator-supplied" in (resolution.warning or "")
+
+    mismatch_runner = _ReadOnlyRunner(
+        pvc=_pvc_payload(volume),
+        pv=_pv_payload(spec={"hostPath": {"path": "/other/models"}}),
+    )
+    with pytest.raises(storage_service.StorageVolumeProvisionError, match="does not match"):
+        await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=mismatch_runner)
+
+
+@pytest.mark.asyncio
+async def test_resolve_mount_source_ignores_pvc_annotation_mismatch_when_live_pv_is_readable():
+    volume = _volume()
+    annotations = {
+        storage_service.STORAGE_SOURCE_KIND_ANNOTATION: "local-disk",
+        storage_service.STORAGE_SOURCE_HOST_PATH_ANNOTATION: "/spoofed/models",
+    }
+    runner = _ReadOnlyRunner(
+        pvc=_pvc_payload(volume, annotations=annotations),
+        pv=_pv_payload(spec={"hostPath": {"path": "/data/models"}}),
+    )
+
+    resolution = await storage_service.resolve_mount_source(volume, cluster_id="cluster-1", runner=runner)
+
+    assert resolution.status == "verified_match"
+    assert resolution.source_origin == "persistent-volume"
+    assert resolution.volume_source == {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}}
+    assert resolution.warning is None

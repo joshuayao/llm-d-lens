@@ -44,10 +44,12 @@ After preparing an existing deployment request, retain it unchanged and add:
 
 Each review case includes `manifest`, `namespaceManifest`, `manifestChecksum`, `namespace`,
 `routerManifest`, `routerValues`, `chartChecksum`, auxiliary `resources` and `sourceCommit`.
-`storageResources` contains reviewed satellite PV/PVC manifests; changed storage definitions
-or existing PV name collisions are rejected. `secretReference` identifies the configured
-credential source without its bytes; this does not freeze credential rotation. Unsupported
-dynamic-PVC mirroring into a new deployment namespace is rejected during preparation.
+`storageResources` stays empty because Model Cache volumes mount inline in serving Pods;
+no satellite PV/PVC manifests are generated. Legacy prepared plans that still carry
+namespace-local storage manifests or lack the inline-mount contract require re-preparation.
+`secretReference` identifies the configured credential source without its bytes; this does
+not freeze credential rotation. `dynamic-pvc` Model Cache volumes and sources that cannot be
+mounted inline are rejected during preparation.
 `preflight.status` is `pass`, `fail` or `unknown`. A modeled
 placement witness is not a reservation: admission, quota, concurrent scheduling,
 rollout surge and unsupported constraints remain unknown. Unknown acknowledgment
@@ -129,8 +131,9 @@ incomplete capture remain unknown. This certifies only the bounded probe request
 Frozen execution skips Helm CRD installation and hooks. Install compatible controllers
 and CRDs separately. Review accepts only classified namespaced resource kinds, rejects
 embedded Secret objects (including nested Lists), and rejects other namespaces.
-The only separately generated cluster-scoped resources in this plan are the reviewed
-storage satellite PVs; arbitrary cluster-scoped YAML is not accepted.
+Model Cache storage is mounted inline in the reviewed workload manifests; the plan
+generates no separate cluster-scoped resources, and arbitrary cluster-scoped YAML is not
+accepted.
 Namespace ownership markers guard cleanup against deleting a
 pre-existing or replaced namespace.
 
@@ -3916,8 +3919,8 @@ Non-Admin (`edit`) cluster kubeconfigs use per-namespace SSAR preflight, idempot
 | `POST /api/v1/deployments/namespace-claims` | Body: `cluster_id`. Locks the first free pool namespace for a deployment draft and returns `claimId`, `namespace`, `state`, `leaseDurationSeconds`, `expiresAt`, `warnings`, and `available`. A pool-exhausted error carries `adminScript`. |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | Heartbeat for the claim. Extends the Lease, relocks it when it expired, or reallocates another namespace with `reallocated: true`, `previousNamespace`, and `message`. |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | Releases a configuration claim immediately and returns whether the namespace went back to the pool. An occupied claim must be deleted through its deployment instead. |
-| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, optional `namespace_claim_id` (`namespaceClaimId`), `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks, including the Lease verbs and the pool emptiness inventory, and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `missing`, `adminOperations`, `userOperations`, and `warnings`. When a storage volume is mounted, the check waits briefly for a just-created satellite PVC to bind; once it is Bound, an unreadable cluster-scoped PV no longer produces a readiness warning. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
-| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that authorizes the claimed pool namespace with a namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, optional static `PersistentVolume` and bound `PersistentVolumeClaim`, and `lens-deployment-bootstrap` marker `ConfigMap`. It never creates the pool namespace itself. |
+| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, optional `namespace_claim_id` (`namespaceClaimId`), `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, `uses_pvc_resources` (`usesPvcResources`), and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks, including the Lease verbs and the pool emptiness inventory, and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `storageVolumeId`, `usesStorage`, `usesPvcResources`, `missing`, `adminOperations`, `userOperations`, and `warnings`. `uses_pvc_resources` is derived from actual PersistentVolumeClaim documents or PVC-backed volumes in the manifest or deployment bundle, so inline Model Cache mounts need no PVC permission or binding wait. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
+| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that authorizes the claimed pool namespace with a namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, and `lens-deployment-bootstrap` marker `ConfigMap`. It never creates the pool namespace itself and omits storage PV/PVC resources for inline Model Cache mounts. |
 | `POST /api/v1/deployments/admin-handoff/verify` | Accepts the target fields plus optional `expected_digest` (`expectedDigest`). Verifies the `lens-deployment-bootstrap` marker `ConfigMap` and required namespace-scoped SSAR permissions in the claimed namespace, returning `verified`, `sufficient`, `status` (`verified`, `pending`, or `stale`), `remainingOperations`, `missing`, `marker`, `warnings`, and `message`. |
 | `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | Accepts `cleanupDigest` (`cleanup_digest`), `deleteRecordOnVerify` (`delete_record_on_verify`), and `forceDeleteRecord` (`force_delete_record`). Verifies that the deployment's resources were removed after running the cleanup script (or deletes the record when `forceDeleteRecord` is `true` and `canVerifyMarker` is `false`), returning `verified`, `deleted`, `status` (`deleted`, `verified`, or `pending_admin_cleanup`), `remainingOperations`, `marker`, `canVerifyMarker`, `warnings`, and `message`. The pool namespace, its RBAC, and its marker are kept. |
 

@@ -949,7 +949,7 @@ export function storageSpecValid(state = {}) {
     if (!storageNamespaceValid(namespace)) return false;
     // A retained Lens PVC/PV already has its source; an unreadable PV leaves the
     // source unknown, so the operator must supply the hostPath/NFS coordinates
-    // before a deployment can create a namespace-local satellite.
+    // before Model Cache serving Pods can mount the storage inline.
     if (text(state.storageAdoptExisting?.pvcName)) {
         if (!state.storageAdoptSourceUnknown) return true;
         if (state.storageKind === 'local-disk') return text(state.hostPath).startsWith('/');
