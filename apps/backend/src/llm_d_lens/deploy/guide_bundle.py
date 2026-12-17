@@ -20,7 +20,7 @@ from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.versions import router_chart, router_chart_version
 
 from .guide_planning import profile_for_key
-from .guide_sources import command_output, fetch_source, github_content_url
+from .guide_sources import command_result, fetch_source, github_content_url
 from .providers.deployment_bundle import text_checksum, validate_deployment_bundle
 from .providers.guide_adapter import set_rendering_model
 from .providers.hardware_profile import precise_render_relatives, precise_render_source
@@ -185,13 +185,19 @@ async def build_guide_deployment_bundle(
         bundle["predictedLatencyMode"] = latency_mode
     if guide == "precise-prefix-cache-routing":
 
-        async def render_overlay(path: str) -> str:
-            return await command_output(["kubectl", "kustomize", path], 60)
+        async def render_overlay(path: str):
+            return await command_result(["kubectl", "kustomize", path], 60)
+
+        def render_failure(result, path: str) -> str:
+            detail = result.stderr.strip() or f"kubectl kustomize exited with status {result.returncode}"
+            return f"Precise routing tokenizer overlay could not be rendered: {path}: {detail}"
 
         def rendered_for_model(rendered: str, binding: Mapping[str, Any] | None) -> str:
             documents = [item for item in yaml.safe_load_all(rendered) if isinstance(item, dict)]
             if set_rendering_model(documents, model) == 0:
                 raise ValueError("precise routing render source has no vllm launch render container")
+            if not any(item.get("kind") == "Service" for item in documents):
+                raise ValueError("precise routing render source has no tokenizer Service")
             if binding is not None:
                 patch_precise_tokenizer(documents, binding)
             return yaml_dumps_all(documents, sort_keys=False)
@@ -209,15 +215,24 @@ async def build_guide_deployment_bundle(
                         "Precise routing tokenizer or render source is unavailable in the selected Guide source; "
                         "expected one of: " + ", ".join(precise_render_relatives(accelerator))
                     )
-                rendered = await render_overlay(str(local_source))
-                return rendered_for_model(rendered, binding) if rendered.strip() else ""
+                result = await render_overlay(str(local_source))
+                if not result.ok:
+                    raise ValueError(render_failure(result, str(local_source)))
+                rendered = result.stdout.strip()
+                if not rendered:
+                    raise ValueError(f"Precise routing tokenizer overlay produced no output: {local_source}")
+                return rendered_for_model(rendered, binding)
             tried = []
             for relative in precise_render_relatives(accelerator):
                 url = f"https://github.com/{source['repository']}//{relative}?ref={source['commit']}"
-                rendered = await render_overlay(url)
-                if rendered.strip():
+                result = await render_overlay(url)
+                rendered = result.stdout.strip() if result.ok else ""
+                if rendered:
                     return rendered_for_model(rendered, binding)
-                tried.append(relative)
+                reason = result.stderr.strip() if not result.ok else "empty output"
+                if not result.ok and not reason:
+                    reason = f"exit status {result.returncode}"
+                tried.append(f"{relative} ({reason})")
             raise ValueError(
                 "Precise routing tokenizer or render source is unavailable at the pinned Guide source: "
                 + ", ".join(tried)

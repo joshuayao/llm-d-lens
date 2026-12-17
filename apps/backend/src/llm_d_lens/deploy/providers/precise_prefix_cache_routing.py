@@ -25,7 +25,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +107,26 @@ def _modelserver_pod(manifest_text: str) -> dict[str, Any] | None:
         if any(isinstance(item, dict) and item.get("name") == "modelserver" for item in pod.get("containers") or []):
             return pod
     return None
+
+
+def _tokenizer_deployments(documents: Iterable[Any]) -> list[str]:
+    """Deployment names whose pod template runs a ``vllm launch render`` container."""
+    names: list[str] = []
+    for document in documents:
+        if not isinstance(document, dict) or document.get("kind") != "Deployment":
+            continue
+        pod = ((document.get("spec") or {}).get("template") or {}).get("spec") or {}
+        containers = pod.get("containers") or []
+        if not any(
+            isinstance(container, dict)
+            and [str(item) for item in container.get("command") or []][:3] == ["vllm", "launch", "render"]
+            for container in containers
+        ):
+            continue
+        name = (document.get("metadata") or {}).get("name")
+        if name and str(name) not in names:
+            names.append(str(name))
+    return names
 
 
 def _parse_peak_prefill_throughput(output: str) -> int | None:
@@ -302,6 +322,7 @@ class PrecisePrefixCacheRoutingAdapter:
         )
         bundle = artifact.deployment_contract.get("deploymentBundle")
         reproducibility = {}
+        tokenizer_deployments: list[str] = []
         if bundle is not None:
             reproducibility = await install_deployment_bundle(
                 bundle,
@@ -320,6 +341,11 @@ class PrecisePrefixCacheRoutingAdapter:
             calibration_path = reproducibility.get("calibration_script_path")
             if calibration_path:
                 self._bundle_calibration_scripts[namespace] = Path(calibration_path)
+            for resource in bundle.get("resources") or []:
+                if isinstance(resource, Mapping) and resource.get("name") == "render.yaml":
+                    tokenizer_deployments = _tokenizer_deployments(
+                        yaml.safe_load_all(str(resource.get("content") or ""))
+                    )
         else:
             manifest_text = Path(artifact.manifest_ref or "").read_text(encoding="utf-8")
             model = self._extract_model_name(manifest_text)
@@ -334,6 +360,7 @@ class PrecisePrefixCacheRoutingAdapter:
                 patch_precise_tokenizer(documents, binding)
             render_manifest = Path(artifact.manifest_ref or "").parent / "render.yaml"
             render_manifest.write_text(yaml_dumps_all(documents, sort_keys=False), encoding="utf-8")
+            tokenizer_deployments = _tokenizer_deployments(documents)
             for command in (
                 ["kubectl", "apply", "--namespace", namespace, "--filename", str(render_manifest)],
                 ["kubectl", "apply", "--namespace", namespace, "-k", str(self._baseline_source)],
@@ -411,6 +438,7 @@ class PrecisePrefixCacheRoutingAdapter:
             "apply_output": stdout,
             "model": self._extract_model_name(manifest_text),
             "calibration_chunk_size": self._extract_calibration_chunk_size(manifest_text),
+            "tokenizer_deployments": tokenizer_deployments,
             "router_values_path": str(router_values_path),
             # Carried so the post-calibration router re-render applies the same
             # data-plane values (plaintext EPP ext_proc, proxy disable).
@@ -462,6 +490,20 @@ class PrecisePrefixCacheRoutingAdapter:
         )
         if status != 0:
             return ValidationResult(False, [(stderr or stdout or "deployment_not_ready").strip()])
+        for name in execution.get("tokenizer_deployments") or []:
+            status, stdout, stderr = await self._runner(
+                [
+                    "kubectl",
+                    "rollout",
+                    "status",
+                    f"deployment/{name}",
+                    "--namespace",
+                    namespace,
+                    f"--timeout={self._timeout}s",
+                ]
+            )
+            if status != 0:
+                return ValidationResult(False, [(stderr or stdout or f"deployment/{name} not ready").strip()])
         measured = execution.get("calibrated_peak_prefill_throughput")
         if not isinstance(measured, int) or measured <= 0:
             try:
@@ -531,6 +573,7 @@ class PrecisePrefixCacheRoutingAdapter:
             ),
             "calibrated_peak_prefill_throughput": execution.get("calibrated_peak_prefill_throughput"),
             "calibration_output": execution.get("calibration_output"),
+            "tokenizer_deployments": execution.get("tokenizer_deployments") or [],
             **{
                 key: value
                 for key, value in execution.items()

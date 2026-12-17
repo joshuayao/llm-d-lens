@@ -6,9 +6,28 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
+from llm_d_lens.configuration.manifest_facts import _invocation_tokens
+
 from .guide_adapter import set_vllm_argument
 
 MODEL_CACHE_MOUNT_PATH = "/model-cache"
+
+_RENDER_OPTIONS = frozenset(
+    {
+        "enable-auto-tool-choice",
+        "tool-call-parser",
+        "tool-parser-plugin",
+        "reasoning-parser",
+        "chat-template",
+        "max-model-len",
+        "revision",
+        "tokenizer",
+        "tokenizer-revision",
+        "tokenizer-mode",
+        "trust-remote-code",
+    }
+)
+_BOOLEAN_RENDER_OPTIONS = frozenset({"enable-auto-tool-choice", "trust-remote-code"})
 
 _HF_OFFLINE_ENVIRONMENT = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
 _MIRRORED_LITERAL_ENVIRONMENT = (
@@ -80,6 +99,7 @@ def tokenizer_binding_from_pod(pod: Mapping[str, Any], *, model: str) -> dict[st
         hf_credential_mode = "optional" if secret.get("optional") is True else "required"
     args = list(container.get("args") or [])
     shared_path = bool(args) and args[0] == MODEL_CACHE_MOUNT_PATH
+    render_arguments = _render_arguments(container) if container.get("command") or args else []
     return {
         "volume": deepcopy(dict(volume)) if volume is not None else None,
         "mount": deepcopy(dict(mount)) if mount is not None else None,
@@ -88,6 +108,7 @@ def tokenizer_binding_from_pod(pod: Mapping[str, Any], *, model: str) -> dict[st
         "hf_token_literal": hf_token_literal,
         "model_argument": MODEL_CACHE_MOUNT_PATH if shared_path else model,
         "served_model_name": model if shared_path else None,
+        "render_arguments": render_arguments,
     }
 
 
@@ -115,6 +136,8 @@ def patch_precise_tokenizer(documents: list[dict[str, Any]], binding: Mapping[st
                 args[0] = binding["model_argument"]
             else:
                 args = [binding["model_argument"]]
+            args = _without_render_arguments(args)
+            args.extend(binding.get("render_arguments") or [])
             if binding.get("served_model_name"):
                 args = set_vllm_argument(args, "served-model-name", binding["served_model_name"])
             container["args"] = args
@@ -172,6 +195,55 @@ def patch_precise_tokenizer(documents: list[dict[str, Any]], binding: Mapping[st
     if patched == 0:
         raise ValueError("precise routing render source has no vllm launch render container")
     return patched
+
+
+def _render_option_name(token: str) -> str | None:
+    if not token.startswith("--"):
+        return None
+    name = token[2:].partition("=")[0]
+    if name in _RENDER_OPTIONS:
+        return name
+    if name.startswith("no-") and name[3:] in _BOOLEAN_RENDER_OPTIONS:
+        return name[3:]
+    return None
+
+
+def _option_span(tokens: list[Any], index: int, name: str) -> int:
+    token = tokens[index]
+    if not isinstance(token, str) or "=" in token or index + 1 >= len(tokens):
+        return index + 1
+    following = tokens[index + 1]
+    if name in _BOOLEAN_RENDER_OPTIONS:
+        return index + 2 if isinstance(following, str) and following.lower() in {"true", "false"} else index + 1
+    return index + 2 if not (isinstance(following, str) and following.startswith("--")) else index + 1
+
+
+def _render_arguments(container: Mapping[str, Any]) -> list[str]:
+    tokens = _invocation_tokens(dict(container), "modelserver")
+    result: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if isinstance(token, str) and (name := _render_option_name(token)) is not None:
+            end = _option_span(tokens, index, name)
+            result.extend(tokens[index:end])
+            index = end
+        else:
+            index += 1
+    return result
+
+
+def _without_render_arguments(args: list[Any]) -> list[Any]:
+    result: list[Any] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if isinstance(token, str) and (name := _render_option_name(token)) is not None:
+            index = _option_span(args, index, name)
+        else:
+            result.append(token)
+            index += 1
+    return result
 
 
 def _set_environment(items: list[dict[str, Any]], entry: Mapping[str, Any]) -> list[dict[str, Any]]:

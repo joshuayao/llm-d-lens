@@ -26,7 +26,7 @@ from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
 from llm_d_lens.infrastructure.hostos import current_host
 from llm_d_lens.infrastructure.kubernetes import run_kubectl
-from llm_d_lens.infrastructure.process import ShellClient
+from llm_d_lens.infrastructure.process import CommandResult, ShellClient
 from llm_d_lens.infrastructure.storage.paths import prism_temp_root
 
 from .guide_planning import GuideError, overlay_root, quantity_number, select_manifest_paths
@@ -40,6 +40,14 @@ async def command_output(argv: list[str], timeout=4) -> str:
         return result.stdout.strip() if result.ok else ""
     except (OSError, TimeoutError):
         return ""
+
+
+async def command_result(argv: list[str], timeout=4) -> CommandResult:
+    """Run a command and return stdout, stderr and exit status; failures carry a reason."""
+    try:
+        return await ShellClient().run(argv, timeout=timeout)
+    except (OSError, TimeoutError) as error:
+        return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr=str(error) or type(error).__name__)
 
 
 async def require_internal_permission(request, path: str):

@@ -297,6 +297,109 @@ def test_tokenizer_binding_follows_auto_cache_modelserver():
     assert container["image"] == "docker.io/vllm/vllm-openai-cpu:v0.30.0"
 
 
+def test_tokenizer_binding_mirrors_modelserver_render_flags_and_drops_guide_defaults():
+    pod = _modelserver_pod()
+    pod["containers"][0]["args"].extend(
+        [
+            "--enable-auto-tool-choice",
+            "--tool-call-parser=qwen3_coder",
+            "--reasoning-parser",
+            "deepseek_r1",
+            "--max-model-len=40960",
+            "--revision",
+            "abc123",
+            "--chat-template=/etc/chat.jinja",
+            "--tensor-parallel-size=4",
+            '--kv-events-config={"enable_kv_cache_events":true}',
+            "--block-size=64",
+        ]
+    )
+    binding = tokenizer_binding_from_pod(pod, model="Qwen/Qwen3-30B-A3B")
+    assert binding is not None
+    expected_render_arguments = [
+        "--enable-auto-tool-choice",
+        "--tool-call-parser=qwen3_coder",
+        "--reasoning-parser",
+        "deepseek_r1",
+        "--max-model-len=40960",
+        "--revision",
+        "abc123",
+        "--chat-template=/etc/chat.jinja",
+    ]
+    assert binding["render_arguments"] == expected_render_arguments
+    documents = _render_tokenizer_documents()
+    container = documents[0]["spec"]["template"]["spec"]["containers"][0]
+    container["args"] = [
+        "Qwen/Qwen3-32B",
+        "--port=8000",
+        "--renderer-num-workers=4",
+        "--tool-call-parser",
+        "hermes",
+        "--enable-auto-tool-choice",
+        "--served-model-name",
+        "Qwen/Qwen3-30B-A3B",
+    ]
+
+    assert patch_precise_tokenizer(documents, binding) == 1
+
+    args = container["args"]
+    assert args == [
+        "Qwen/Qwen3-30B-A3B",
+        "--port=8000",
+        "--renderer-num-workers=4",
+        "--served-model-name",
+        "Qwen/Qwen3-30B-A3B",
+        *expected_render_arguments,
+    ]
+    assert "hermes" not in args
+    assert not any(arg.startswith(("--tensor-parallel-size", "--kv-events-config", "--block-size")) for arg in args)
+
+
+@pytest.mark.parametrize(
+    ("server_args", "expected_render_arguments"),
+    [
+        (["--tool-call-parser=qwen3_coder"], ["--tool-call-parser=qwen3_coder"]),
+        ([], []),
+        (
+            ["--tool-call-parser", "qwen3_coder", "--no-enable-auto-tool-choice"],
+            ["--tool-call-parser", "qwen3_coder", "--no-enable-auto-tool-choice"],
+        ),
+        (
+            ["--enable-auto-tool-choice=false", "--trust-remote-code", "false"],
+            ["--enable-auto-tool-choice=false", "--trust-remote-code", "false"],
+        ),
+        (
+            ["--enable-auto-tool-choice", "true", "--trust-remote-code"],
+            ["--enable-auto-tool-choice", "true", "--trust-remote-code"],
+        ),
+    ],
+)
+def test_tokenizer_render_flags_replace_guide_defaults(server_args, expected_render_arguments):
+    pod = _modelserver_pod()
+    pod["containers"][0]["args"].extend(server_args)
+    binding = tokenizer_binding_from_pod(pod, model="Qwen/Qwen3-30B-A3B")
+    assert binding is not None
+    assert binding["render_arguments"] == expected_render_arguments
+    documents = _render_tokenizer_documents()
+    container = documents[0]["spec"]["template"]["spec"]["containers"][0]
+    container["args"] = [
+        "Qwen/Qwen3-32B",
+        "--port=8000",
+        "--tool-call-parser",
+        "hermes",
+        "--enable-auto-tool-choice",
+    ]
+
+    assert patch_precise_tokenizer(documents, binding) == 1
+
+    assert container["args"] == [
+        "Qwen/Qwen3-30B-A3B",
+        "--port=8000",
+        *expected_render_arguments,
+    ]
+    assert "hermes" not in container["args"]
+
+
 def test_tokenizer_binding_follows_shared_path_modelserver():
     binding = tokenizer_binding_from_pod(_modelserver_pod(shared=True), model="Qwen/Qwen3-30B-A3B")
     assert binding is not None
@@ -672,7 +775,18 @@ async def test_deploy_uses_saved_precise_resources_values_and_calibration_when_s
             "values": [_asset("router-effective.yaml", values)],
         },
         "resources": [
-            _asset("render.yaml", "kind: Service\nmetadata:\n  name: precise-prefix-cache-routing-render\n"),
+            _asset(
+                "render.yaml",
+                "kind: Deployment\n"
+                "metadata:\n"
+                "  name: precise-prefix-cache-routing-tokenizer\n"
+                "spec:\n"
+                "  template:\n"
+                "    spec:\n"
+                "      containers:\n"
+                "      - name: tokenizer\n"
+                "        command: [vllm, launch, render]\n",
+            ),
             _asset("baseline.yaml", "kind: Service\nmetadata:\n  name: precise-prefix-cache-routing-baseline\n"),
         ],
         "calibration": [
@@ -709,6 +823,7 @@ async def test_deploy_uses_saved_precise_resources_values_and_calibration_when_s
     assert not any("removed-guide" in " ".join(command) for command in bundle_commands + runner.commands)
     assert Path(execution["calibration_script_path"]).read_text(encoding="utf-8") == calibration
     assert execution["router_rendered_manifest"].endswith("name: installed-router\n")
+    assert execution["tokenizer_deployments"] == ["precise-prefix-cache-routing-tokenizer"]
 
 
 @pytest.mark.asyncio
@@ -821,6 +936,32 @@ def test_patched_router_values_leaves_peak_prefill_throughput_when_not_overridde
     )
     affinity_filter = next(item for item in plugins_config["plugins"] if item["type"] == "prefix-cache-affinity-filter")
     assert affinity_filter["parameters"]["peakPrefillThroughput"] == UPSTREAM_SAMPLE_PEAK_PREFILL_THROUGHPUT
+
+
+def test_tokenizer_deployments_extracts_only_render_deployment_names():
+    from llm_d_lens.deploy.providers.precise_prefix_cache_routing import _tokenizer_deployments
+
+    def deployment(name, command, kind="Deployment"):
+        metadata = {"name": name} if name is not None else {}
+        return {
+            "kind": kind,
+            "metadata": metadata,
+            "spec": {"template": {"spec": {"containers": [{"name": "container", "command": command}]}}},
+        }
+
+    documents = [
+        deployment("tokenizer-b", ["vllm", "launch", "render", "--port=8000"]),
+        deployment("tokenizer-a", ["vllm", "launch", "render"]),
+        deployment("tokenizer-b", ["vllm", "launch", "render"]),
+        deployment("decode", ["vllm", "serve"]),
+        deployment("tokenizer-service", ["vllm", "launch", "render"], kind="Service"),
+        deployment("tokenizer-without-command", None),
+        deployment(None, ["vllm", "launch", "render"]),
+        {"kind": "Deployment", "metadata": {"name": "no-containers"}, "spec": {}},
+        "not-a-document",
+    ]
+
+    assert _tokenizer_deployments(documents) == ["tokenizer-b", "tokenizer-a"]
 
 
 def test_extract_model_name_reads_first_arg_of_modelserver_container():
@@ -998,6 +1139,136 @@ async def test_diagnostics_exposes_state_needed_to_restore_calibration():
 
     for key, value in execution.items():
         assert diagnostics[key] == value
+    assert diagnostics["tokenizer_deployments"] == []
+    execution["tokenizer_deployments"] = ["precise-prefix-cache-routing-tokenizer"]
+    diagnostics = await adapter.diagnostics(execution)
+    assert diagnostics["tokenizer_deployments"] == ["precise-prefix-cache-routing-tokenizer"]
+
+
+@pytest.mark.asyncio
+async def test_readiness_waits_for_tokenizer_deployments_before_calibration_and_epp(monkeypatch):
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    events: list[str] = []
+    commands: list[list[str]] = []
+
+    async def runner(command):
+        commands.append(command)
+        events.append(command[3].removeprefix("deployment/"))
+        return 0, "deployment successfully rolled out", ""
+
+    adapter = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
+    adapter._runner = runner
+    adapter._timeout = 30
+
+    async def calibrate(_namespace, _model, _chunk_size):
+        events.append("calibrate")
+        return 23456
+
+    async def apply_calibrated(execution, measured):
+        events.append("apply_calibrated")
+        execution["calibration_output"] = f"PEAK_PREFILL_THROUGHPUT={measured}"
+
+    adapter._calibrate_peak_prefill_throughput = calibrate
+    adapter._apply_calibrated_router_values = apply_calibrated
+    execution = {
+        "namespace": "llmd-run",
+        "model": "Qwen/Qwen3-30B-A3B",
+        "calibration_chunk_size": 8192,
+        "tokenizer_deployments": [
+            "precise-prefix-cache-routing-tokenizer",
+            "precise-prefix-cache-routing-tokenizer-alt",
+        ],
+    }
+
+    result = await adapter.readiness(execution)
+
+    assert result.accepted
+    assert events[0].endswith("decode")
+    assert events[1:] == [
+        "precise-prefix-cache-routing-tokenizer",
+        "precise-prefix-cache-routing-tokenizer-alt",
+        "calibrate",
+        "apply_calibrated",
+        "precise-prefix-cache-routing-epp",
+    ]
+    assert len(commands) == 4
+    for command in commands:
+        assert command[4:] == ["--namespace", "llmd-run", "--timeout=30s"]
+    assert execution["calibrated_peak_prefill_throughput"] == 23456
+
+
+@pytest.mark.asyncio
+async def test_readiness_fails_when_tokenizer_rollout_fails_without_calibration_or_epp():
+    commands: list[list[str]] = []
+
+    async def runner(command):
+        commands.append(command)
+        if command[3].endswith("-tokenizer"):
+            return 1, "", "tokenizer not ready"
+        return 0, "deployment successfully rolled out", ""
+
+    adapter = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
+    adapter._runner = runner
+    adapter._timeout = 30
+
+    async def calibrate(_namespace, _model, _chunk_size):
+        raise AssertionError("calibration must not run when a tokenizer rollout fails")
+
+    adapter._calibrate_peak_prefill_throughput = calibrate
+    execution = {
+        "namespace": "llmd-run",
+        "model": "Qwen/Qwen3-30B-A3B",
+        "calibration_chunk_size": 8192,
+        "tokenizer_deployments": ["precise-prefix-cache-routing-tokenizer"],
+    }
+
+    result = await adapter.readiness(execution)
+
+    assert not result.accepted
+    assert result.reasons == ["tokenizer not ready"]
+    assert len(commands) == 2
+    assert commands[0][3].endswith("decode")
+    assert commands[1][:4] == [
+        "kubectl",
+        "rollout",
+        "status",
+        "deployment/precise-prefix-cache-routing-tokenizer",
+    ]
+    assert "endpoint_url" not in execution
+    assert "calibrated_peak_prefill_throughput" not in execution
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokenizer_deployments", [None, []])
+async def test_readiness_without_tokenizer_deployments_keeps_decode_and_epp_rollouts(
+    monkeypatch, tokenizer_deployments
+):
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    runner = _ReadinessRunner()
+    adapter = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
+    adapter._runner = runner
+    adapter._timeout = 30
+    execution = {
+        "namespace": "llmd-run",
+        "model": "Qwen/Qwen3-30B-A3B",
+        "calibration_chunk_size": 8192,
+        "calibrated_peak_prefill_throughput": 12345,
+    }
+    if tokenizer_deployments is not None:
+        execution["tokenizer_deployments"] = tokenizer_deployments
+
+    result = await adapter.readiness(execution)
+
+    assert result.accepted
+    assert len(runner.commands) == 2
+    assert runner.commands[0][3].endswith("decode")
+    assert runner.commands[1][3] == "deployment/precise-prefix-cache-routing-epp"
 
 
 @pytest.mark.asyncio
@@ -1126,6 +1397,7 @@ async def test_precise_routing_deploy_and_calibration_wire_post_renderer(tmp_pat
     assert direct_commands[0][:2] == ["helm", "template"]
     assert "--post-renderer" not in direct_commands[0]
     assert "--post-renderer" in helm_commands[0]
+    assert execution["tokenizer_deployments"] == ["precise-prefix-cache-routing-tokenizer"]
     render_manifest = tmp_path / "render.yaml"
     tokenizer = yaml.safe_load(render_manifest.read_text(encoding="utf-8"))
     assert tokenizer["spec"]["template"]["spec"]["containers"][0]["args"][0] == "Qwen/Qwen3-0.6B"

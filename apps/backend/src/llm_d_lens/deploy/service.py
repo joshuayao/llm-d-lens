@@ -1428,7 +1428,8 @@ class GuideAdapterDeploymentService:
         provider_context = {
             key: value
             for key, value in snapshot.items()
-            if key.startswith(("router_", "calibration_")) or key in {"model", "calibrated_peak_prefill_throughput"}
+            if key.startswith(("router_", "calibration_"))
+            or key in {"model", "calibrated_peak_prefill_throughput", "tokenizer_deployments"}
         }
         if execution.endpoint:
             provider_context["endpoint_url"] = execution.endpoint.url

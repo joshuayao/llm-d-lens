@@ -10,6 +10,11 @@ from llm_d_lens.deploy import guide_bundle
 from llm_d_lens.deploy import guide_planning as guide
 from llm_d_lens.deploy import guide_runtime as runtime
 from llm_d_lens.deploy import guide_sources as sources
+from llm_d_lens.infrastructure.process import CommandResult
+
+
+def _command_result(argv, *, stdout="", stderr="", returncode=0):
+    return CommandResult(argv=tuple(argv), returncode=returncode, stdout=stdout, stderr=stderr)
 
 
 class _FakeJsonRequest:
@@ -850,8 +855,8 @@ def _precise_modelserver_pod(*, shared: bool = False, cache: bool = True, proxy:
     return pod
 
 
-def _tokenizer_manifest(model: str) -> str:
-    return yaml.safe_dump(
+def _tokenizer_manifest(model: str, *, service: bool = True, args: list[str] | None = None) -> str:
+    documents = [
         {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
@@ -864,7 +869,7 @@ def _tokenizer_manifest(model: str) -> str:
                                 "name": "tokenizer",
                                 "image": "tokenizer:test",
                                 "command": ["vllm", "launch", "render"],
-                                "args": [model, "--port=8000"],
+                                "args": args if args is not None else [model, "--port=8000"],
                                 "env": [
                                     {"name": "HF_HOME", "value": "/tmp/hf"},
                                     {
@@ -879,9 +884,21 @@ def _tokenizer_manifest(model: str) -> str:
                     }
                 }
             },
-        },
-        sort_keys=False,
-    )
+        }
+    ]
+    if service:
+        documents.append(
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "precise-tokenizer"},
+                "spec": {
+                    "selector": {"app": "precise-tokenizer"},
+                    "ports": [{"name": "http", "port": 8000, "targetPort": 8000}],
+                },
+            }
+        )
+    return yaml.safe_dump_all(documents, sort_keys=False)
 
 
 @pytest.mark.asyncio
@@ -892,11 +909,11 @@ async def test_local_bundle_uses_v11_tokenizer_pool_for_precise_routing(monkeypa
     (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
     rendered_paths = []
 
-    async def fake_command_output(argv, timeout=4):
+    async def fake_command_result(argv, timeout=4):
         rendered_paths.append(argv[-1])
-        return _tokenizer_manifest("Qwen/Qwen3-32B")
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
 
-    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
 
     bundle = await guide_bundle.build_guide_deployment_bundle(
         "precise-prefix-cache-routing",
@@ -909,7 +926,7 @@ async def test_local_bundle_uses_v11_tokenizer_pool_for_precise_routing(monkeypa
 
     assert rendered_paths == [str(tokenizer)]
     render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
-    deployment = yaml.safe_load(render["content"])
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
     assert deployment["metadata"]["name"] == "precise-tokenizer"
     pod = deployment["spec"]["template"]["spec"]
     container = pod["containers"][0]
@@ -929,10 +946,10 @@ async def test_local_bundle_mirrors_huggingface_proxy_and_optional_token(monkeyp
     tokenizer.mkdir(parents=True)
     (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
 
-    async def fake_command_output(argv, timeout=4):
-        return _tokenizer_manifest("Qwen/Qwen3-32B")
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
 
-    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
 
     bundle = await guide_bundle.build_guide_deployment_bundle(
         "precise-prefix-cache-routing",
@@ -944,7 +961,7 @@ async def test_local_bundle_mirrors_huggingface_proxy_and_optional_token(monkeyp
     )
 
     render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
-    deployment = yaml.safe_load(render["content"])
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
     pod = deployment["spec"]["template"]["spec"]
     container = pod["containers"][0]
     assert container["args"][0] == "Qwen/Qwen3-30B-A3B"
@@ -972,14 +989,14 @@ async def test_remote_precise_bundle_falls_back_to_render_overlay_and_patches_mo
 
     rendered_paths = []
 
-    async def fake_command_output(argv, timeout=4):
+    async def fake_command_result(argv, timeout=4):
         rendered_paths.append(argv[-1])
         if "/render?" in argv[-1]:
-            return _tokenizer_manifest("Qwen/Qwen3-32B")
-        return ""
+            return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
+        return _command_result(argv, returncode=1, stderr="not found")
 
     monkeypatch.setattr(guide_bundle, "fetch_source", fake_fetch_source)
-    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
 
     bundle = await guide_bundle.build_guide_deployment_bundle(
         "precise-prefix-cache-routing",
@@ -998,7 +1015,7 @@ async def test_remote_precise_bundle_falls_back_to_render_overlay_and_patches_mo
         "https://github.com/llm-d/llm-d//guides/precise-prefix-cache-routing/render?ref=" + "a" * 40,
     ]
     render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
-    deployment = yaml.safe_load(render["content"])
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
     assert deployment["spec"]["template"]["spec"]["containers"][0]["args"][0] == "Qwen/Qwen3-30B-A3B"
 
 
@@ -1009,10 +1026,13 @@ async def test_precise_bundle_rejects_render_source_without_vllm_render(monkeypa
     tokenizer.mkdir(parents=True)
     (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
 
-    async def fake_command_output(argv, timeout=4):
-        return "kind: Deployment\nmetadata:\n  name: render\nspec:\n  template:\n    spec:\n      containers:\n      - command: [python]\n"
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(
+            argv,
+            stdout="kind: Deployment\nmetadata:\n  name: render\nspec:\n  template:\n    spec:\n      containers:\n      - command: [python]\n",
+        )
 
-    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
 
     with pytest.raises(ValueError, match="no vllm launch render container"):
         await guide_bundle.build_guide_deployment_bundle(
@@ -1033,10 +1053,10 @@ async def test_precise_bundle_reports_missing_calibration_assets(monkeypatch, tm
     tokenizer.mkdir(parents=True)
     (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
 
-    async def fake_command_output(argv, timeout=4):
-        return _tokenizer_manifest("Qwen/Qwen3-32B")
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
 
-    monkeypatch.setattr(guide_bundle, "command_output", fake_command_output)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
 
     with pytest.raises(ValueError, match="calibration assets.*calibrate.sh"):
         await guide_bundle.build_guide_deployment_bundle(
@@ -1047,6 +1067,260 @@ async def test_precise_bundle_reports_missing_calibration_assets(monkeypatch, tm
             block_size=64,
             modelserver_pod=_precise_modelserver_pod(),
         )
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_reports_tokenizer_render_failure(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, returncode=1, stderr="kustomize: missing render.yaml")
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError) as error:
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+    message = str(error.value)
+    assert "tokenizer overlay could not be rendered" in message
+    assert str(tokenizer) in message
+    assert "kustomize: missing render.yaml" in message
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_rejects_empty_tokenizer_render(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, stdout=" \n")
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError, match="tokenizer overlay produced no output"):
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_remote_precise_bundle_uses_second_candidate_after_failure(monkeypatch):
+    files = _precise_bundle_sources()
+
+    async def fake_fetch_source(url, _accept):
+        path = url.split("?", 1)[0]
+        for suffix, content in files.items():
+            if path.endswith(suffix):
+                return content
+        raise ValueError(url)
+
+    calls = []
+
+    async def fake_command_result(argv, timeout=4):
+        calls.append(argv[-1])
+        if "/modelserver/gpu/vllm/tokenizer?" in argv[-1]:
+            return _command_result(argv, returncode=1, stderr="overlay missing")
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
+
+    monkeypatch.setattr(guide_bundle, "fetch_source", fake_fetch_source)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(),
+    )
+
+    assert len(calls) == 2
+    assert "/modelserver/gpu/vllm/tokenizer?" in calls[0]
+    assert "/precise-prefix-cache-routing/render?" in calls[1]
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
+    assert deployment["spec"]["template"]["spec"]["containers"][0]["args"][0] == "Qwen/Qwen3-30B-A3B"
+
+
+@pytest.mark.asyncio
+async def test_remote_precise_bundle_reports_every_failed_candidate(monkeypatch):
+    files = _precise_bundle_sources()
+
+    async def fake_fetch_source(url, _accept):
+        path = url.split("?", 1)[0]
+        for suffix, content in files.items():
+            if path.endswith(suffix):
+                return content
+        raise ValueError(url)
+
+    async def fake_command_result(argv, timeout=4):
+        path = argv[-1].split("?", 1)[0]
+        if path.endswith("/modelserver/gpu/vllm/tokenizer"):
+            return _command_result(argv, returncode=1, stderr="tokenizer overlay unavailable")
+        if path.endswith("/precise-prefix-cache-routing/render"):
+            return _command_result(argv, returncode=2)
+        return _command_result(argv, stdout="")
+
+    monkeypatch.setattr(guide_bundle, "fetch_source", fake_fetch_source)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError) as error:
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+    message = str(error.value)
+    assert "tokenizer or render source is unavailable at the pinned Guide source" in message
+    assert "modelserver/gpu/vllm/tokenizer (tokenizer overlay unavailable)" in message
+    assert "precise-prefix-cache-routing/render (exit status 2)" in message
+    assert "precise-prefix-cache-routing/render/standalone (empty output)" in message
+
+
+@pytest.mark.asyncio
+async def test_precise_bundle_v1_endpoint_discovery_omits_render_resource(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    plugins = {
+        "plugins": [
+            {
+                "type": "token-producer",
+                "parameters": {"vllm": {"endpointDiscovery": {"attemptTimeout": "2s"}}},
+            },
+            {"type": "precise-prefix-cache-producer", "parameters": {"tokenProcessorConfig": {"blockSizeTokens": 64}}},
+        ]
+    }
+    values = {
+        "router": {
+            "epp": {
+                "replicas": 1,
+                "pluginsConfigFile": "plugins.yaml",
+                "pluginsCustomConfig": {"plugins.yaml": yaml.safe_dump(plugins, sort_keys=False)},
+            }
+        }
+    }
+    (tmp_path / "guides/precise-prefix-cache-routing/router/precise-prefix-cache-routing.values.yaml").write_text(
+        yaml.safe_dump(values, sort_keys=False), encoding="utf-8"
+    )
+
+    async def fail_command_result(argv, timeout=4):
+        raise AssertionError("v1.0 Guide must not render a tokenizer overlay")
+
+    monkeypatch.setattr(guide_bundle, "command_result", fail_command_result)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(),
+    )
+
+    assert [item["name"] for item in bundle["resources"]] == ["baseline.yaml"]
+
+
+@pytest.mark.asyncio
+async def test_precise_bundle_rejects_render_source_without_tokenizer_service(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B", service=False))
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError, match="precise routing render source has no tokenizer Service"):
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_tokenizer_copies_model_server_rendering_arguments(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(
+            argv,
+            stdout=_tokenizer_manifest(
+                "Qwen/Qwen3-32B",
+                args=[
+                    "Qwen/Qwen3-32B",
+                    "--port=8000",
+                    "--tool-call-parser=guide_default",
+                    "--max-model-len=4096",
+                    "--revision=guide-revision",
+                    "--tokenizer-mode=guide-mode",
+                ],
+            ),
+        )
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+    pod = _precise_modelserver_pod()
+    pod["containers"][0]["args"] = [
+        "Qwen/Qwen3-30B-A3B",
+        "--port=8000",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser=qwen3_coder",
+        "--max-model-len",
+        "32768",
+        "--revision=model-revision",
+        "--tensor-parallel-size=4",
+        "--gpu-memory-utilization=0.9",
+    ]
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=pod,
+    )
+
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
+    args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert args[0] == "Qwen/Qwen3-30B-A3B"
+    assert "--port=8000" in args
+    assert "--enable-auto-tool-choice" in args
+    assert "--tool-call-parser=qwen3_coder" in args
+    assert args[args.index("--max-model-len") + 1] == "32768"
+    assert "--revision=model-revision" in args
+    assert not any("guide_default" in arg or "guide-revision" in arg or "guide-mode" in arg for arg in args)
+    assert "--tensor-parallel-size=4" not in args
+    assert "--gpu-memory-utilization=0.9" not in args
 
 
 def _recommendation_node(name, labels, devices=2):
