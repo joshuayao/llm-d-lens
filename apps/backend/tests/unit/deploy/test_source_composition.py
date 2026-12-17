@@ -805,7 +805,11 @@ async def test_compose_binds_only_the_precise_tokenizer_pool_and_rebinds_edited_
     docs = composition.documents(result["files"][0]["content"])
     pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in docs if d["kind"] == "Deployment"}
     tokenizer = pods["tokenizer"]["containers"][0]
-    assert tokenizer["args"] == [BINDING["model"], "--renderer-num-workers=4"]
+    assert tokenizer["args"] == [
+        BINDING["model"],
+        "--renderer-num-workers=4",
+        f"--revision={BINDING['revision']}",
+    ]
     assert tokenizer["image"] == "cpu:pinned"
     assert pods["tokenizer"]["volumes"] == pods["engine"]["volumes"]
     assert tokenizer["volumeMounts"] == [{"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}]

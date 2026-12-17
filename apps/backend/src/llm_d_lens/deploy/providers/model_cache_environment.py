@@ -180,13 +180,14 @@ def patch_precise_tokenizer(documents: list[dict[str, Any]], binding: Mapping[st
             container["env"] = values
             if binding.get("volume") is not None and binding.get("mount") is not None:
                 volume = deepcopy(binding["volume"])
-                pod["volumes"] = [
-                    item
-                    for item in pod.get("volumes") or []
-                    if isinstance(item, dict)
-                    if item.get("name") != volume["name"]
-                ] + [volume]
                 mount = deepcopy(binding["mount"])
+                old_mounts = [
+                    item
+                    for item in container.get("volumeMounts") or []
+                    if isinstance(item, dict)
+                    if item.get("name") == mount["name"]
+                    or item.get("mountPath") in {mount["mountPath"], MODEL_CACHE_MOUNT_PATH}
+                ]
                 container["volumeMounts"] = [
                     item
                     for item in container.get("volumeMounts") or []
@@ -194,6 +195,23 @@ def patch_precise_tokenizer(documents: list[dict[str, Any]], binding: Mapping[st
                     if item.get("name") != mount["name"]
                     if item.get("mountPath") != mount["mountPath"]
                 ] + [mount]
+                stale_names = {
+                    item.get("name") for item in old_mounts if item.get("name") and item.get("name") != volume["name"]
+                }
+                referenced = {
+                    mount_entry.get("name")
+                    for pod_container in [*(pod.get("containers") or []), *(pod.get("initContainers") or [])]
+                    if isinstance(pod_container, dict)
+                    for mount_entry in pod_container.get("volumeMounts") or []
+                    if isinstance(mount_entry, dict)
+                }
+                pod["volumes"] = [
+                    item
+                    for item in pod.get("volumes") or []
+                    if isinstance(item, dict)
+                    if item.get("name") != volume["name"]
+                    if item.get("name") not in stale_names or item.get("name") in referenced
+                ] + [volume]
     if patched == 0:
         raise ValueError("precise routing render source has no vllm launch render container")
     return patched

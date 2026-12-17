@@ -510,6 +510,62 @@ def test_tokenizer_binding_uses_the_volume_mounted_at_the_model_cache_path():
     assert binding["mount"]["name"] == binding["volume"]["name"]
 
 
+def test_patch_tokenizer_drops_renamed_replaced_cache_volume_and_keeps_unrelated_volumes():
+    pod = _modelserver_pod()
+    pod["volumes"][0]["name"] = "lens-model-cache"
+    pod["containers"][0]["volumeMounts"][0]["name"] = "lens-model-cache"
+    binding = tokenizer_binding_from_pod(pod, model="Qwen/Qwen3-30B-A3B")
+    documents = _render_tokenizer_documents()
+    tokenizer_pod = documents[0]["spec"]["template"]["spec"]
+    container = tokenizer_pod["containers"][0]
+    container["volumeMounts"].extend(
+        [
+            {"name": "model-cache", "mountPath": "/model-cache"},
+            {"name": "extra", "mountPath": "/extra"},
+        ]
+    )
+    tokenizer_pod["volumes"].extend(
+        [
+            {"name": "model-cache", "persistentVolumeClaim": {"claimName": "user-edited"}},
+            {"name": "extra", "emptyDir": {}},
+        ]
+    )
+
+    assert patch_precise_tokenizer(documents, binding) == 1
+
+    assert tokenizer_pod["volumes"] == [
+        {"name": "extra", "emptyDir": {}},
+        {"name": "lens-model-cache", "persistentVolumeClaim": {"claimName": "model-cache"}},
+    ]
+    assert container["volumeMounts"] == [
+        {"name": "extra", "mountPath": "/extra"},
+        {"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": False},
+    ]
+
+
+def test_patch_tokenizer_keeps_replaced_cache_volume_referenced_by_non_cache_mount():
+    pod = _modelserver_pod()
+    pod["volumes"][0]["name"] = "lens-model-cache"
+    pod["containers"][0]["volumeMounts"][0]["name"] = "lens-model-cache"
+    binding = tokenizer_binding_from_pod(pod, model="Qwen/Qwen3-30B-A3B")
+    documents = _render_tokenizer_documents()
+    tokenizer_pod = documents[0]["spec"]["template"]["spec"]
+    container = tokenizer_pod["containers"][0]
+    container["volumeMounts"].extend(
+        [
+            {"name": "model-cache", "mountPath": "/model-cache"},
+            {"name": "model-cache", "mountPath": "/shared"},
+        ]
+    )
+    tokenizer_pod["volumes"].append({"name": "model-cache", "persistentVolumeClaim": {"claimName": "user-edited"}})
+
+    assert patch_precise_tokenizer(documents, binding) == 1
+
+    assert {"name": "model-cache", "persistentVolumeClaim": {"claimName": "user-edited"}} in tokenizer_pod["volumes"]
+    assert {"name": "model-cache", "mountPath": "/shared"} in container["volumeMounts"]
+    assert {"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": False} in container["volumeMounts"]
+
+
 def test_tokenizer_binding_rejects_volume_without_mount():
     pod = _modelserver_pod()
     pod["containers"][0].pop("volumeMounts")
