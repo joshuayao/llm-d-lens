@@ -4,6 +4,7 @@ import re
 import tarfile
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -762,6 +763,62 @@ def test_validate_source_archive_accepts_safe_symlinks():
             _tar_member("root-instructions.md", tarfile.SYMTYPE, ".github/../AGENTS.md"),
         ]
     )
+
+
+@pytest.mark.asyncio
+async def test_compose_binds_only_the_precise_tokenizer_pool_and_rebinds_edited_yaml(source_tree, monkeypatch):
+    catalog = await catalog_module.inventory(source_tree)
+    monkeypatch.setattr(composition, "authorized_inventory", AsyncMock(return_value=(source_tree, catalog)))
+    monkeypatch.setattr(composition, "model_binding", AsyncMock(return_value=BINDING))
+    monkeypatch.setattr(composition, "check_target", AsyncMock(return_value={"warnings": []}))
+
+    pool = workload(name="tokenizer")
+    template = pool["spec"]["template"]
+    template["metadata"]["labels"] = {
+        "app.kubernetes.io/component": "tokenizer",
+        "app.kubernetes.io/part-of": "precise-prefix-cache-routing",
+    }
+    template["spec"] = {
+        "containers": [
+            {
+                "name": "tokenizer",
+                "image": "cpu:pinned",
+                "command": ["vllm", "launch", "render"],
+                "args": ["original/model", "--renderer-num-workers=4"],
+                "env": [{"name": "HF_HOME", "value": "/tmp/hf"}],
+                "volumeMounts": [{"name": "hf-cache", "mountPath": "/tmp/hf"}],
+            }
+        ],
+        "volumes": [{"name": "hf-cache", "emptyDir": {}}],
+    }
+    other = deepcopy(pool)
+    other["metadata"]["name"] = "other-tokenizer"
+    other["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/part-of"] = "other-guide"
+    body = {
+        "commit": catalog["commit"],
+        "clusterId": "fixture",
+        "namespace": "cache",
+        "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+        "sourcePlan": {"documents": [pool, other]},
+    }
+    result = await composition.compose(None, body)
+    docs = composition.documents(result["files"][0]["content"])
+    pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in docs if d["kind"] == "Deployment"}
+    tokenizer = pods["tokenizer"]["containers"][0]
+    assert tokenizer["args"] == [BINDING["model"], "--renderer-num-workers=4"]
+    assert tokenizer["image"] == "cpu:pinned"
+    assert pods["tokenizer"]["volumes"] == pods["engine"]["volumes"]
+    assert tokenizer["volumeMounts"] == [{"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}]
+    env = {item["name"]: item["value"] for item in tokenizer["env"]}
+    assert env["HF_HOME"] == "/model-cache"
+    assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
+    assert pods["other-tokenizer"] == other["spec"]["template"]["spec"]
+
+    tokenizer["args"][0] = "stale/model"
+    pods["tokenizer"]["volumes"][0]["persistentVolumeClaim"]["claimName"] = "stale"
+    body["finalConfiguration"] = {"baseChecksum": result["compositionChecksum"], "content": composition.dump(docs)}
+    edited = await composition.compose(None, body)
+    assert edited["files"][0]["content"] == result["files"][0]["content"]
 
 
 def test_python_composition_round_trip_and_stale_edits(source_tree, monkeypatch):

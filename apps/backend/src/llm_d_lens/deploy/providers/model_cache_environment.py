@@ -74,11 +74,13 @@ def tokenizer_binding_from_pod(pod: Mapping[str, Any], *, model: str) -> dict[st
     if container is None:
         return None
     volumes = [item for item in pod.get("volumes") or [] if isinstance(item, Mapping)]
-    volume = next((item for item in volumes if item.get("name") == "model-cache"), None)
     mounts = [item for item in container.get("volumeMounts") or [] if isinstance(item, Mapping)]
-    mount = next((item for item in mounts if item.get("name") == "model-cache"), None) or next(
-        (item for item in mounts if item.get("mountPath") == MODEL_CACHE_MOUNT_PATH), None
+    # Source composition and Guide bundles use different names for the same cache mount.
+    mount = next((item for item in mounts if item.get("mountPath") == MODEL_CACHE_MOUNT_PATH), None) or next(
+        (item for item in mounts if item.get("name") == "model-cache"), None
     )
+    volume_name = mount.get("name") if mount else "model-cache"
+    volume = next((item for item in volumes if item.get("name") == volume_name), None)
     if (volume is None) != (mount is None):
         raise ValueError("modelserver Model Cache volume and mount must be configured together")
     environment_items = [item for item in container.get("env") or [] if isinstance(item, Mapping)]

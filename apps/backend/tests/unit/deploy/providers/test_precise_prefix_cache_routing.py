@@ -498,6 +498,18 @@ def test_tokenizer_binding_mirrors_literal_hf_token():
     assert "valueFrom" not in environment["HF_TOKEN"]
 
 
+def test_tokenizer_binding_uses_the_volume_mounted_at_the_model_cache_path():
+    pod = _modelserver_pod()
+    pod["volumes"][0]["name"] = "lens-model-cache"
+    pod["containers"][0]["volumeMounts"][0]["name"] = "lens-model-cache"
+    pod["volumes"].append({"name": "model-cache", "emptyDir": {}})
+
+    binding = tokenizer_binding_from_pod(pod, model="example/model")
+
+    assert binding["volume"] == pod["volumes"][0]
+    assert binding["mount"]["name"] == binding["volume"]["name"]
+
+
 def test_tokenizer_binding_rejects_volume_without_mount():
     pod = _modelserver_pod()
     pod["containers"][0].pop("volumeMounts")

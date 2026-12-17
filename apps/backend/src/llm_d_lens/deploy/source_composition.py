@@ -27,6 +27,7 @@ from llm_d_lens.cluster.registry import validate_container_image_ref
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
 from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
 from llm_d_lens.deploy.providers.hardware_profile import resolve_cluster_vllm_image, runtime_image
+from llm_d_lens.deploy.providers.model_cache_environment import patch_precise_tokenizer, tokenizer_binding_from_pod
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
 from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
@@ -792,6 +793,26 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
             if configs != original:
                 is_json = name.lower().endswith(".json") and len(configs) == 1
                 data[name] = json.dumps(configs[0], indent=2) if is_json else dump(configs)
+
+
+def _bind_precise_tokenizer(parsed: list[dict], model: str) -> None:
+    # Use the upstream tokenizer Service selector to avoid binding unrelated render workloads.
+    workloads = workload_roles(parsed)
+    pools = [
+        workload["document"]
+        for workload in workloads
+        if workload["kind"] == "Deployment"
+        and workload["pod_labels"].get("app.kubernetes.io/part-of") == "precise-prefix-cache-routing"
+        and workload["pod_labels"].get("app.kubernetes.io/component") == "tokenizer"
+    ]
+    if not pools:
+        return
+    # bind_model has already bound every serving role to the same read-only cache.
+    for workload in workloads:
+        binding = tokenizer_binding_from_pod(workload["pod"], model=model)
+        if binding is not None:
+            patch_precise_tokenizer(pools, binding)
+            return
 
 
 def pod_claim_templates(parsed: list[dict], pod: dict, namespace: str) -> list[dict]:
@@ -2204,6 +2225,7 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
     bind_model(parsed, binding, explicit_image if explicit_override else cluster_vllm_image)
     apply_runtime(parsed, body.get("runtimeConfiguration"), binding["model"])
     reconcile_precise_routing(parsed, binding["model"])
+    _bind_precise_tokenizer(parsed, binding["model"])
     bind_autoscaling_targets(parsed, body["clusterId"])
     slice_layout = await resolve_slice_layout(request, body, parsed)
     lap("slice_layout")
@@ -2235,6 +2257,7 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         if not any(doc["kind"] == "Namespace" and doc["metadata"]["name"] == body["namespace"] for doc in parsed):
             raise GuideError("Final YAML must retain the deployment namespace.")
         bind_model(parsed, binding, explicit_image if explicit_override else None)
+        _bind_precise_tokenizer(parsed, binding["model"])
         bind_autoscaling_targets(parsed, body["clusterId"])
         validate_engine_parameters(parsed)
         parsed = apply_reviewed_placement(parsed, body.get("runtimeConfiguration") or {}, body.get("_placement"))
