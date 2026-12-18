@@ -19,7 +19,7 @@ export { Button, RefreshButton } from './Button';
 export { Badge, StatusChip } from './Badge';
 export { Modal } from './Modal';
 export { SideDrawer } from './SideDrawer';
-export { Input, Select, Textarea, Checkbox, Label, HelpTooltip, AlertTooltip, IssueBadge, normalizeChartAlerts } from './FormControls';
+export { Input, Select, Textarea, Checkbox, Radio, Label, HelpTooltip, AlertTooltip, IssueBadge, normalizeChartAlerts } from './FormControls';
 export { Panel, WorkspaceHeader, SummaryStrip } from './Panel';
 export { StatCard, StatCardRow } from './StatCard';
 export { Spinner, LoadingState } from './Spinner';

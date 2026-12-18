@@ -57,7 +57,7 @@ export function BootstrapNodesPanel({ onKubeconfigReady, onCancel }) {
     // Kubespray needs http_proxy/https_proxy/no_proxy exported on the
     // *target* nodes themselves (OS package installs + the
     // container-engine/runc role's direct-from-GitHub download) -- distinct
-    // from this wizard's later "Network Proxy" step, which only covers the
+    // from this wizard's General → Proxy tab, which only covers the
     // Prism backend's own llm-d/benchmark downloads. "auto" reuses the
     // Prism backend's own proxy env vars (resolved server-side); "custom"
     // lets the operator override that for these target nodes specifically.

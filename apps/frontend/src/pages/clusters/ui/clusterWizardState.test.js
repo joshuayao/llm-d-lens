@@ -3,12 +3,18 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ExecutionProgressDetail } from './CreateClusterWizard.jsx';
+import { ExecutionProgressDetail, STEPS } from './CreateClusterWizard.jsx';
 import {
+    DEFAULT_MODEL_SERVER,
+    DEFAULT_ONBOARD_PROVIDER,
+    defaultSelectedAccelerators,
     EXECUTION_TOKEN_KEY_PREFIX,
     GATEWAY_DEFAULTS,
+    GATEWAY_PROVIDERS,
+    MODEL_SERVERS,
     MONITORING_NAMESPACE,
     MONITORING_NAMESPACE_PREFIX,
+    ONBOARD_PROVIDERS,
     RESUME_STEP_KEY,
     RESUME_STORAGE_KEY,
     STORAGE_NAMESPACE,
@@ -28,6 +34,7 @@ import {
     componentReportRendering,
     completeFailureAction,
     createResumeGate,
+    defaultLensNamespace,
     defaultMonitoringNamespace,
     defaultStorageNamespace,
     deletionKeepsLensNamespace,
@@ -44,7 +51,9 @@ import {
     loadResumeStep,
     monitoringStepValid,
     monitoringValidationError,
+    namespaceStateAfterDraftDiscard,
     nextExecutionCompleted,
+    onboardProviderEnabled,
     operationLedgerForRun,
     operationDone,
     operationSatisfied,
@@ -62,6 +71,9 @@ import {
     plannedStorageVolumeName,
     preferredStorageCandidate,
     proxyFieldsFromCluster,
+    proxyPayloadFromState,
+    proxySettingsChanged,
+    proxyStepValid,
     reportAdvisoryOperations,
     resolveLensNamespace,
     resolveStackRowStatus,
@@ -78,7 +90,11 @@ import {
     storageStepValid,
     applyReuseDefaults,
     componentReused,
+    missingHfSecretReuseFields,
+    missingStorageReuseFields,
+    resumedStorageUnconfigured,
     reuseComponentLabel,
+    reuseInspectionKey,
     reuseResetFields,
     reuseSummaries,
     shouldResetReuseForInspection,
@@ -152,15 +168,83 @@ const STORED_PLAN = {
 test('WIZARD_STEP_IDS is the configuration-first order', () => {
     assert.deepEqual(WIZARD_STEP_IDS, [
         'basics',
-        'proxy',
+        'onboard',
         'gateway',
         'accelerator',
         'versions',
-        'modelCache',
         'storage',
         'review',
         'execute',
     ]);
+});
+
+test('STEPS ids match WIZARD_STEP_IDS in order', () => {
+    assert.equal(STEPS[0].id, 'basics');
+    assert.equal(STEPS[0].label, 'General Settings');
+    assert.equal(STEPS.find((step) => step.id === 'gateway').label, 'Gateway');
+    assert.deepEqual(STEPS.map((step) => step.id), WIZARD_STEP_IDS);
+});
+
+test('ONBOARD_PROVIDERS lists enabled Kubernetes and disabled coming-soon OpenShift', () => {
+    const kubernetes = ONBOARD_PROVIDERS.find((provider) => provider.id === 'kubernetes');
+    const openshift = ONBOARD_PROVIDERS.find((provider) => provider.id === 'openshift');
+    assert.equal(kubernetes.label, 'Kubernetes');
+    assert.equal(kubernetes.disabled, false);
+    assert.equal(openshift.label, 'OpenShift');
+    assert.equal(openshift.disabled, true);
+    assert.equal(openshift.comingSoon, true);
+    assert.equal(DEFAULT_ONBOARD_PROVIDER, 'kubernetes');
+    assert.equal(onboardProviderEnabled('kubernetes'), true);
+    assert.equal(onboardProviderEnabled(''), true);
+    assert.equal(onboardProviderEnabled('openshift'), false);
+    assert.equal(onboardProviderEnabled('unknown'), false);
+});
+
+test('GATEWAY_PROVIDERS lists enabled Istio and disabled alternative providers', () => {
+    const istio = GATEWAY_PROVIDERS.find((provider) => provider.id === 'istio');
+    const envoyAiGateway = GATEWAY_PROVIDERS.find((provider) => provider.id === 'envoy-ai-gateway');
+    const agentgateway = GATEWAY_PROVIDERS.find((provider) => provider.id === 'agentgateway');
+    const gke = GATEWAY_PROVIDERS.find((provider) => provider.id === 'gke');
+    assert.equal(istio.label, 'Istio');
+    assert.equal(istio.disabled, false);
+    assert.equal(envoyAiGateway.label, 'Envoy AI Gateway');
+    assert.equal(envoyAiGateway.disabled, true);
+    assert.equal(agentgateway.label, 'agentgateway');
+    assert.equal(agentgateway.disabled, true);
+    assert.equal(gke.label, 'GKE Gateway');
+    assert.equal(gke.disabled, true);
+    assert.deepEqual(
+        GATEWAY_PROVIDERS.map((provider) => provider.label),
+        ['Istio', 'Envoy AI Gateway', 'agentgateway', 'GKE Gateway'],
+    );
+});
+
+test('defaultSelectedAccelerators selects the first enabled vendor and its first access mode', () => {
+    const accessModesFor = (vendors, vendorId) => {
+        const modes = vendors.find((entry) => entry.id === vendorId)?.accessModes;
+        return Array.isArray(modes) && modes.length ? modes : ['dra', 'plugin'];
+    };
+    const vendors = [
+        { id: 'nvidia', disabled: true, accessModes: ['plugin'] },
+        { id: 'intel', disabled: false, accessModes: ['dra', 'plugin'] },
+    ];
+    assert.deepEqual(defaultSelectedAccelerators(vendors, accessModesFor), { intel: ['dra'] });
+    assert.deepEqual(
+        defaultSelectedAccelerators([{ id: 'nvidia', accessModes: ['plugin'] }], accessModesFor),
+        { nvidia: ['plugin'] },
+    );
+    assert.deepEqual(
+        defaultSelectedAccelerators([{ id: 'intel', accessModes: [] }], accessModesFor),
+        { intel: ['dra'] },
+    );
+    assert.deepEqual(defaultSelectedAccelerators([{ id: 'disabled', disabled: true }], accessModesFor), {});
+    assert.deepEqual(defaultSelectedAccelerators([], accessModesFor), {});
+    assert.equal(
+        wizardStepCanAdvance('accelerator', {
+            selectedAccelerators: defaultSelectedAccelerators(vendors, accessModesFor),
+        }),
+        true,
+    );
 });
 
 test('planToWizardFields maps every stored plan section back to wizard state', () => {
@@ -173,7 +257,7 @@ test('planToWizardFields maps every stored plan section back to wizard state', (
     assert.equal(fields.gatewayAuthzHost, 'lens.example.com');
     assert.equal(fields.gatewayServiceType, 'NodePort');
     assert.equal(fields.inotifyMaxUserInstances, '4096');
-    assert.deepEqual(fields.selectedAccelerators, { intel: ['plugin', 'dra'] });
+    assert.deepEqual(fields.selectedAccelerators, { intel: ['plugin'] });
     assert.equal(fields.routerVersion, 'router-v1');
     assert.equal(fields.gieVersion, 'gie-v1');
     assert.equal(fields.ippVersion, 'ipp-v1');
@@ -230,6 +314,58 @@ test('proxyFieldsFromCluster restores a custom proxy instead of the auto default
         noProxy: '',
     });
     assert.equal(proxyFieldsFromCluster(null).proxyMode, 'auto');
+});
+
+test('proxyStepValid requires a value for custom mode', () => {
+    assert.equal(proxyStepValid(), true);
+    assert.equal(proxyStepValid({ proxyMode: 'auto' }), true);
+    assert.equal(proxyStepValid({ proxyMode: 'custom', httpProxy: '', httpsProxy: '', noProxy: '' }), false);
+    assert.equal(proxyStepValid({ proxyMode: 'custom', httpProxy: '   ' }), false);
+    assert.equal(proxyStepValid({ proxyMode: 'custom', httpProxy: 'http://proxy:3128' }), true);
+    assert.equal(proxyStepValid({ proxyMode: 'custom', httpsProxy: 'http://proxy:3128' }), true);
+    assert.equal(proxyStepValid({ proxyMode: 'custom', noProxy: 'localhost,.svc' }), true);
+});
+
+test('proxyPayloadFromState trims custom fields and maps auto to mode only', () => {
+    assert.deepEqual(proxyPayloadFromState(), { mode: 'auto' });
+    assert.deepEqual(proxyPayloadFromState({ proxyMode: 'auto', httpProxy: 'http://proxy:3128' }), { mode: 'auto' });
+    assert.deepEqual(proxyPayloadFromState({
+        proxyMode: 'custom',
+        httpProxy: ' http://proxy:3128 ',
+        httpsProxy: '',
+        noProxy: ' localhost,.svc ',
+    }), {
+        mode: 'custom',
+        httpProxy: 'http://proxy:3128',
+        httpsProxy: null,
+        noProxy: 'localhost,.svc',
+    });
+});
+
+test('proxySettingsChanged compares the saved proxy with the new payload', () => {
+    const cluster = {
+        proxy: {
+            mode: 'custom',
+            httpProxy: 'http://proxy:3128',
+            httpsProxy: null,
+            noProxy: 'localhost,.svc',
+        },
+    };
+    assert.equal(proxySettingsChanged(cluster, proxyPayloadFromState({
+        proxyMode: 'custom',
+        httpProxy: 'http://proxy:3128',
+        httpsProxy: '',
+        noProxy: 'localhost,.svc',
+    })), false);
+    assert.equal(proxySettingsChanged(cluster, proxyPayloadFromState({
+        proxyMode: 'custom',
+        httpProxy: 'http://proxy:3129',
+        httpsProxy: '',
+        noProxy: 'localhost,.svc',
+    })), true);
+    assert.equal(proxySettingsChanged(cluster, { mode: 'auto' }), true);
+    assert.equal(proxySettingsChanged(null, { mode: 'auto' }), false);
+    assert.equal(proxySettingsChanged(null, { mode: 'custom', httpProxy: 'http://proxy:3128' }), true);
 });
 
 test('plannedStorageVolumeName uses the actual name or the storage auto-name', () => {
@@ -303,16 +439,25 @@ test('versionCheckBlocks treats forbidden as a warning but blocks credentials an
     assert.match(versionCheckMessage({ reachable: false, reason: 'unauthorized' }), /invalid or expired/);
 });
 
-test('resumeStepForPlan picks execute, review, the remembered step or proxy', () => {
-    assert.equal(resumeStepForPlan(STORED_PLAN, { hasCluster: true }), 'review');
-    assert.equal(resumeStepForPlan(STORED_PLAN, { hasCluster: true, finished: true }), 'execute');
-    assert.equal(resumeStepForPlan(null, { hasCluster: true }), 'proxy');
+test('resumeStepForPlan picks execute, review, the remembered step or General Settings', () => {
+    assert.equal(resumeStepForPlan(STORED_PLAN, {}), 'review');
+    assert.equal(resumeStepForPlan(STORED_PLAN, { finished: true }), 'execute');
+    assert.equal(resumeStepForPlan(null, { hasCluster: true }), 'basics');
     assert.equal(resumeStepForPlan(null, {}), 'basics');
     // A partial plan (Storage not configured) must not jump to Review.
     const partial = { storage: { kind: 'none' } };
-    assert.equal(resumeStepForPlan(partial, { hasCluster: true }), 'proxy');
-    assert.equal(resumeStepForPlan(partial, { hasCluster: true, lastStep: 'gateway' }), 'gateway');
-    assert.equal(resumeStepForPlan(partial, { hasCluster: true, lastStep: 'review' }), 'proxy');
+    assert.equal(resumeStepForPlan(partial, {}), 'basics');
+    assert.equal(resumeStepForPlan(partial, { lastStep: 'gateway' }), 'gateway');
+    assert.equal(resumeStepForPlan(partial, { lastStep: 'onboard' }), 'onboard');
+    assert.equal(resumeStepForPlan(partial, { lastStep: 'basics' }), 'basics');
+    assert.equal(resumeStepForPlan(partial, { lastStep: 'review' }), 'basics');
+    assert.equal(resumeStepForPlan(partial, { lastStep: 'proxy' }), 'basics');
+    // A draft remembered past onboarding without a plan reopens Onboard so
+    // its inspection and initial plan are saved before Gateway.
+    assert.equal(resumeStepForPlan(null, { lastStep: 'gateway' }), 'onboard');
+    assert.equal(resumeStepForPlan(null, { lastStep: 'storage' }), 'onboard');
+    assert.equal(resumeStepForPlan(null, { lastStep: 'onboard' }), 'onboard');
+    assert.equal(resumeStepForPlan(null, { lastStep: 'basics' }), 'basics');
 });
 
 test('resume key round-trips through storage and clears', () => {
@@ -323,9 +468,16 @@ test('resume key round-trips through storage and clears', () => {
     assert.equal(loadResumeStep(storage), 'storage');
     assert.equal(storage.snapshot()[RESUME_STORAGE_KEY], 'cluster-1');
     assert.equal(storage.snapshot()[RESUME_STEP_KEY], 'storage');
+    saveResumeStep('onboard', storage);
+    assert.equal(loadResumeStep(storage), 'onboard');
     clearResumeState(storage);
     assert.equal(loadResumeDraftId(storage), null);
     assert.equal(loadResumeStep(storage), null);
+    const stale = memoryStorage({ [RESUME_STEP_KEY]: 'proxy' });
+    assert.equal(loadResumeStep(stale), null);
+    const ignored = memoryStorage();
+    saveResumeStep('proxy', ignored);
+    assert.equal(loadResumeStep(ignored), null);
 });
 
 test('resume key tolerates missing or throwing storage', () => {
@@ -461,6 +613,26 @@ test('resolveLensNamespace keeps the draft record namespace across reloads', () 
     assert.equal(resolveLensNamespace({ cluster: { id: 'cluster-1' } }), 'lens-system-cluster-1');
 });
 
+test('discarding an unusable draft clears only a generated or untouched namespace', () => {
+    const generated = defaultLensNamespace('draft-123');
+    assert.deepEqual(
+        namespaceStateAfterDraftDiscard({ lensNamespace: generated, lensNamespaceTouched: false, draftId: 'draft-123' }),
+        { lensNamespace: '', lensNamespaceTouched: false },
+    );
+    assert.deepEqual(
+        namespaceStateAfterDraftDiscard({ lensNamespace: generated, lensNamespaceTouched: true, draftId: 'draft-123' }),
+        { lensNamespace: '', lensNamespaceTouched: false },
+    );
+    assert.deepEqual(
+        namespaceStateAfterDraftDiscard({ lensNamespace: 'team-lens', lensNamespaceTouched: true, draftId: 'draft-123' }),
+        { lensNamespace: 'team-lens', lensNamespaceTouched: true },
+    );
+    assert.deepEqual(
+        namespaceStateAfterDraftDiscard({ lensNamespace: '', lensNamespaceTouched: false, draftId: null }),
+        { lensNamespace: '', lensNamespaceTouched: false },
+    );
+});
+
 test('lensNamespaceValidationError mirrors backend DNS/protected/pool rules', () => {
     assert.equal(lensNamespaceValidationError(''), 'Lens namespace is required.');
     assert.match(lensNamespaceValidationError('Bad_NS'), /DNS-1123/);
@@ -493,7 +665,10 @@ test('CreateClusterWizard disables and persists the namespace on a pristine draf
     assert.match(source, /const lensNamespaceImmutable = Boolean\(/);
     assert.match(source, /disabled=\{lensNamespaceImmutable\}/);
     assert.match(source, /The Lens namespace is fixed once the cluster is finalized or its plan starts executing/);
-    assert.match(source, /JSON\.stringify\(\{ lensNamespace: nextLensNamespace \}\)/);
+    assert.match(source, /if \(nameChanged\) patchBody\.name = nextName;/);
+    assert.match(source, /if \(descriptionChanged\) patchBody\.description = nextDescription;/);
+    assert.match(source, /if \(namespacePatch\) patchBody\.lensNamespace = nextLensNamespace;/);
+    assert.match(source, /body: JSON\.stringify\(patchBody\)/);
     assert.match(source, /setCluster\(patched\.cluster\)/);
     assert.match(source, /if \('plan' in patched\)\s*\{\s*setPlan\(patched\.plan \|\| null\);\s*setPlanHash\(patched\.planHash \|\| null\);/);
     assert.match(source, /The Lens namespace changed, but the plan could not be reloaded/);
@@ -538,10 +713,13 @@ test('storageStepValid requires the path and capacity for each kind', () => {
 test('wizardStepCanAdvance encodes each step gate', () => {
     const base = {
         name: 'cluster',
+        lensNamespace: 'lens-system',
+        onboardProvider: 'kubernetes',
         file: {},
         proxyMode: 'auto',
         gatewayProvider: 'istio',
         gatewayAuthzHost: 'lens',
+        selectedAccelerators: { intel: ['dra'] },
         hfToken: 'hf',
         secretNamespace: 'ns',
         secretName: 'name',
@@ -552,14 +730,40 @@ test('wizardStepCanAdvance encodes each step gate', () => {
         permissionsSufficient: true,
         permissionsFresh: true,
     };
-    for (const step of ['basics', 'proxy', 'gateway', 'accelerator', 'versions', 'modelCache', 'storage', 'review']) {
+    for (const step of ['basics', 'onboard', 'gateway', 'accelerator', 'versions', 'storage', 'review']) {
         assert.equal(wizardStepCanAdvance(step, base), true, step);
     }
     assert.equal(wizardStepCanAdvance('execute', base), false);
     assert.equal(wizardStepCanAdvance('basics', { ...base, file: null, clusterId: 'c1' }), true);
-    assert.equal(wizardStepCanAdvance('basics', { ...base, file: null }), false);
-    assert.equal(wizardStepCanAdvance('modelCache', { ...base, hfToken: '' }), false);
+    assert.equal(wizardStepCanAdvance('basics', { ...base, file: null }), true);
+    assert.equal(wizardStepCanAdvance('basics', { ...base, lensNamespace: '' }), false);
+    assert.equal(wizardStepCanAdvance('basics', { ...base, lensNamespace: '   ' }), false);
+    assert.equal(wizardStepCanAdvance('basics', { ...base, lensNamespace: 'team-lens' }), true);
+    assert.equal(wizardStepCanAdvance('proxy', base), false);
+    assert.equal(
+        wizardStepCanAdvance('basics', { ...base, proxyMode: 'custom', httpProxy: '', httpsProxy: '', noProxy: '' }),
+        false,
+    );
+    assert.equal(wizardStepCanAdvance('basics', { ...base, proxyMode: 'custom', httpProxy: '   ' }), false);
+    assert.equal(wizardStepCanAdvance('basics', { ...base, proxyMode: 'custom', httpProxy: 'http://proxy:3128' }), true);
+    assert.equal(wizardStepCanAdvance('basics', { ...base, proxyMode: 'custom', noProxy: 'localhost,.svc' }), true);
+    assert.equal(wizardStepCanAdvance('onboard', { ...base, file: null, clusterId: null }), false);
+    assert.equal(wizardStepCanAdvance('onboard', { ...base, file: null, clusterId: 'c1' }), true);
+    assert.equal(wizardStepCanAdvance('onboard', { ...base, file: {} }), true);
+    assert.equal(wizardStepCanAdvance('onboard', { ...base, onboardProvider: 'openshift' }), false);
+    assert.equal(wizardStepCanAdvance('onboard', { ...base, onboardProvider: 'unknown' }), false);
+    const withoutProvider = { ...base };
+    delete withoutProvider.onboardProvider;
+    assert.equal(wizardStepCanAdvance('onboard', withoutProvider), true);
+    assert.equal(wizardStepCanAdvance('accelerator', { ...base, selectedAccelerators: {} }), false);
+    assert.equal(wizardStepCanAdvance('accelerator', { ...base, selectedAccelerators: { intel: [] } }), false);
+    assert.equal(wizardStepCanAdvance('accelerator', { ...base, selectedAccelerators: undefined }), false);
+    assert.equal(wizardStepCanAdvance('accelerator', { ...base, selectedAccelerators: { intel: ['dra'] } }), true);
+    assert.equal(wizardStepCanAdvance('accelerator', { ...base, selectedAccelerators: {}, acceleratorsReused: true }), true);
+    assert.equal(wizardStepCanAdvance('storage', { ...base, hfToken: '' }), false);
     assert.equal(wizardStepCanAdvance('storage', { ...base, storageCapacity: 'bad' }), false);
+    assert.equal(wizardStepCanAdvance('storage', { ...base, prewarmEnabled: true, repoId: '' }), false);
+    assert.equal(wizardStepCanAdvance('storage', { ...base, prewarmEnabled: true, repoId: 'org/model', revision: 'main' }), true);
     assert.equal(wizardStepCanAdvance('review', { ...base, permissionsFresh: false }), false);
     assert.equal(wizardStepCanAdvance('review', { ...base, hfToken: '' }), false);
     assert.equal(wizardStepCanAdvance('review', { ...base, hfToken: '', hfTokenSaved: true }), true);
@@ -810,14 +1014,6 @@ test('resumed plan keeps hash-relevant hidden fields on a later save', () => {
 });
 
 
-test('all nine wizard step icons use the light brand accent and keep dark sky', () => {
-    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
-    const expected = 'className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400"';
-    assert.equal(source.split(expected).length - 1, 9);
-    assert.equal(source.split('className="h-5 w-5 text-sky-400"').length - 1, 0);
-});
-
-
 test('admin verification requires a complete marker and no remaining operations', () => {
     assert.equal(adminVerificationReady(null), false);
     assert.equal(adminVerificationReady({ status: 'partial', remainingOperations: [], marker: { verified: true } }), false);
@@ -891,12 +1087,12 @@ test('only resuming to an unfinished Execute step auto-runs the permission check
     assert.equal(shouldAutoCheckResumedPlan({ hasPlan: false, finished: false, resumeStep: 'execute' }), false);
     assert.equal(shouldAutoCheckResumedPlan({ hasPlan: true, finished: false, resumeStep: 'review' }), false);
     assert.equal(shouldAutoCheckResumedPlan({ hasPlan: true, finished: false, resumeStep: 'storage' }), false);
-    assert.equal(shouldAutoCheckResumedPlan({ hasPlan: true, finished: false, resumeStep: 'proxy' }), false);
+    assert.equal(shouldAutoCheckResumedPlan({ hasPlan: true, finished: false, resumeStep: 'onboard' }), false);
 });
 
 test('Review step is a pure plan preview and Execute owns permission preflight UI', () => {
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
-    assert.match(source, /\{\s*id:\s*'review',\s*label:\s*'Review',\s*icon:\s*ListChecks\s*\}/);
+    assert.match(source, /\{\s*id:\s*'review',\s*label:\s*'Review'\s*\}/);
     assert.equal(source.includes('Review and permissions'), false);
     assert.equal(source.split('<PermissionHandoffPanel').length - 1, 1);
 
@@ -920,6 +1116,214 @@ test('Review step is a pure plan preview and Execute owns permission preflight U
     assert.equal(source.includes('verifyHandoff'), false);
     assert.match(executeSection, /Checking permissions…/);
     assert.equal(source.split('permissionsSufficient: !permissionBlocked && (permissionReady || adminVerified)').length - 1, 2);
+});
+
+test('CreateClusterWizard defines the General Settings step with tabs and keeps kubeconfig out of General Settings', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /\{\s*id:\s*'basics',\s*label:\s*'General Settings'\s*\}/);
+    assert.match(source, /\{\s*id:\s*'onboard',\s*label:\s*'Onboard cluster'\s*\}/);
+    assert.match(source, /const REVIEW_STEP_INDEX = WIZARD_STEP_IDS\.indexOf\('review'\);/);
+    assert.match(source, /const EXECUTE_STEP_INDEX = WIZARD_STEP_IDS\.indexOf\('execute'\);/);
+    assert.match(source, /const GENERAL_TABS = \[\s*\{ id: 'general', label: 'General' \},\s*\{ id: 'proxy', label: 'Proxy' \},\s*\{ id: 'advanced', label: 'Advanced' \},\s*\];/);
+    assert.match(source, /const \[generalTab, setGeneralTab\] = useState\('general'\);/);
+
+    const basicsStart = source.indexOf('{stepIndex === BASICS_STEP_INDEX && (');
+    const onboardStart = source.indexOf('{stepIndex === ONBOARD_STEP_INDEX && (');
+    const gatewayStart = source.indexOf('{stepIndex === GATEWAY_STEP_INDEX && (');
+    assert.ok(basicsStart > 0 && onboardStart > basicsStart && gatewayStart > onboardStart);
+
+    const basicsSection = source.slice(basicsStart, onboardStart);
+    assert.match(basicsSection, /<section aria-label="General Settings"/);
+    assert.match(basicsSection, /role="tablist"/);
+    assert.match(basicsSection, /role="tab"/);
+    assert.match(basicsSection, /role="tabpanel"/);
+    assert.match(basicsSection, />Lens cluster name</);
+    assert.match(basicsSection, /Lens namespace[\s\S]*Description/);
+    assert.match(basicsSection, /tabIndex=\{selected \? 0 : -1\}/);
+    assert.match(basicsSection, /onKeyDown=\{handleGeneralTabKeyDown\}/);
+    assert.match(source, /event\.key === 'ArrowRight'/);
+    assert.match(source, /event\.key === 'ArrowLeft'/);
+    assert.match(source, /event\.key === 'Home'/);
+    assert.match(source, /event\.key === 'End'/);
+    assert.match(basicsSection, /name="proxy-mode"/);
+    assert.match(basicsSection, /id="proxy-mode-auto"/);
+    assert.match(basicsSection, /<label htmlFor="proxy-mode-auto"[^>]*>\s*Auto-detect this cluster&apos;s proxy \(recommended\)\s*<\/label>\s*<HelpTooltip label="Auto-detect proxy help"/);
+    assert.match(basicsSection, /id="wizard-http-proxy"/);
+    assert.match(basicsSection, /id="wizard-https-proxy"/);
+    assert.match(basicsSection, /id="wizard-no-proxy"/);
+    assert.match(basicsSection, /generalTab === 'proxy'/);
+    assert.match(basicsSection, /id="wizard-inotify-limit"/);
+    assert.match(basicsSection, /Node inotify limit \(fs\.inotify\.max_user_instances\)/);
+    assert.equal(basicsSection.includes('wizard-kubeconfig-file'), false);
+    assert.equal(source.includes('aria-label="Basic Info"'), false);
+    assert.equal(source.includes('aria-label="Network Proxy"'), false);
+
+    const onboardSection = source.slice(onboardStart, gatewayStart);
+    assert.match(onboardSection, /<section aria-label="Onboard cluster">/);
+    assert.match(onboardSection, /ONBOARD_PROVIDERS\.map/);
+    assert.match(onboardSection, /Coming soon/);
+    assert.match(onboardSection, /\{cluster \? \(/);
+    assert.equal(onboardSection.includes('cluster && !file'), false);
+    assert.match(onboardSection, /id="wizard-kubeconfig-file"/);
+    assert.match(onboardSection, /BootstrapNodesPanel/);
+
+    const versionsStart = source.indexOf('{stepIndex === VERSIONS_STEP_INDEX && (');
+    assert.ok(versionsStart > gatewayStart);
+    const gatewaySection = source.slice(gatewayStart, versionsStart);
+    assert.match(gatewaySection, /GATEWAY_PROVIDERS\.map/);
+    assert.match(gatewaySection, /name="wizard-gateway-provider"/);
+    assert.match(gatewaySection, /<div key=\{provider\.id\} title=\{provider\.disabled \? 'Not supported yet' : undefined\}>/);
+    assert.equal(gatewaySection.includes('badge='), false);
+    assert.equal(gatewaySection.includes('<option value="istio">'), false);
+    assert.match(gatewaySection, /<section aria-label="Gateway">/);
+    assert.match(gatewaySection, /<SubStepLegend number="1">/);
+    assert.match(gatewaySection, /Customize gateway/);
+    assert.match(gatewaySection, /aria-expanded=\{gatewayCustomizeOpen\}/);
+    assert.match(gatewaySection, /aria-controls="wizard-gateway-customize-panel"/);
+    assert.equal(gatewaySection.includes('wizard-inotify-limit'), false);
+    assert.equal(source.includes('aria-label="Model gateway"'), false);
+});
+
+test('CreateClusterWizard accelerator step splits accelerator and device plugin substeps', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    const start = source.indexOf('{stepIndex === ACCELERATOR_STEP_INDEX && (');
+    const end = source.indexOf('{stepIndex === STORAGE_STEP_INDEX && (');
+    assert.ok(start > 0 && end > start);
+    const section = source.slice(start, end);
+    assert.match(section, /<section aria-label="Accelerator">/);
+    assert.match(section, /<SubStepLegend number="1">Select accelerator<\/SubStepLegend>/);
+    assert.match(section, /<SubStepLegend number="2">Select device plugin<\/SubStepLegend>/);
+    assert.match(section, /reuse\.accelerators \? \(/);
+    assert.match(section, /acceleratorVendors\.map\(\(vendor\)/);
+    assert.match(section, /variant="tile"/);
+    assert.equal(section.includes('Select every accelerator this cluster hosts'), false);
+    assert.match(section, /icon=\{ACCELERATOR_VENDOR_ICONS\[vendor\.id\]\}/);
+    assert.match(section, /iconClassName=\{ACCELERATOR_VENDOR_ICON_CLASS\[vendor\.id\]\}/);
+    assert.match(section, /Coming soon/);
+    assert.match(section, /selectedAcceleratorIds\.length > 0/);
+    assert.match(section, /<FormError message="Select at least one accelerator\." \/>/);
+    assert.match(section, /selectedAcceleratorIds\.map\(\(vendorId\)/);
+    assert.match(section, /<Radio\s+variant="card"/);
+    assert.match(section, /name=\{`wizard-accelerator-mode-\$\{vendorId\}`\}/);
+    assert.match(section, /checked=\{selectedModes\.includes\(mode\)\}/);
+    assert.match(section, /\[vendorId\]: \[mode\]/);
+    assert.match(
+        section,
+        /label=\{\(\s*<span className="inline-flex items-center gap-1\.5">\s*\{ACCESS_MODE_LABEL\[mode\] \|\| mode\}/,
+    );
+    assert.match(section, /event\.preventDefault\(\);\s*event\.stopPropagation\(\);/);
+    assert.match(section, /align="start"/);
+    assert.equal(section.includes('absolute right-2 top-2 z-10'), false);
+    assert.match(section, /ACCELERATOR_MODE_HELP\[vendorId\]\?\.\[mode\]/);
+    assert.match(section, /<HelpTooltip/);
+    assert.match(section, /Official docs/);
+    assert.match(section, /target="_blank"/);
+    assert.match(section, /rel="noopener noreferrer"/);
+    assert.equal(source.includes('DRA (Dynamic Resource Allocation)'), false);
+    assert.match(
+        source,
+        /const \[selectedAccelerators, setSelectedAccelerators\] = useState\(\s*\(\) => defaultSelectedAccelerators\(ACCELERATOR_VENDORS, accessModesForVendor\),?\s*\);/,
+    );
+    assert.match(source, /acceleratorsReused: Boolean\(reuse\.accelerators\),/);
+});
+
+test('CreateClusterWizard storage step merges storage, model cache, and pre-download substeps', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    const start = source.indexOf('{stepIndex === STORAGE_STEP_INDEX && (');
+    const end = source.indexOf('{stepIndex === REVIEW_STEP_INDEX && (');
+    assert.ok(start > 0 && end > start);
+    const section = source.slice(start, end);
+    assert.match(section, /<section aria-label="Model Storage">/);
+    assert.match(section, /<SubStepLegend number="1">[\s\S]*?Configure storage[\s\S]*?<\/SubStepLegend>/);
+    assert.match(section, /<SubStepLegend number="2">[\s\S]*?Configure HF token[\s\S]*?<\/SubStepLegend>/);
+    assert.match(section, /<SubStepNumber number="3" \/>/);
+    assert.match(section, /Pre-download a model <span className="font-normal text-theme-muted">\(optional\)<\/span>/);
+    assert.ok(section.indexOf('Configure storage') < section.indexOf('Configure HF token'));
+    assert.ok(section.indexOf('Configure HF token') < section.indexOf('Pre-download a model'));
+    assert.match(section, /<HelpTooltip label="Configure storage help"/);
+    assert.match(section, /<HelpTooltip label="Configure HF token help"/);
+    assert.match(section, /<HelpTooltip label="Pre-download help"/);
+    assert.match(section, /id="wizard-storage-kind"/);
+    assert.match(section, /id="wizard-storage-capacity"/);
+    assert.match(section, /id="wizard-hf-token"/);
+    assert.match(section, /id="wizard-prewarm-panel"/);
+    assert.match(section, /aria-expanded=\{prewarmEnabled\}/);
+    assert.match(section, /hidden=\{!prewarmEnabled\}/);
+    assert.equal(section.includes('wizard-prewarm-enabled'), false);
+    assert.equal(section.includes('Also pre-download (prewarm)'), false);
+    assert.equal(source.includes('MODEL_CACHE_STEP_INDEX'), false);
+    assert.equal(STEPS.some((step) => step.id === 'modelCache'), false);
+    assert.equal(STEPS.find((step) => step.id === 'storage').label, 'Model Storage');
+});
+
+test('llm-d stack step splits model server, stack confirmation, and observability substeps', () => {
+    assert.deepEqual(MODEL_SERVERS, [
+        { id: 'vllm', label: 'vLLM', disabled: false },
+        { id: 'vllm-omni', label: 'vLLM-omni', disabled: true },
+        { id: 'sglang', label: 'SGLang', disabled: true },
+    ]);
+    assert.equal(DEFAULT_MODEL_SERVER, 'vllm');
+    assert.equal(planFromWizardState({ ...FULL_STATE, modelServer: 'sglang' }).stack.modelServer, undefined);
+    assert.equal(wizardStepCanAdvance('versions', { ...FULL_STATE, modelServer: 'vllm' }), true);
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    const start = source.indexOf('{stepIndex === VERSIONS_STEP_INDEX && (');
+    const end = source.indexOf('{stepIndex === ACCELERATOR_STEP_INDEX && (');
+    assert.ok(start > 0 && end > start);
+    const section = source.slice(start, end);
+    assert.match(section, /<section aria-label="llm-d stack">/);
+    assert.match(section, /<SubStepLegend number="1">Select model server<\/SubStepLegend>/);
+    assert.match(section, /<SubStepLegend number="2">\s*<span className="flex items-center gap-1\.5">\s*Confirm llm-d stack\s*<HelpTooltip label="Confirm llm-d stack help"/);
+    assert.match(section, /<HelpTooltip label=\{`\$\{group\.title\} help`\}/);
+    assert.match(section, /Leave empty to use the hardware profile default\./);
+    assert.match(section, /editableRuntimeImage: true/);
+    assert.match(section, /vLLM runtime image/);
+    assert.match(section, /aria-label="Edit vLLM runtime image"/);
+    assert.match(section, /setVllmImageEditing\(true\)/);
+    assert.match(section, /FormError message=\{vllmImageError\}/);
+    assert.match(section, /selectedDefaultImageRows/);
+    assert.match(section, /selectedDefaultImageRows\.length > 1/);
+    assert.doesNotMatch(section, /selectedModelServerRows/);
+    assert.doesNotMatch(section, /vllmEffectiveImage/);
+    assert.doesNotMatch(section, /vLLM image \(optional\)/);
+    assert.doesNotMatch(section, /border-t border-theme-border pt-3/);
+    assert.doesNotMatch(section, /<p className="text-xs text-theme-muted">\s*These versions are fixed/);
+    assert.doesNotMatch(section, /<p className="text-xs text-theme-muted">\s*Leave empty to use the hardware profile default/);
+    assert.match(section, /<SubStepLegend number="3">Configure observability<\/SubStepLegend>/);
+    assert.ok(section.indexOf('Select model server') < section.indexOf('Confirm llm-d stack'));
+    assert.ok(section.indexOf('Confirm llm-d stack') < section.indexOf('Configure observability'));
+    assert.match(section, /MODEL_SERVERS\.map\(\(server\)/);
+    assert.match(section, /variant="card"/);
+    assert.match(section, /name="wizard-model-server"/);
+    assert.match(section, /checked=\{modelServer === server\.id\}/);
+    assert.match(section, /disabled=\{server\.disabled\}/);
+    assert.match(section, /icon=\{MODEL_SERVER_ICONS\[server\.id\]\}/);
+    assert.match(section, /Not supported yet/);
+    assert.match(section, /id="wizard-vllm-image"/);
+    assert.match(section, /Reset to default/);
+    assert.match(section, /vllmImageValidationError\(wizardState\)/);
+    assert.match(section, /monitoringValidationError\(wizardState\)/);
+    assert.match(
+        section,
+        /label: 'llm-d-router \(chart \/ EPP \/ P\/D sidecar\)',\s*value: stackVersions\?\.llm_d_router,\s*deploymentScoped: true,/,
+    );
+    assert.match(
+        section,
+        /label: 'Inference Payload Processor',\s*value: stackVersions\?\.llm_d_inference_payload_processor,\s*componentKey: 'ipp',\s*reuseKey: 'ipp',/,
+    );
+    assert.match(source, /const \[vllmImageEditing, setVllmImageEditing\] = useState\(false\);/);
+    assert.match(source, /const \[modelServer, setModelServer\] = useState\(DEFAULT_MODEL_SERVER\);/);
+    assert.match(source, /const MODEL_SERVER_ICONS = \{/);
+    assert.match(source, /function VllmMark/);
+    assert.match(source, /function SglangMark/);
+});
+
+test('CreateClusterWizard persists proxy from General Settings through create or patch', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /body\.append\('proxy', JSON\.stringify\(proxyPayloadFromState\(/);
+    assert.match(source, /const proxyChanged = proxySettingsChanged\(cluster, proxyPayload\);/);
+    assert.match(source, /if \(proxyChanged\) patchBody\.proxy = proxyPayload;/);
+    assert.equal(source.includes('saveClusterProxy'), false);
+    assert.equal(source.includes('stepIndex === 2'), false);
 });
 
 test('CreateClusterWizard persists draft HF token on save/inline and omits stale resume warning', () => {
@@ -1241,7 +1645,7 @@ test('CreateClusterWizard syncs auto-aligned plans across savePlan and all permi
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
 
     // savePlan adopts the backend-normalized secret namespace and mode.
-    const savePlanMatch = source.match(/const savePlan = async \(\) => \{[\s\S]*?\n {4}\};/);
+    const savePlanMatch = source.match(/const savePlan = async \([^)]*\) => \{[\s\S]*?\n {4}\};/);
     assert.ok(savePlanMatch);
     assert.match(savePlanMatch[0], /savedPlan\.hfTokenSecret\?\.secretNamespace\)\s*\{[\s\S]*?setSecretNamespace\(savedPlan\.hfTokenSecret\.secretNamespace\)/);
     assert.equal(savePlanMatch[0].includes('setSecretNamespaceTouched'), false);
@@ -1527,6 +1931,8 @@ test('CreateClusterWizard wires self-healing refresh, forceVerify preflight, ban
     assert.match(source, /advisoryOperations=\{reportAdvisoryOperations\(permissionReport\)\}/);
     assert.match(source, /advisoryOnly=\{permissionAdvisoryOnly\(permissionReport\)/);
     assert.match(source, /const \{ tone, label: actionLabel \} = componentReportRendering\(component\);/);
+    assert.match(source, /\{componentReport\.pool && \(componentReport\.pool\.total \|\| 0\) > 0 \? \(/);
+    assert.doesNotMatch(source, /\{componentReport\.pool \? \(/);
     assert.match(source, /error\?\.code === 'operation_blocked'/);
 });
 
@@ -1747,23 +2153,23 @@ test('componentReportRendering keeps action precedence over unverified metadata'
     );
     assert.deepEqual(
         componentReportRendering({ action: 'skip', state: 'skipped-existing', metadata: { versionVerified: false } }),
-        { tone: 'neutral', label: 'Version unverified' },
+        { tone: 'neutral', label: 'Cannot verify version' },
     );
     assert.deepEqual(
         componentReportRendering({ action: 'admin', state: 'unknown', metadata: { versionVerified: false } }),
-        { tone: 'neutral', label: 'Version unverified' },
+        { tone: 'neutral', label: 'Cannot verify version' },
     );
     assert.deepEqual(
         componentReportRendering({ action: 'skip', state: 'skipped-existing', metadata: { versionVerified: true } }),
-        { tone: 'success', label: 'Skip (existing)' },
+        { tone: 'success', label: 'Already installed' },
     );
     assert.deepEqual(
         componentReportRendering({ action: 'skip', state: 'skipped-existing', metadata: { source: 'admin-record' } }),
-        { tone: 'success', label: 'Reused admin verification' },
+        { tone: 'success', label: 'Already installed (admin verified)' },
     );
     assert.deepEqual(
         componentReportRendering({ action: 'admin', state: 'unknown' }),
-        { tone: 'warning', label: 'Needs admin' },
+        { tone: 'neutral', label: 'Administrator required' },
     );
 });
 
@@ -1782,7 +2188,7 @@ test('resolveStackRowStatus keeps unverified LWS and CRD prerequisites neutral a
     });
     assert.deepEqual(unverified, {
         state: 'unverified',
-        label: 'Version unverified',
+        label: 'Cannot verify version',
         tone: 'neutral',
         spinning: false,
         errorMessage: null,
@@ -1803,7 +2209,7 @@ test('resolveStackRowStatus keeps unverified LWS and CRD prerequisites neutral a
             inspection: { components: [component] },
         });
         assert.equal(status.state, 'unverified', `${component.state} should be unverified`);
-        assert.equal(status.label, 'Version unverified');
+        assert.equal(status.label, 'Cannot verify version');
         assert.equal(status.tone, 'neutral');
     }
 
@@ -1900,7 +2306,7 @@ test('resolveStackRowStatus keeps unverified LWS and CRD prerequisites neutral a
     };
     const crdStatus = resolveStackRowStatus(crdRow, { inspection: crdInspection });
     assert.equal(crdStatus.state, 'unverified');
-    assert.equal(crdStatus.label, 'Version unverified');
+    assert.equal(crdStatus.label, 'Cannot verify version');
     assert.equal(crdStatus.tone, 'neutral');
     assert.equal(reuseComponentLabel(crdInspection, 'gateway.crds'), null);
 });
@@ -2082,9 +2488,9 @@ test('completeFailureAction preserves token for monitoring_* codes and CreateClu
     ]) {
         assert.match(wizardStateBlock[0], new RegExp(`\\b${field}\\b`));
     }
-    assert.match(source, /Monitoring & Observability/);
+    assert.match(source, /Configure observability/);
     assert.match(source, /monitoringValidationError\(wizardState\)/);
-    assert.match(source, /<ReviewRow label="Monitoring">/);
+    assert.match(source, /<ReviewRow[^>]*label="Monitoring"/);
     assert.match(source, /action\.reason === 'monitoring_failed'/);
 });
 
@@ -2650,14 +3056,14 @@ test('resolveStackRowStatus covers CRD, LWS, download, and plain rows cleanly', 
             versionsDownloading: false,
             versionsDownloadStatus: { llmD: { state: 'ready' } },
         }),
-        { state: 'ready', label: 'Ready', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
+        { state: 'ready', label: 'Installed', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
     );
     assert.deepEqual(
         resolveStackRowStatus(dlRow, {
             versionsDownloading: false,
             versionsDownloadStatus: { llmD: { state: 'done' } },
         }),
-        { state: 'ready', label: 'Ready', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
+        { state: 'ready', label: 'Installed', tone: 'success', spinning: false, errorMessage: null, tooltip: null },
     );
     assert.deepEqual(
         resolveStackRowStatus(dlRow, {
@@ -2673,6 +3079,211 @@ test('resolveStackRowStatus covers CRD, LWS, download, and plain rows cleanly', 
             tooltip: 'network timeout',
         },
     );
+});
+
+test('resolveStackRowStatus maps llm-d stack component states and deployment-scoped rows', () => {
+    const ippRow = {
+        label: 'Inference Payload Processor',
+        value: 'v1.0.0',
+        componentKey: 'ipp',
+        reuseKey: 'ipp',
+    };
+    const healthyIpp = {
+        components: [{
+            key: 'ipp',
+            state: 'skipped-existing',
+            version: 'v1.0.0',
+            metadata: { versionVerified: true },
+        }],
+    };
+    assert.equal(resolveStackRowStatus(ippRow, { inspection: healthyIpp }), null);
+    assert.equal(reuseComponentLabel(healthyIpp, 'ipp'), 'Reused');
+    for (const state of ['running', 'installed']) {
+        const inspection = {
+            components: [{ key: 'ipp', state, version: 'v1.0.0', metadata: { versionVerified: true } }],
+        };
+        assert.equal(resolveStackRowStatus(ippRow, { inspection }), null);
+        assert.equal(reuseComponentLabel(inspection, 'ipp'), 'Reused');
+    }
+
+    const absentWithDetail = resolveStackRowStatus(ippRow, {
+        inspection: { components: [{ key: 'ipp', state: 'absent', detail: 'deployment lens-ipp not found' }] },
+    });
+    assert.deepEqual(absentWithDetail, {
+        state: 'to_be_installed',
+        label: 'To be installed',
+        tone: 'info',
+        spinning: false,
+        errorMessage: null,
+        tooltip: 'deployment lens-ipp not found',
+    });
+    assert.deepEqual(
+        resolveStackRowStatus(ippRow, {
+            inspection: { components: [{ key: 'ipp', state: 'absent' }] },
+        }),
+        {
+            state: 'to_be_installed',
+            label: 'To be installed',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'Will be installed during Execute',
+        },
+    );
+
+    for (const state of ['unknown', 'unreadable']) {
+        const withDetail = resolveStackRowStatus(ippRow, {
+            inspection: { components: [{ key: 'ipp', state, detail: 'forbidden' }] },
+        });
+        assert.deepEqual(withDetail, {
+            state: 'unverified',
+            label: 'Cannot verify version',
+            tone: 'neutral',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'forbidden',
+        });
+        const fallback = resolveStackRowStatus(ippRow, {
+            inspection: { components: [{ key: 'ipp', state }] },
+        });
+        assert.deepEqual(fallback, {
+            state: 'unverified',
+            label: 'Cannot verify version',
+            tone: 'neutral',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'Presence and installed version could not be verified',
+        });
+    }
+
+    assert.deepEqual(
+        resolveStackRowStatus(ippRow, {
+            inspection: {
+                components: [{
+                    key: 'ipp',
+                    state: 'version-mismatch',
+                    detail: 'installed v0.9.0 does not match v1.0.0',
+                }],
+            },
+        }),
+        {
+            state: 'failed',
+            label: 'Version mismatch',
+            tone: 'danger',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'installed v0.9.0 does not match v1.0.0',
+        },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(ippRow, {
+            inspection: {
+                components: [{ key: 'ipp', state: 'version-mismatch' }],
+            },
+        }),
+        {
+            state: 'failed',
+            label: 'Version mismatch',
+            tone: 'danger',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'Installed version does not match pinned v1.0.0',
+        },
+    );
+    for (const state of ['version-unknown', 'unhealthy']) {
+        assert.deepEqual(
+            resolveStackRowStatus(ippRow, {
+                inspection: { components: [{ key: 'ipp', state }] },
+            }),
+            {
+                state: 'failed',
+                label: 'Failed',
+                tone: 'danger',
+                spinning: false,
+                errorMessage: null,
+                tooltip: 'Existing component is unhealthy or its version could not be verified',
+            },
+        );
+    }
+    assert.deepEqual(
+        resolveStackRowStatus(ippRow, {
+            inspection: {
+                components: [{
+                    key: 'ipp',
+                    state: 'outdated',
+                    version: 'v0.9.0',
+                    requiredVersion: 'v1.0.0',
+                }],
+            },
+        }),
+        {
+            state: 'to_be_upgraded',
+            label: 'Will upgrade',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'Update required: installed v0.9.0; Lens will apply pinned v1.0.0 during Execute',
+        },
+    );
+    assert.deepEqual(
+        resolveStackRowStatus(ippRow, {
+            inspection: {
+                components: [{ key: 'ipp', state: 'outdated', detail: 'upgrade lens-ipp to v1.0.0' }],
+            },
+        }),
+        {
+            state: 'to_be_upgraded',
+            label: 'Will upgrade',
+            tone: 'info',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'upgrade lens-ipp to v1.0.0',
+        },
+    );
+
+    assert.deepEqual(
+        resolveStackRowStatus(ippRow, {
+            inspection: {
+                components: [{
+                    key: 'ipp',
+                    state: 'skipped-existing',
+                    detail: 'presence proven, version unreadable',
+                    metadata: { versionVerified: false },
+                }],
+            },
+        }),
+        {
+            state: 'unverified',
+            label: 'Cannot verify version',
+            tone: 'neutral',
+            spinning: false,
+            errorMessage: null,
+            tooltip: 'presence proven, version unreadable',
+        },
+    );
+
+    assert.equal(resolveStackRowStatus(ippRow, { inspection: null }), null);
+    assert.equal(resolveStackRowStatus(ippRow, { inspection: { components: [] } }), null);
+    assert.equal(
+        resolveStackRowStatus(ippRow, {
+            inspection: { components: [{ key: 'other', state: 'absent' }] },
+        }),
+        null,
+    );
+
+    const routerRow = {
+        label: 'llm-d-router (chart / EPP / P/D sidecar)',
+        value: 'v0.7.0',
+        deploymentScoped: true,
+    };
+    assert.deepEqual(resolveStackRowStatus(routerRow, { inspection: healthyIpp }), {
+        state: 'deployment_scoped',
+        label: 'Per deployment',
+        tone: 'neutral',
+        spinning: false,
+        errorMessage: null,
+        tooltip: 'The chart, EPP and P/D sidecar are deployed with each model service; cluster setup installs the Router CRDs and pre-pulls the router images',
+    });
 });
 
 test('lens warnings are visible and count as completed progress', () => {
@@ -2789,6 +3400,33 @@ test('applyReuseDefaults maps inspection evidence to wizard fields', () => {
     assert.equal(fields.storageKind, 'local-disk');
     assert.equal(fields.storageCapacity, '50Gi');
     assert.equal(fields.storageNamespaceMode, 'existing');
+});
+
+test('restored accelerator selections keep only the first mode per vendor', () => {
+    const fields = planToWizardFields({
+        accelerators: [
+            { vendor: 'intel', mode: 'dra' },
+            { vendor: 'intel', mode: 'plugin' },
+            { vendor: 'nvidia', mode: 'plugin' },
+            { vendor: 'nvidia', mode: 'dra' },
+        ],
+    });
+    assert.deepEqual(fields.selectedAccelerators, { intel: ['dra'], nvidia: ['plugin'] });
+
+    const reuseFields = applyReuseDefaults(
+        { lensNamespace: 'lens-system-josh-1' },
+        {
+            ...REUSE_INSPECTION,
+            suggestions: {
+                ...REUSE_INSPECTION.suggestions,
+                accelerators: [
+                    { vendor: 'intel', mode: 'dra' },
+                    { vendor: 'intel', mode: 'plugin' },
+                ],
+            },
+        },
+    );
+    assert.deepEqual(reuseFields.selectedAccelerators, { intel: ['dra'] });
 });
 
 test('a reused known storage source does not ask for hostPath again', () => {
@@ -3053,7 +3691,7 @@ test('resolveStackRowStatus maps version-aware CRD bundles from inspection metad
     });
     assert.deepEqual(unverified, {
         state: 'unverified',
-        label: 'Version unverified',
+        label: 'Cannot verify version',
         tone: 'neutral',
         spinning: false,
         errorMessage: null,
@@ -3092,7 +3730,7 @@ test('resolveStackRowStatus maps version-aware CRD bundles from inspection metad
         },
     });
     assert.equal(globalUnverified.state, 'unverified');
-    assert.equal(globalUnverified.label, 'Version unverified');
+    assert.equal(globalUnverified.label, 'Cannot verify version');
     assert.equal(globalUnverified.tone, 'neutral');
 
     const match = resolveStackRowStatus(crdRow, {
@@ -3625,6 +4263,38 @@ test('reuse summaries expose only items the inspection proved reusable', () => {
     assert.equal(reuse.storage.sourceVerified, true);
 });
 
+test('reuse defaults and summaries fall back to top-level detected storage and HF secret', () => {
+    const inspection = {
+        exists: true,
+        lensNamespace: 'lens-system-reused',
+        hfSecret: { name: 'shared-token', namespace: 'lens-system-reused' },
+        storage: {
+            pvcName: 'retained-pvc',
+            kind: 'local-disk',
+            capacity: '20Gi',
+            hostPath: '/mnt/models',
+            source: 'pvc-annotation',
+            sourceVerified: false,
+        },
+        suggestions: {},
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-reused' }, inspection);
+    assert.equal(fields.hfTokenExternal, true);
+    assert.equal(fields.secretName, 'shared-token');
+    assert.equal(fields.secretNamespace, 'lens-system-reused');
+    assert.equal(fields.storageAdoptExisting.pvcName, 'retained-pvc');
+    assert.equal(fields.storageKind, 'local-disk');
+    assert.equal(fields.storageCapacity, '20Gi');
+    assert.equal(fields.hostPath, '/mnt/models');
+
+    const reuse = reuseSummaries(inspection);
+    assert.deepEqual(reuse.hfSecret, { name: 'shared-token', namespace: 'lens-system-reused' });
+    assert.equal(reuse.storage.pvcName, 'retained-pvc');
+    assert.equal(reuse.storage.kind, 'local-disk');
+    assert.equal(reuse.storage.capacity, '20Gi');
+});
+
 test('reuse summaries keep inputs when evidence is missing, unhealthy or unknown', () => {
     const inspection = {
         ...REUSABLE_INSPECTION,
@@ -3734,14 +4404,223 @@ test('the wizard renders reuse summaries in place of inputs and resets them on a
 
     assert.match(source, /const reuse = useMemo\(\(\) => reuseSummaries\(reuseInspection\), \[reuseInspection\]\)/);
     assert.match(source, /function ReuseSummary/);
-    for (const item of ['gateway', 'authz', 'inotify', 'accelerators', 'monitoring', 'hfSecret']) {
+    for (const item of ['gateway', 'authz', 'inotify', 'accelerators', 'monitoring']) {
         assert.match(source, new RegExp(`reuse\\.${item} \\?`), item);
     }
     assert.match(source, /storageSummaryVisible \?/);
     assert.match(source, /storagePickerVisible/);
     assert.match(source, /reuse\.monitoringCandidates\.length > 0/);
-    assert.match(source, /if \(namespaceChanged\) resetReuseState\(\);/);
+    assert.match(
+        source,
+        /if \(namespaceChanged\) \{\s*resetReuseState\(\);\s*reuseInspectionKeyRef\.current = null;\s*\}/,
+    );
     assert.match(source, /const keepExistingNamespace = reuseInspection\?\.exists === true;/);
+});
+
+test('resetting reuse state restores the default accelerator selection', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    const match = source.match(
+        /const resetReuseState = useCallback\(\(\) => \{[\s\S]*?selectedAccelerators: defaultSelectedAccelerators\(acceleratorVendors, accessModesForVendor\)[\s\S]*?\}, \[acceleratorVendors, applyWizardFields, lensHosts\]\);/,
+    );
+    assert.ok(match);
+    // "Change" keeps the inspected key so Back -> Next does not re-inspect.
+    assert.doesNotMatch(match[0], /reuseInspectionKeyRef/);
+});
+
+test('missingStorageReuseFields backfills only storage for a resumed unconfigured draft', () => {
+    assert.equal(resumedStorageUnconfigured(planToWizardFields({ storage: { kind: 'none' } })), true);
+    assert.equal(resumedStorageUnconfigured(planToWizardFields(STORED_PLAN)), false);
+    assert.equal(resumedStorageUnconfigured({ storageAdoptExisting: { pvcName: 'p' } }), false);
+
+    const partial = planToWizardFields({ storage: { kind: 'none' } });
+    const fields = missingStorageReuseFields(partial, REUSE_INSPECTION, {
+        lensNamespace: 'lens-system-josh-1',
+    });
+    assert.equal(fields.storageAdoptExisting.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(fields.storageKind, 'local-disk');
+    assert.equal(fields.storageCapacity, '50Gi');
+    assert.equal(fields.storageNamespace, 'lens-system-josh-1');
+    assert.equal(fields.storageNamespaceMode, 'existing');
+    assert.equal(fields.storageName, 'prism-storage-storage-07754e68');
+    assert.equal(fields.storageAdoptSourceOrigin, 'admin-record');
+    assert.equal(fields.storageAdoptSourceVerified, true);
+    assert.equal(fields.storageAdoptSourceUnknown, false);
+    for (const key of [
+        'gatewayProvider',
+        'gatewayNamespaceMode',
+        'monitoringMode',
+        'selectedAccelerators',
+        'hfTokenExternal',
+        'secretName',
+        'imagePrepullEnabled',
+    ]) {
+        assert.equal(fields[key], undefined, key);
+    }
+
+    assert.deepEqual(
+        missingStorageReuseFields(planToWizardFields(STORED_PLAN), REUSE_INSPECTION, {
+            lensNamespace: 'lens-system-josh-1',
+        }),
+        {},
+    );
+    assert.deepEqual(
+        missingStorageReuseFields(partial, { exists: false }, { lensNamespace: 'lens-system-josh-1' }),
+        {},
+    );
+    assert.deepEqual(
+        missingStorageReuseFields(partial, REUSE_INSPECTION, { lensNamespace: '' }),
+        {},
+    );
+    assert.deepEqual(
+        missingStorageReuseFields(partial, {
+            ...REUSE_INSPECTION,
+            storage: null,
+            suggestions: { ...REUSE_INSPECTION.suggestions, storage: undefined },
+            storageCandidates: [],
+        }, { lensNamespace: 'lens-system-josh-1' }),
+        {},
+    );
+
+    const unknown = missingStorageReuseFields(partial, {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [{
+            pvcName: 'unknown-pvc',
+            lensOwned: false,
+            adoptable: false,
+            kind: null,
+            capacity: '10Gi',
+            source: 'unknown',
+        }],
+    }, { lensNamespace: 'lens-system-josh-1' });
+    assert.equal(unknown.storageAdoptSourceUnknown, true);
+    assert.equal('hostPath' in unknown, false);
+    assert.equal('nfsServer' in unknown, false);
+    assert.equal('nfsPath' in unknown, false);
+});
+
+test('missingHfSecretReuseFields backfills only the HF secret for a resumed create-secret draft', () => {
+    const partial = planToWizardFields({
+        storage: { kind: 'none' },
+        hfTokenSecret: { tokenSource: 'create-secret', secretNamespaceMode: 'create' },
+    });
+    const inspection = {
+        exists: true,
+        lensNamespace: 'lens-system-josh-2',
+        hfSecret: { name: 'lens-hf-token', namespace: 'lens-system-josh-2' },
+        suggestions: {},
+    };
+    const fields = missingHfSecretReuseFields(partial, inspection, {
+        lensNamespace: 'lens-system-josh-2',
+    });
+    assert.deepEqual(fields, {
+        hfTokenExternal: true,
+        secretName: 'lens-hf-token',
+        secretNamespace: 'lens-system-josh-2',
+        secretNamespaceMode: 'existing',
+    });
+    assert.deepEqual(
+        missingHfSecretReuseFields(partial, inspection, {
+            lensNamespace: 'lens-system-josh-2',
+            draftHfTokenSaved: true,
+        }),
+        {},
+    );
+    const external = planToWizardFields({
+        hfTokenSecret: {
+            tokenSource: 'existing-secret:other-token',
+            secretName: 'other-token',
+            secretNamespace: 'lens-system-josh-2',
+            secretNamespaceMode: 'existing',
+        },
+    });
+    assert.deepEqual(
+        missingHfSecretReuseFields(external, inspection, { lensNamespace: 'lens-system-josh-2' }),
+        {},
+    );
+    assert.deepEqual(
+        missingHfSecretReuseFields(partial, { exists: false }, { lensNamespace: 'lens-system-josh-2' }),
+        {},
+    );
+    assert.deepEqual(
+        missingHfSecretReuseFields(
+            partial,
+            { exists: true, lensNamespace: 'lens-system-josh-2', suggestions: {} },
+            { lensNamespace: 'lens-system-josh-2' },
+        ),
+        {},
+    );
+    assert.deepEqual(
+        missingHfSecretReuseFields(partial, inspection, { lensNamespace: '' }),
+        {},
+    );
+
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        ...partial,
+        lensNamespace: 'lens-system-josh-2',
+        ...fields,
+    });
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:lens-hf-token');
+    assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'existing');
+});
+
+test('resuming an unconfigured draft backfills storage and HF secret from namespace inspection', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+
+    assert.match(source, /const draftHfTokenSaved = Boolean\(detail\?\.draftHfTokenSaved\);\s*setHfTokenSaved\(draftHfTokenSaved\);/);
+    assert.match(source, /const resumedLensNamespace = resolveLensNamespace\(\{ cluster: resumedCluster, plan: detail\?\.plan \}\);/);
+    assert.match(
+        source,
+        /await inspectLensNamespace\(resumedCluster\.id, resumedLensNamespace, \{\s*signal: controller\.signal,\s*\}\);/,
+    );
+    assert.match(source, /if \(!isCurrent\(\)\) return;\s*const storageFields = missingStorageReuseFields\(resumedFields, inspection,/);
+    assert.match(
+        source,
+        /const hfFields = missingHfSecretReuseFields\(resumedFields, inspection, \{\s*lensNamespace: resumedLensNamespace,\s*draftHfTokenSaved,\s*\}\);/,
+    );
+    assert.match(source, /const resumedReuseFields = \{ \.\.\.storageFields, \.\.\.hfFields \};/);
+    assert.match(
+        source,
+        /if \(Object\.keys\(resumedReuseFields\)\.length\) \{\s*applyWizardFields\(resumedReuseFields\);\s*reuseInspectionKeyRef\.current = reuseInspectionKey\(resumedCluster\.id, resumedLensNamespace\);\s*\}/,
+    );
+});
+
+test('resumed existing HF secrets show the reuse summary instead of the token form', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+
+    assert.match(source, /const hfSecretSummary = reuse\.hfSecret \|\| \(/);
+    assert.match(source, /hfSecretSummary \? \(\s*<ReuseSummary>/);
+    assert.match(source, /Existing HF token secret \$\{hfSecretSummary\.namespace\}\/\$\{hfSecretSummary\.name\}/);
+    assert.doesNotMatch(source, /reuse\.hfSecret \?/);
+});
+
+test('reuseInspectionKey identifies one cluster and trimmed namespace', () => {
+    assert.equal(reuseInspectionKey('cluster-1', 'lens-system'), reuseInspectionKey(' cluster-1 ', ' lens-system '));
+    assert.notEqual(reuseInspectionKey('cluster-1', 'lens-system'), reuseInspectionKey('cluster-1', 'lens-other'));
+    assert.notEqual(reuseInspectionKey('cluster-1', 'lens-system'), reuseInspectionKey('cluster-2', 'lens-system'));
+    assert.equal(reuseInspectionKey('cluster-1', '   '), null);
+    assert.equal(reuseInspectionKey('', 'lens-system'), null);
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /const reuseInspectionKeyRef = useRef\(null\);/);
+    assert.match(source, /if \(reuseInspectionKeyRef\.current === key\) \{\s*return \{ inspection: null, appliedFields: null, skipped: true \};/);
+    assert.match(source, /reuseInspectionKeyRef\.current = key;/);
+    assert.match(
+        source,
+        /await runReuseInspection\([^;]*;[\s\S]*?await savePlan\(stateForPlan\);[\s\S]*?setStepIndex\(GATEWAY_STEP_INDEX\);/,
+    );
+    // A newly created draft passes its id explicitly: setCluster is async, so
+    // the closure's cluster is still null until the next render.
+    assert.match(
+        source,
+        /await savePlan\(stateForPlan, created\.id\);[\s\S]*?setStepIndex\(GATEWAY_STEP_INDEX\);/,
+    );
+    const savePlanMatch = source.match(/const savePlan = async \([^)]*\) => \{[\s\S]*?\n {4}\};/);
+    assert.ok(savePlanMatch);
+    assert.match(savePlanMatch[0], /putPlan\(targetClusterId,/);
+    assert.match(savePlanMatch[0], /clearExecutionToken\(targetClusterId\)/);
 });
 
 test('a fresh inspection without reuse evidence keeps operator inputs', () => {
@@ -3904,7 +4783,7 @@ test('gateway reuse waits for a single candidate with a known provider', () => {
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
     assert.match(source, /wizard-gateway-candidate/);
     assert.match(source, /wizard-gateway-name/);
-    assert.match(source, /wizard-gateway-class/);
+    assert.doesNotMatch(source, /wizard-gateway-class/);
 
     // Manual picks in an existing namespace can mirror an absent ext_authz.
     assert.equal(wizardStepCanAdvance('gateway', {
@@ -4069,7 +4948,7 @@ test('a PVC whose PV source is unreadable still defaults to adoption', () => {
     assert.equal(storageStepValid({ ...state, hostPath: '/mnt/cache' }), true);
 
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
-    assert.match(source, /Its PersistentVolume source is unreadable with your kubeconfig/);
+    assert.match(source, /Source unreadable\. Enter the existing hostPath or NFS coordinates so Model Cache Pods can mount it\./);
 });
 
 test('a Lens-owned storage suggestion wins over unlabelled candidates', () => {

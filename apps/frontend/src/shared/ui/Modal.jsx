@@ -47,7 +47,8 @@ export function Modal({
     className,
     inline = false,
     // 'center' (default) is the classic centered dialog; 'drawer' slides in
-    // from the right edge of the screen as a full-height panel.
+    // from the right edge of the screen as a full-height panel; 'full' fills
+    // the workspace beside the sidebar without a backdrop.
     variant = 'center',
     // Drawers normally render a full-screen dimmed backdrop.
     // Pass `overlay={false}` for a drawer that
@@ -57,7 +58,8 @@ export function Modal({
     children,
 }) {
     const isDrawer = variant === 'drawer' && !inline;
-    const showOverlay = !inline && (!isDrawer || overlay);
+    const isFull = variant === 'full' && !inline;
+    const showOverlay = !inline && !isFull && (!isDrawer || overlay);
     const [entered, setEntered] = useState(false);
 
     useEffect(() => {
@@ -83,31 +85,45 @@ export function Modal({
     if (!isOpen) return null;
 
     const content = (
-        <div className={inline ? 'w-full' : 'fixed inset-0 z-[200] flex items-center justify-center p-4 pointer-events-none'}>
+        <div className={
+            inline
+                ? 'w-full'
+                : isFull
+                    ? 'fixed inset-y-0 left-0 right-0 z-[200] flex transition-[left] duration-300 md:left-[var(--sidebar-width)]'
+                    : 'fixed inset-0 z-[200] flex items-center justify-center p-4 pointer-events-none'
+        }>
             {showOverlay && <div
                 className="modal-overlay absolute inset-0 backdrop-blur-sm pointer-events-auto"
                 onClick={closeOnBackdrop ? onClose : undefined}
                 aria-hidden="true"
             />}
             <div
-                role={inline ? undefined : 'dialog'}
-                aria-modal={inline ? undefined : 'true'}
+                role={inline ? undefined : isFull ? 'region' : 'dialog'}
+                aria-modal={inline || isFull ? undefined : 'true'}
                 aria-label={typeof title === 'string' ? title : undefined}
                 className={cn(
-                    'relative w-full bg-theme-card border border-theme-border shadow-2xl',
-                    !inline && 'pointer-events-auto',
-                    isDrawer
-                        ? cn(
-                            'fixed inset-y-0 right-0 flex h-full max-h-none flex-col rounded-none border-y-0 border-r-0 transition-transform duration-300 ease-out',
-                            DRAWER_SIZES[size],
-                            entered ? 'translate-x-0' : 'translate-x-full'
-                        )
-                        : cn(inline ? 'min-h-[calc(100vh-8rem)] rounded-2xl' : 'max-h-[85vh] flex flex-col rounded-2xl', inline ? 'max-w-none' : SIZES[size]),
+                    isFull
+                        ? 'flex h-full min-h-0 w-full flex-col rounded-none border-0 bg-theme-bg text-theme-text shadow-none'
+                        : cn(
+                            'relative w-full bg-theme-card border border-theme-border shadow-2xl',
+                            !inline && 'pointer-events-auto',
+                            isDrawer
+                                ? cn(
+                                    'fixed inset-y-0 right-0 flex h-full max-h-none flex-col rounded-none border-y-0 border-r-0 transition-transform duration-300 ease-out',
+                                    DRAWER_SIZES[size],
+                                    entered ? 'translate-x-0' : 'translate-x-full'
+                                )
+                                : cn(inline ? 'min-h-[calc(100vh-8rem)] rounded-2xl' : 'max-h-[85vh] flex flex-col rounded-2xl', inline ? 'max-w-none' : SIZES[size]),
+                        ),
                     className
                 )}
             >
                 {(title || onClose) && (
-                    <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b border-theme-border shrink-0">
+                    <div className={cn(
+                        isFull
+                            ? 'flex h-16 shrink-0 items-center justify-between gap-4 px-6 border-b border-theme-border'
+                            : 'flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b border-theme-border shrink-0'
+                    )}>
                         <div className="min-w-0">
                             {typeof title === 'string' ? (
                                 <h3 className="text-base font-bold text-theme-text">{title}</h3>
@@ -129,7 +145,11 @@ export function Modal({
                 )}
                 <div className={inline ? 'px-6 py-5' : 'flex-1 min-h-0 px-6 py-4 overflow-y-auto custom-scrollbar'}>{children}</div>
                 {footer && (
-                    <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-theme-border shrink-0">
+                    <div className={cn(
+                        isFull
+                            ? 'flex h-[57px] shrink-0 items-center justify-end gap-2 px-6 border-t border-theme-border'
+                            : 'flex items-center justify-end gap-2 px-6 py-4 border-t border-theme-border shrink-0'
+                    )}>
                         {footer}
                     </div>
                 )}
@@ -137,7 +157,7 @@ export function Modal({
         </div>
     );
 
-    if (inline) return content;
+    if (inline || isFull) return content;
     return createPortal(
         content,
         document.body

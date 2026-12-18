@@ -2486,6 +2486,260 @@ async def test_sync_planned_storage_for_cluster_rejects_cross_cluster_volume_id(
 
 
 @pytest.mark.asyncio
+async def test_sync_planned_storage_scans_existing_volume_record(monkeypatch, tmp_path):
+    import asyncio
+
+    from llm_d_lens.cluster.plan import ProvisioningPlan
+
+    store = StorageVolumeStore(tmp_path)
+    cluster_id = "cluster-existing-scan"
+    existing = store.create(
+        _local_disk_volume(
+            id="storage-existing-scan",
+            clusterId=cluster_id,
+            name="reused-cache",
+            status=StorageVolumeStatus.READY,
+            readOnly=False,
+            capacity="100Gi",
+            purposes=[StorageVolumePurpose.MODEL_CACHE],
+            localDisk=LocalDiskSpec(hostPath="/data/models", namespace="team-lens"),
+            pvcName="prism-storage-storage-existing-scan",
+            pvName="prism-storage-storage-existing-scan",
+        )
+    )
+    plan = ProvisioningPlan.model_validate(
+        {
+            "storage": {
+                "kind": "local-disk",
+                "volumeId": existing.id,
+                "namespace": "team-lens",
+                "namespaceMode": "existing",
+                "capacity": "100Gi",
+                "readOnly": False,
+                "purposes": ["model-cache"],
+                "hostPath": "/data/models",
+            }
+        }
+    )
+    scan_started = asyncio.Event()
+    scan_targets: list[tuple[str, str]] = []
+    ssar_calls: list[tuple[str, str]] = []
+
+    async def _allow_scan(cid, namespace):
+        ssar_calls.append((cid, namespace))
+        return True
+
+    async def _fake_scan(volume):
+        scan_targets.append((volume.id, storage_service.pvc_namespace(volume)))
+        scan_started.set()
+
+    monkeypatch.setattr(storage_service, "can_run_storage_scan_jobs", _allow_scan)
+    monkeypatch.setattr(storage_service, "import_existing_models_for_volume", _fake_scan)
+
+    synced = await storage_service.sync_planned_storage_for_cluster(
+        cluster_id,
+        plan,
+        store=store,
+        run_model_scan=True,
+    )
+    assert synced is not None
+    assert synced.id == existing.id
+    await asyncio.wait_for(scan_started.wait(), timeout=1)
+    assert scan_targets == [(existing.id, "team-lens")]
+    assert ssar_calls == [(cluster_id, "team-lens")]
+
+    synced_again = await storage_service.sync_planned_storage_for_cluster(
+        cluster_id,
+        plan,
+        store=store,
+        run_model_scan=False,
+    )
+    assert synced_again is not None
+    assert synced_again.id == existing.id
+    await asyncio.sleep(0)
+    assert scan_targets == [(existing.id, "team-lens")]
+
+
+@pytest.mark.asyncio
+async def test_sync_planned_storage_scans_reusable_candidate_volume(monkeypatch, tmp_path):
+    import asyncio
+
+    from llm_d_lens.cluster.plan import ProvisioningPlan
+
+    store = StorageVolumeStore(tmp_path)
+    cluster_id = "cluster-reusable-scan"
+    reusable = store.create(
+        _local_disk_volume(
+            id="storage-reusable-old",
+            clusterId=cluster_id,
+            name="Reusable Cache",
+            status=StorageVolumeStatus.READY,
+            readOnly=False,
+            capacity="100Gi",
+            purposes=[StorageVolumePurpose.MODEL_CACHE],
+            localDisk=LocalDiskSpec(hostPath="/data/models", namespace="team-lens"),
+            pvcName="prism-storage-storage-reusable-old",
+            pvName="prism-storage-storage-reusable-old",
+        )
+    )
+    plan = ProvisioningPlan.model_validate(
+        {
+            "storage": {
+                "kind": "local-disk",
+                "volumeId": "storage-reusable-new",
+                "namespace": "team-lens",
+                "namespaceMode": "existing",
+                "capacity": "100Gi",
+                "readOnly": False,
+                "purposes": ["model-cache"],
+                "hostPath": "/data/models",
+            },
+            "modelCache": {"enabled": False, "storageVolumeRef": "Reusable Cache"},
+        }
+    )
+    scan_started = asyncio.Event()
+    scan_targets: list[tuple[str, str]] = []
+
+    async def _allow_scan(_cid, _namespace):
+        return True
+
+    async def _fake_scan(volume):
+        scan_targets.append((volume.id, storage_service.pvc_namespace(volume)))
+        scan_started.set()
+
+    monkeypatch.setattr(storage_service, "can_run_storage_scan_jobs", _allow_scan)
+    monkeypatch.setattr(storage_service, "import_existing_models_for_volume", _fake_scan)
+
+    synced = await storage_service.sync_planned_storage_for_cluster(
+        cluster_id,
+        plan,
+        store=store,
+        run_model_scan=True,
+    )
+    assert synced is not None
+    assert synced.id == reusable.id
+    await asyncio.wait_for(scan_started.wait(), timeout=1)
+    assert scan_targets == [(reusable.id, "team-lens")]
+
+    synced_again = await storage_service.sync_planned_storage_for_cluster(
+        cluster_id,
+        plan,
+        store=store,
+        run_model_scan=False,
+    )
+    assert synced_again is not None
+    assert synced_again.id == reusable.id
+    await asyncio.sleep(0)
+    assert scan_targets == [(reusable.id, "team-lens")]
+
+
+@pytest.mark.asyncio
+async def test_sync_planned_storage_skips_scan_for_non_ready_volume_and_denied_permission(monkeypatch, tmp_path):
+    import asyncio
+
+    from llm_d_lens.cluster.plan import ProvisioningPlan
+
+    store = StorageVolumeStore(tmp_path)
+    cluster_id = "cluster-skip-scan"
+    not_ready = store.create(
+        _local_disk_volume(
+            id="storage-not-ready",
+            clusterId=cluster_id,
+            name="not-ready-cache",
+            status=StorageVolumeStatus.PENDING,
+            readOnly=False,
+            capacity="100Gi",
+            purposes=[StorageVolumePurpose.MODEL_CACHE],
+            localDisk=LocalDiskSpec(hostPath="/data/models", namespace="team-lens"),
+            pvcName="prism-storage-storage-not-ready",
+            pvName="prism-storage-storage-not-ready",
+        )
+    )
+    plan = ProvisioningPlan.model_validate(
+        {
+            "storage": {
+                "kind": "local-disk",
+                "volumeId": not_ready.id,
+                "namespace": "team-lens",
+                "namespaceMode": "existing",
+                "capacity": "100Gi",
+                "readOnly": False,
+                "purposes": ["model-cache"],
+                "hostPath": "/data/models",
+            }
+        }
+    )
+    ssar_calls: list[tuple[str, str]] = []
+    scan_calls: list[str] = []
+
+    async def _allow_scan(cid, namespace):
+        ssar_calls.append((cid, namespace))
+        return True
+
+    async def _fake_scan(volume):
+        scan_calls.append(volume.id)
+
+    monkeypatch.setattr(storage_service, "can_run_storage_scan_jobs", _allow_scan)
+    monkeypatch.setattr(storage_service, "import_existing_models_for_volume", _fake_scan)
+
+    synced = await storage_service.sync_planned_storage_for_cluster(
+        cluster_id,
+        plan,
+        store=store,
+        run_model_scan=True,
+    )
+    assert synced is not None
+    assert synced.id == not_ready.id
+    await asyncio.sleep(0)
+    assert ssar_calls == []
+    assert scan_calls == []
+
+    ready = store.create(
+        _local_disk_volume(
+            id="storage-denied",
+            clusterId=cluster_id,
+            name="denied-cache",
+            status=StorageVolumeStatus.READY,
+            readOnly=False,
+            capacity="100Gi",
+            purposes=[StorageVolumePurpose.MODEL_CACHE],
+            localDisk=LocalDiskSpec(hostPath="/data/models", namespace="team-lens"),
+            pvcName="prism-storage-storage-denied",
+            pvName="prism-storage-storage-denied",
+        )
+    )
+    denied_plan = ProvisioningPlan.model_validate(
+        {
+            "storage": {
+                "kind": "local-disk",
+                "volumeId": ready.id,
+                "namespace": "team-lens",
+                "namespaceMode": "existing",
+                "capacity": "100Gi",
+                "readOnly": False,
+                "purposes": ["model-cache"],
+                "hostPath": "/data/models",
+            }
+        }
+    )
+
+    async def _deny_scan(_cid, _namespace):
+        return False
+
+    monkeypatch.setattr(storage_service, "can_run_storage_scan_jobs", _deny_scan)
+    denied = await storage_service.sync_planned_storage_for_cluster(
+        cluster_id,
+        denied_plan,
+        store=store,
+        run_model_scan=True,
+    )
+    assert denied is not None
+    assert denied.id == ready.id
+    await asyncio.sleep(0)
+    assert scan_calls == []
+
+
+@pytest.mark.asyncio
 async def test_verify_create_volume_rejects_wrong_pv_and_wrong_claim_ref_in_k8s_and_prometheus(monkeypatch, tmp_path):
     from llm_d_lens.monitoring import prometheus as prom_mod
     from llm_d_lens.storage.contracts import StorageVolumeCreateVerifyRequest

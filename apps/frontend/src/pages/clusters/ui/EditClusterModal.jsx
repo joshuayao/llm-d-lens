@@ -6,7 +6,7 @@ import { requestJson } from '../../../shared/api/httpClient';
 // pinned llm-d / llm-d-benchmark versions after creation (the wizard only
 // captures these once, at creation time). Mirrors the same PATCH
 // `/api/cluster/clusters/{id}` + `POST .../software-downloads` flow used by
-// CreateClusterWizard's Proxy/Versions steps, so a ref change here actually
+// CreateClusterWizard's General (Proxy) and Versions steps, so a ref change here actually
 // triggers a real (re-)download instead of just updating the pinned ref.
 import { useEffect, useState } from 'react';
 import { Badge, Button, Input, Label, Modal, Textarea } from '../../../shared/ui';

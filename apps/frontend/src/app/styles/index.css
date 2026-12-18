@@ -225,6 +225,13 @@ main span:has(> :only-child) + p.text-slate-600 {
     --brand-accent: #037ffc;
     --brand-accent-hover: #6ccffc;
     --brand-accent-bg: rgba(75, 42, 245, 0.1);
+    --brand-kubernetes: #326ce5;
+    --brand-istio: #466bb0;
+    --brand-intel: #0071c5;
+    --brand-nvidia: #76b900;
+    --brand-vllm-yellow: #fdb515;
+    --brand-vllm-blue: #30a2ff;
+    --brand-sglang: #d55815;
 
     --chart-grid: #cfe9f7;
     --chart-axis: #475569;

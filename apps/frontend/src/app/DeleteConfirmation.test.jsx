@@ -42,6 +42,24 @@ test('centered dialogs and drawers honor backdrop close opt-outs', () => {
     }
 });
 
+test('full panels fill the workspace beside the sidebar without a backdrop', () => {
+    const view = capture(Modal, { isOpen: true, variant: 'full', title: 'Add a Kubernetes cluster' });
+    const [backdrop, panel] = view.props.children;
+    assert.equal(backdrop, false);
+    const wrapperClasses = view.props.className.split(' ');
+    for (const cls of ['fixed', 'inset-y-0', 'left-0', 'right-0', 'z-[200]', 'flex', 'transition-[left]', 'duration-300', 'md:left-[var(--sidebar-width)]']) {
+        assert.ok(wrapperClasses.includes(cls), `missing wrapper class ${cls}: ${view.props.className}`);
+    }
+    assert.equal(panel.props.role, 'region');
+    assert.equal(panel.props['aria-modal'], undefined);
+    assert.equal(panel.props['aria-label'], 'Add a Kubernetes cluster');
+    const panelClasses = panel.props.className.split(' ');
+    for (const cls of ['flex', 'h-full', 'min-h-0', 'w-full', 'flex-col', 'rounded-none', 'border-0', 'bg-theme-bg', 'text-theme-text', 'shadow-none']) {
+        assert.ok(panelClasses.includes(cls), `missing panel class ${cls}: ${panel.props.className}`);
+    }
+    assert.equal(panelClasses.some((cls) => /translate-x|max-w-|max-h-|rounded-2xl/.test(cls)), false, panel.props.className);
+});
+
 test('legacy consent retains cancel/delete decisions and small dialog', () => {
     const decisions = [];
     const view = capture(DeleteConfirmation, { description: 'Remove saved result?', onDecision: value => decisions.push(value) });

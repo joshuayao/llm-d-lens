@@ -4010,9 +4010,9 @@ async def _inspect_storage(
     from llm_d_lens.storage.service import default_store  # noqa: PLC0415
 
     try:
-        retained_records = [
-            record for record in default_store().list() if cluster_id is None or record.cluster_id == cluster_id
-        ]
+        # Keep records from other clusters too: a new record reusing a kept
+        # Lens namespace may adopt the previous cluster's retained volume.
+        retained_records = list(default_store().list())
     except Exception:  # noqa: BLE001 - the Lens record is an optional naming source
         retained_records = []
     for item in items:
@@ -4056,9 +4056,12 @@ async def _inspect_storage(
                 nfs_path = str(recorded.get("nfsPath") or "") or None
                 if kind:
                     source = "admin-record"
+        matching_records = [
+            stored for stored in retained_records if stored.pv_name == pv_name or stored.pvc_name == pvc_name
+        ]
         matched_record = next(
-            (stored for stored in retained_records if stored.pv_name == pv_name or stored.pvc_name == pvc_name),
-            None,
+            (stored for stored in matching_records if cluster_id is None or stored.cluster_id == cluster_id),
+            matching_records[0] if matching_records else None,
         )
         if not kind and matched_record is not None:
             # A retained Lens storage record may still hold the source.
@@ -4219,12 +4222,20 @@ async def _inspect_monitoring_candidates(runner: Any) -> list[dict[str, Any]]:
 
 
 async def _inspect_hf_secret(
-    runner: Any, namespace: str, cluster_id: str, *, recorded_name: str | None = None
+    runner: Any,
+    namespace: str,
+    cluster_id: str,
+    *,
+    recorded_name: str | None = None,
+    recorded_names: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     """A readable namespace Secret containing ``HF_TOKEN`` (names only, never values)."""
     candidates: list[str] = ["lens-hf-token", "hf-token", "huggingface-token"]
     if recorded_name:
         candidates.append(str(recorded_name))
+    for name in recorded_names or ():
+        if str(name or "").strip():
+            candidates.append(str(name).strip())
     listing = await _inspect_kubectl_json(runner, ["kubectl", "get", "secrets", "-n", namespace, "-o", "json"])
     items = listing.get("items") if isinstance(listing, Mapping) else None
     for item in items or []:
@@ -4510,8 +4521,30 @@ async def inspect_lens_namespace(
             "The retained PersistentVolume source is not readable and no PVC annotation or administrator "
             "record supplies it; its source kind stays unknown."
         )
+    # A new record reusing a kept Lens namespace may find the previous
+    # cluster's recorded Secret name even when listing Secrets is forbidden.
+    reused_hf_names: list[str] = []
+    try:
+        for other in registry.list_clusters(include_drafts=True):
+            if other.id == cluster.id:
+                continue
+            if (other.lens_namespace or "") != namespace:
+                continue
+            if other.hf_token_secret_namespace and other.hf_token_secret_namespace != namespace:
+                continue
+            if other.hf_token_secret_name:
+                reused_hf_names.append(other.hf_token_secret_name)
+            reused_hf_names.append(f"hf-token-{other.id}")
+    except Exception:  # noqa: BLE001 - prior-record hints are optional
+        reused_hf_names = []
     hf_secret = (
-        await _inspect_hf_secret(runner, namespace, cluster.id, recorded_name=cluster.hf_token_secret_name)
+        await _inspect_hf_secret(
+            runner,
+            namespace,
+            cluster.id,
+            recorded_name=cluster.hf_token_secret_name,
+            recorded_names=reused_hf_names,
+        )
         if exists
         else None
     )
@@ -6433,18 +6466,12 @@ async def _complete_execution_run(
     # checks guarantees a 409 leaves no storage record; it still runs before
     # the detection refresh and Lens operations. Pool self-heal also treats
     # satellite PVCs as baseline independently of this record.
-    pre_synced_new_volume = False
     if state.plan.storage.kind != "none":
-        from llm_d_lens.storage.service import default_store as storage_store  # noqa: PLC0415
         from llm_d_lens.storage.service import sync_planned_storage_for_cluster  # noqa: PLC0415
 
         report("storage", "Registering the planned storage volume")
-        existing_volume_ids = {item.id for item in storage_store().list() if item.cluster_id == cluster.id}
         async with _execution_heartbeat(cluster.id, execution_token):
-            pre_synced = await sync_planned_storage_for_cluster(cluster.id, state.plan, run_model_scan=False)
-        pre_synced_new_volume = (
-            pre_synced is not None and pre_synced.cluster_id == cluster.id and pre_synced.id not in existing_volume_ids
-        )
+            await sync_planned_storage_for_cluster(cluster.id, state.plan, run_model_scan=False)
     pending_lens_operations = [
         operation
         for operation in operations
@@ -6650,22 +6677,9 @@ async def _complete_execution_run(
     registry.delete_draft_hf_token(cluster.id)
     report("storage-scan", "Synchronizing storage and scanning for existing models")
     try:
-        from llm_d_lens.storage.service import (  # noqa: PLC0415
-            StorageUnauthorizedError,
-            can_run_storage_scan_jobs,
-            import_existing_models_for_volume,
-            pvc_namespace,
-            sync_planned_storage_for_cluster,
-        )
+        from llm_d_lens.storage.service import sync_planned_storage_for_cluster  # noqa: PLC0415
 
-        synced_volume = await sync_planned_storage_for_cluster(cluster.id, state.plan, run_model_scan=True)
-        if pre_synced_new_volume and synced_volume is not None and synced_volume.cluster_id == cluster.id:
-            try:
-                can_scan = await can_run_storage_scan_jobs(cluster.id, pvc_namespace(synced_volume))
-            except StorageUnauthorizedError:
-                can_scan = False
-            if can_scan:
-                asyncio.create_task(import_existing_models_for_volume(synced_volume))
+        await sync_planned_storage_for_cluster(cluster.id, state.plan, run_model_scan=True)
     except Exception:
         logger.exception("event=cluster_execution_storage_sync_failed cluster_id=%s", cluster.id)
     return Response(status_code=204)

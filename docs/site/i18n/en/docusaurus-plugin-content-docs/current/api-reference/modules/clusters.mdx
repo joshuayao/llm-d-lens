@@ -726,7 +726,7 @@ returned, only names and namespaces.
     old/versionless administrator or authoritative record predates current pin
     verification — remains `state: "skipped-existing"` with `action: "skip"`,
     `versionVerified: false`, and bundle status `unverified`. It is shown as a
-    normal neutral **Version unverified** state (not a warning color), does not
+    normal neutral **Cannot verify version** state (not a warning color), does not
     block, never shows **Reused**, and is reported by the permission check as a
     non-blocking advisory operation. Only a current-pin proof satisfies reuse;
     old/versionless records, markers, ledger entries, and cached states never
@@ -811,7 +811,7 @@ NodeFeatureRule record is still accepted on state alone; other versionless
 components need the record's `requiredVersion` to match. Components shown from a
 verified record carry `metadata.source: "admin-record"` and the UI labels them
 **Reused admin verification**; unverified versioned presence is shown as neutral
-**Version unverified**, never **Reused**. Lens writes the record when a fully visible
+**Cannot verify version**, never **Reused**. Lens writes the record when a fully visible
 identity verifies every component, and the administrator script merges its
 results into the existing record rather than replacing it. Entries that embed a
 cluster id (`gateway.authz`) carry `clusterId` and are accepted only for the same
@@ -884,7 +884,7 @@ existing draft recomputes without blocking.
     `action: "upgrade"` under the install list (existing schema). Unverifiable
     presence remains `state: "skipped-existing"` with `action: "skip"`,
     `versionVerified: false`, bundle status `unverified`, and a neutral
-    **Version unverified** UI state (not a warning), never **Reused**; it does
+    **Cannot verify version** UI state (not a warning), never **Reused**; it does
     not block and is reported as an advisory operation by the permission check.
     A newer or mismatch version is a blocking `version-mismatch` error; Lens
     never downgrades. A version mismatch or unhealthy component appears in

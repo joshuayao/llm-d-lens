@@ -676,7 +676,7 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     discovery 仅能证明存在、可读 CRD 缺少 bundle-version 注解、健康 LWS controller
     没有可读版本信号，或较旧/无版本的管理员记录或权威记录早于当前固定版本验证——
     仍为 `state: "skipped-existing"`、`action: "skip"`、`versionVerified: false`，
-    bundle 状态 `unverified`。它显示为普通中性 **Version unverified** 状态（不是
+    bundle 状态 `unverified`。它显示为普通中性 **Cannot verify version** 状态（不是
     警告色），不阻塞、绝不显示 **Reused**，并由权限检查报告为非阻塞 advisory
     operation。只有当前固定版本的证明才能满足复用；旧版/无版本记录、marker、ledger
     条目和缓存状态永远不能。
@@ -724,7 +724,7 @@ controller 应用相同的 `helm status` release 校验，并在该命名空间�
 无版本的 NodeFeatureRule 记录仍仅凭状态即可接受；其他无版本组件要求记录的
 `requiredVersion` 匹配。来自已验证记录的组件带有 `metadata.source: "admin-record"`，
 UI 标记为 **Reused admin verification**；未被验证的版本化 presence 显示为中性的
-**Version unverified**，绝不显示 **Reused**。拥有完整可见权限的身份验证所有组件后，
+**Cannot verify version**，绝不显示 **Reused**。拥有完整可见权限的身份验证所有组件后，
 Lens 会写入该记录，管理员脚本会把结果合并进现有记录而不是替换它。内嵌集群 ID 的条目
 （`gateway.authz`）携带 `clusterId`，只对同一集群记录接受；集群级条目可跨记录使用。
 
@@ -784,7 +784,7 @@ operation。当共享 Gateway 位于 Lens 命名空间时，operator Role 还授
     `detection_summary` 会在 install 列表中包含 `action: "upgrade"`（沿用现有
     schema）。无法验证的 presence 仍为
     `state: "skipped-existing"`、`action: "skip"`、`versionVerified: false`、bundle
-    状态 `unverified`，UI 显示为中性的 **Version unverified**（不是警告），绝不显示
+    状态 `unverified`，UI 显示为中性的 **Cannot verify version**（不是警告），绝不显示
     **Reused**；它不阻塞，并由权限检查报告为 advisory operation。较新或不匹配版本为
     阻塞性的 `version-mismatch` 错误；Lens 绝不降级。版本不一致或不健康的组件出现在
     `errors` 中；Lens 无法检查的组件出现在 `adminRequired` 中，由管理员脚本重新检测。

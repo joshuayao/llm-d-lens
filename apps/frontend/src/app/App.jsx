@@ -277,7 +277,7 @@ function AuthenticatedApp({ initialView = null, theme, onToggleTheme }) {
   const viewAllowed = Boolean(currentView) && canView(currentView);
 
   return (
-      <div className="h-dvh bg-theme-bg w-full overflow-hidden font-sans relative flex flex-col [--workspace-height:calc(100dvh-4rem)]">
+      <div className={cn('h-dvh bg-theme-bg w-full overflow-hidden font-sans relative flex flex-col [--workspace-height:calc(100dvh-4rem)]', isSidebarExpanded ? '[--sidebar-width:16rem]' : '[--sidebar-width:5rem]')}>
         <LeftNavigation
           currentView={currentView}
           onNavigate={handleNavigate}

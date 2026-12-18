@@ -1143,7 +1143,7 @@ New cluster fields (migration `c1f7a2b9d4e6`):
 - **Field:** `router_version` / `gie_version` / `ipp_version`; **Description:**
   Pinned versions
 
-- **Wizard:** choose provider and optional IPP version in **Model gateway**.
+- **Wizard:** choose provider and optional IPP version in **Gateway**.
   After saving, the backend calls `install_inference_gateway` in the background.
 
 - **API:** `POST /api/v1/model-service/admin/gateway/install` with `cluster_id`

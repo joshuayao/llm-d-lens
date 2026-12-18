@@ -9,11 +9,12 @@ description: 连接集群、下载模型权重并启动 llm-d 部署。
 ## 1. 连接集群
 
 1. 打开 **Clusters → Add（集群 → 新增）**。
-2. 填写集群名称，选择 **I already have a kubeconfig** 并上传文件。
-3. 依次完成 **Network Proxy**、**Model gateway**、**Accelerator** 和 **llm-d stack**。网关保持 **Istio**，加速器选择集群实际使用的类型。
-4. 在 **Model Cache** 中填写令牌设置。存储卷为必填项：选择 **hostPath** 或 **NFS**，填写路径和容量。
-5. 按 **Review → Preflight → Execute → Complete** 操作，等待完成后点击 **Done**。
-6. 选择新集群，检查工作节点和 **Deployable GPU（可部署 GPU）**。
+2. 在 **General Settings** 中填写 **Lens cluster name** 和 **Lens namespace**；**Description** 可选。如果该集群需要自定义代理，请使用 **Proxy** 标签页。
+3. 在 **Onboard cluster** 中保持 **Kubernetes** 选中，选择 **I already have a kubeconfig** 并上传文件。
+4. 依次完成 **Gateway**、**Accelerator** 和 **llm-d stack**。网关保持 **Istio**，加速器选择集群实际使用的类型。在 **llm-d stack** 步骤中，在 **1 Select model server** 保持 **vLLM** 选中，在 **2 Confirm llm-d stack** 确认技术栈，并在 **3 Configure observability** 检查监控配置。
+5. 在 **Model Cache** 中填写令牌设置。存储卷为必填项：选择 **hostPath** 或 **NFS**，填写路径和容量。
+6. 按 **Review → Preflight → Execute → Complete** 操作，等待完成后点击 **Done**。
+7. 选择新集群，检查工作节点和 **Deployable GPU（可部署 GPU）**。
 
 还没有 Kubernetes 集群时，先按[通过 Kubespray 创建集群](/user-guide/clusters)操作，再完成同一向导。
 存储字段填写方法见[存储](/user-guide/storage)。

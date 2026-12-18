@@ -62,7 +62,7 @@ class BootstrapHostKeyResponse(StrictModel):
 
 class BootstrapProxyConfig(StrictModel):
     """Optional per-job network proxy passthrough for the *target* nodes
-    (distinct from the cluster-level "Network Proxy" step later in the
+    (distinct from the cluster-level General → Proxy setting in the
     wizard, which only affects the Prism backend's own llm-d/benchmark
     downloads). Kubespray needs ``http_proxy``/``https_proxy``/``no_proxy``
     exported on each node for OS package installs and the

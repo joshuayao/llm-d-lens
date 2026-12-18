@@ -2904,6 +2904,28 @@ def _ensure_planned_model_cache_entry(
     _set_model_cache_entry_owner(created.id, owner_user_id)
 
 
+async def _schedule_planned_model_scan(volume: StorageVolume, *, cluster_id: str) -> None:
+    if volume.status != StorageVolumeStatus.READY or not volume.pvc_name:
+        return
+    try:
+        can_scan = await can_run_storage_scan_jobs(cluster_id, pvc_namespace(volume))
+    except StorageUnauthorizedError:
+        logger.info(
+            "event=storage_volume_model_scan_skipped_unauthorized volume_id=%s cluster_id=%s",
+            volume.id,
+            cluster_id,
+        )
+        return
+    if not can_scan:
+        logger.info(
+            "event=storage_volume_model_scan_skipped_permission volume_id=%s cluster_id=%s",
+            volume.id,
+            cluster_id,
+        )
+        return
+    asyncio.create_task(import_existing_models_for_volume(volume))
+
+
 async def sync_planned_storage_for_cluster(
     cluster_id: str,
     plan: ProvisioningPlan,
@@ -2911,7 +2933,11 @@ async def sync_planned_storage_for_cluster(
     store: StorageVolumeStore | None = None,
     run_model_scan: bool = False,
 ) -> StorageVolume | None:
-    """Register the planned ``StorageVolume`` (and planned ``ModelCacheEntry``) idempotently."""
+    """Register the planned ``StorageVolume`` (and planned ``ModelCacheEntry``) idempotently.
+
+    When ``run_model_scan`` is true, schedule one background scan for a ready
+    planned volume whether it is newly created or already recorded.
+    """
     if plan.storage.kind == "none":
         return None
     from llm_d_lens.db.dao.cluster import ClusterDao
@@ -2931,6 +2957,8 @@ async def sync_planned_storage_for_cluster(
         if existing.cluster_id != cluster_id:
             return None
         _ensure_planned_model_cache_entry(plan, cluster_id=cluster_id, volume=existing, owner_user_id=owner_user_id)
+        if run_model_scan:
+            await _schedule_planned_model_scan(existing, cluster_id=cluster_id)
         return existing
 
     raw_name = ((plan.model_cache.storage_volume_ref or "").strip() or volume_id)[:63]
@@ -2954,6 +2982,8 @@ async def sync_planned_storage_for_cluster(
         for item in cluster_volumes:
             if item.name.strip().lower() == raw_name.lower() and reusable_volume(item, probe_request):
                 _ensure_planned_model_cache_entry(plan, cluster_id=cluster_id, volume=item, owner_user_id=owner_user_id)
+                if run_model_scan:
+                    await _schedule_planned_model_scan(item, cluster_id=cluster_id)
                 return item
 
     known_nodes: list[str] = []
@@ -2986,12 +3016,7 @@ async def sync_planned_storage_for_cluster(
 
     _ensure_planned_model_cache_entry(plan, cluster_id=cluster_id, volume=persisted, owner_user_id=owner_user_id)
     if run_model_scan:
-        try:
-            can_scan = await can_run_storage_scan_jobs(cluster_id, pvc_namespace(persisted))
-        except StorageUnauthorizedError:
-            can_scan = False
-        if can_scan:
-            asyncio.create_task(import_existing_models_for_volume(persisted))
+        await _schedule_planned_model_scan(persisted, cluster_id=cluster_id)
     return persisted
 
 

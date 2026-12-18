@@ -3775,6 +3775,195 @@ def test_complete_execution_pre_syncs_local_disk_model_cache_and_schedules_scan(
     assert scan_targets == [(f"storage-{cluster.id}", LENS_NAMESPACE)]
 
 
+def test_complete_execution_reuses_existing_volume_record_and_scans_once(monkeypatch):
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumePurpose,
+        StorageVolumeStatus,
+    )
+
+    cluster = _cluster("reuse-existing-volume-scan")
+    volume_id = f"storage-{cluster.id}"
+    existing = storage_service.default_store().create(
+        StorageVolume(
+            id=volume_id,
+            clusterId=cluster.id,
+            name="reused-cache",
+            kind=StorageVolumeKind.LOCAL_DISK,
+            status=StorageVolumeStatus.READY,
+            capacity="100Gi",
+            readOnly=False,
+            purposes=[StorageVolumePurpose.MODEL_CACHE],
+            localDisk=LocalDiskSpec(hostPath="/data/models", namespace=LENS_NAMESPACE),
+            pvcName=f"prism-storage-storage-{cluster.id}",
+            pvName=f"prism-storage-storage-{cluster.id}",
+        )
+    )
+
+    async def _healthy(*_args, **_kwargs):
+        return True
+
+    scan_targets: list[tuple[str, str | None]] = []
+    ssar_calls: list[tuple[str, str]] = []
+
+    async def _allow_scan(cid, namespace):
+        ssar_calls.append((cid, namespace))
+        return True
+
+    async def _fake_scan(volume):
+        scan_targets.append((volume.id, volume.local_disk.namespace if volume.local_disk else None))
+
+    monkeypatch.setattr("llm_d_lens.monitoring.prometheus.check_prometheus_health", _healthy)
+    monkeypatch.setattr(storage_service, "can_run_storage_scan_jobs", _allow_scan)
+    monkeypatch.setattr(storage_service, "import_existing_models_for_volume", _fake_scan)
+
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            storage={
+                "kind": "local-disk",
+                "volumeId": volume_id,
+                "namespace": LENS_NAMESPACE,
+                "namespaceMode": "existing",
+                "capacity": "100Gi",
+                "readOnly": False,
+                "purposes": ["model-cache"],
+                "hostPath": "/data/models",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-tok",
+                "secretName": "hf-tok",
+                "secretNamespace": LENS_NAMESPACE,
+                "secretNamespaceMode": "existing",
+            },
+            modelCache={"enabled": False},
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        non_lens = [operation for operation in operations if operation.executor != "lens"]
+        token = execution.acquire(cluster.id)
+        for operation in non_lens:
+            assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
+        completed = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"], token),
+        )
+        assert completed.status_code == 204, completed.text
+        new_token = execution.acquire(cluster.id)
+        second = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"], new_token),
+        )
+
+    assert second.status_code == 409, second.text
+    assert second.json()["code"] == "cluster_not_draft"
+    assert storage_service.default_store().get(volume_id).pvc_name == f"prism-storage-storage-{cluster.id}"
+    assert [volume.id for volume in storage_service.default_store().list() if volume.cluster_id == cluster.id] == [
+        existing.id
+    ]
+    assert ssar_calls == [(cluster.id, LENS_NAMESPACE)]
+    assert scan_targets == [(existing.id, LENS_NAMESPACE)]
+
+
+def test_complete_execution_skips_existing_volume_scan_when_ssar_denies(monkeypatch):
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage.contracts import (
+        LocalDiskSpec,
+        StorageVolume,
+        StorageVolumeKind,
+        StorageVolumePurpose,
+        StorageVolumeStatus,
+    )
+
+    cluster = _cluster("denied-existing-volume-scan")
+    volume_id = f"storage-{cluster.id}"
+    existing = storage_service.default_store().create(
+        StorageVolume(
+            id=volume_id,
+            clusterId=cluster.id,
+            name="denied-cache",
+            kind=StorageVolumeKind.LOCAL_DISK,
+            status=StorageVolumeStatus.READY,
+            capacity="100Gi",
+            readOnly=False,
+            purposes=[StorageVolumePurpose.MODEL_CACHE],
+            localDisk=LocalDiskSpec(hostPath="/data/models", namespace=LENS_NAMESPACE),
+            pvcName=f"prism-storage-storage-{cluster.id}",
+            pvName=f"prism-storage-storage-{cluster.id}",
+        )
+    )
+
+    async def _healthy(*_args, **_kwargs):
+        return True
+
+    ssar_calls: list[tuple[str, str]] = []
+    scan_calls: list[str] = []
+
+    async def _deny_scan(cid, namespace):
+        ssar_calls.append((cid, namespace))
+        return False
+
+    async def _fake_scan(volume):
+        scan_calls.append(volume.id)
+
+    monkeypatch.setattr("llm_d_lens.monitoring.prometheus.check_prometheus_health", _healthy)
+    monkeypatch.setattr(storage_service, "can_run_storage_scan_jobs", _deny_scan)
+    monkeypatch.setattr(storage_service, "import_existing_models_for_volume", _fake_scan)
+
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            storage={
+                "kind": "local-disk",
+                "volumeId": volume_id,
+                "namespace": LENS_NAMESPACE,
+                "namespaceMode": "existing",
+                "capacity": "100Gi",
+                "readOnly": False,
+                "purposes": ["model-cache"],
+                "hostPath": "/data/models",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-tok",
+                "secretName": "hf-tok",
+                "secretNamespace": LENS_NAMESPACE,
+                "secretNamespaceMode": "existing",
+            },
+            modelCache={"enabled": False},
+            monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        )
+        state = _stored_state(cluster.id)
+        operations = cluster_router.build_operations(
+            state.plan,
+            cluster_id=cluster.id,
+            storage_volume=cluster_router._plan_storage_volume(state.plan, cluster.id),
+        )
+        non_lens = [operation for operation in operations if operation.executor != "lens"]
+        token = execution.acquire(cluster.id)
+        for operation in non_lens:
+            assert execution.mark_operation(cluster.id, token, operation.id, "user_done") is True
+        completed = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers=_headers(stored["planHash"], token),
+        )
+
+    assert completed.status_code == 204, completed.text
+    assert storage_service.default_store().get(volume_id) is not None
+    assert existing.id == volume_id
+    assert ssar_calls == [(cluster.id, LENS_NAMESPACE)]
+    assert scan_calls == []
+
+
 def test_execute_lens_model_cache_jobs_rejects_cross_cluster_entry_and_volume(monkeypatch):
     import asyncio
     from types import SimpleNamespace

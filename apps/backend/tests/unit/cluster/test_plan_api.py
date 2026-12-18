@@ -5602,6 +5602,36 @@ def test_inspect_hf_secret_uses_the_recorded_cluster_name_when_listing_is_forbid
     assert secret == {"name": "previous-name", "namespace": "lens-system-hf", "candidates": ["previous-name"]}
 
 
+def test_inspect_hf_secret_checks_reused_recorded_names_when_listing_is_forbidden():
+    import asyncio
+
+    from llm_d_lens.cluster.router import _inspect_hf_secret
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "secrets"]:
+                return CommandResult(tuple(argv), 1, "", "Forbidden")
+            if argv[:3] == ["kubectl", "get", "secret"] and argv[3] == "old-cluster-token":
+                return CommandResult(tuple(argv), 0, json.dumps({"data": {"HF_TOKEN": "aGVsbG8="}}), "")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    secret = asyncio.run(
+        _inspect_hf_secret(
+            Runner(),
+            "lens-system-hf",
+            "new-cluster",
+            recorded_names=["old-cluster-token"],
+        )
+    )
+    assert secret == {
+        "name": "old-cluster-token",
+        "namespace": "lens-system-hf",
+        "candidates": ["old-cluster-token"],
+    }
+
+
 def test_reused_complete_namespace_plan_needs_no_admin_operations(monkeypatch):
     """The target scenario: completed legacy namespace, adopted volume, readable
     HF secret, healthy Gateway/authz and a matching legacy marker -> 0 admin."""

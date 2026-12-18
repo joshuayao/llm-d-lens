@@ -15,20 +15,24 @@ import {
     BookOpen,
     Check,
     CheckCircle2,
+    ChevronDown,
+    ChevronRight,
+    Activity,
     Cpu,
     Database,
     Download,
     Globe,
-    HardDrive,
     KeyRound,
+    Layers,
     ListChecks,
+    Network,
+    Package,
+    Pencil,
     Rocket,
     Server,
-    Tag,
     Upload,
-    Waypoints,
 } from 'lucide-react';
-import { Badge, Button, Checkbox, Input, Label, Modal, Panel, SectionLabel, Select, Spinner, Textarea, ToggleGroup } from '../../../shared/ui';
+import { Badge, Button, Checkbox, Input, Label, Modal, Panel, Radio, SectionLabel, Select, Spinner, Textarea, ToggleGroup } from '../../../shared/ui';
 import { HelpTooltip } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { cn } from '../../../shared/lib/cn';
@@ -59,8 +63,13 @@ import {
 } from './clusterPermissionBackend';
 import {
     CAPACITY_PATTERN,
+    DEFAULT_MODEL_SERVER,
+    DEFAULT_ONBOARD_PROVIDER,
     GATEWAY_DEFAULTS,
+    GATEWAY_PROVIDERS,
     LENS_HF_SECRET_NAME,
+    MODEL_SERVERS,
+    ONBOARD_PROVIDERS,
     REPO_ID_PATTERN,
     WIZARD_STEP_IDS,
     canExecuteOperationRun,
@@ -71,6 +80,7 @@ import {
     clusterDetailSyncForReport,
     componentReportRendering,
     defaultLensNamespace,
+    defaultSelectedAccelerators,
     executeDisabledReason,
     hfTokenSatisfiedForRun,
     lensNamespaceValidationError,
@@ -79,16 +89,21 @@ import {
     loadResumeStep,
     monitoringNamespaceValidationError,
     monitoringValidationError,
+    namespaceStateAfterDraftDiscard,
     operationDone,
     operationSkipped,
     reconcileNotRequiredSkips,
     operationLedgerForRun,
     operationProgressForLedger,
     applyReuseDefaults,
+    missingHfSecretReuseFields,
+    missingStorageReuseFields,
     planExecutionRecovery,
+    resumedStorageUnconfigured,
     planFromWizardState,
     planSyncFromPermissionReport,
     reuseComponentLabel,
+    reuseInspectionKey,
     reuseResetFields,
     reuseSummaries,
     shouldResetReuseForInspection,
@@ -97,6 +112,9 @@ import {
     nextExecutionCompleted,
     planInvalidatesRun,
     proxyFieldsFromCluster,
+    proxyPayloadFromState,
+    proxySettingsChanged,
+    proxyStepValid,
     resolveLensNamespace,
     resolveStackRowStatus,
     resumeStepForPlan,
@@ -214,20 +232,183 @@ function mergeProgressRows(current, rows) {
 // run's terminal record cannot overwrite the current state.
 // (Execution uses the component-level waiter below so unmount can stop it.)
 
-const STEPS = [
-    { id: 'basics', label: 'Basic Info', icon: Server },
-    { id: 'proxy', label: 'Network Proxy', icon: Globe },
-    { id: 'gateway', label: 'Model gateway', icon: Waypoints },
-    { id: 'accelerator', label: 'Accelerator', icon: Cpu },
-    { id: 'versions', label: 'llm-d stack', icon: Tag },
-    { id: 'modelCache', label: 'Model Cache', icon: Database },
-    { id: 'storage', label: 'Storage', icon: HardDrive },
-    { id: 'review', label: 'Review', icon: ListChecks },
-    { id: 'execute', label: 'Execute', icon: Rocket },
+// eslint-disable-next-line react-refresh/only-export-components
+export const STEPS = [
+    { id: 'basics', label: 'General Settings' },
+    { id: 'onboard', label: 'Onboard cluster' },
+    { id: 'gateway', label: 'Gateway' },
+    { id: 'accelerator', label: 'Accelerator' },
+    { id: 'versions', label: 'llm-d stack' },
+    { id: 'storage', label: 'Model Storage' },
+    { id: 'review', label: 'Review' },
+    { id: 'execute', label: 'Execute' },
 ];
 
-const REVIEW_STEP_INDEX = 7;
-const EXECUTE_STEP_INDEX = 8;
+const GENERAL_TABS = [
+    { id: 'general', label: 'General' },
+    { id: 'proxy', label: 'Proxy' },
+    { id: 'advanced', label: 'Advanced' },
+];
+
+const BASICS_STEP_INDEX = WIZARD_STEP_IDS.indexOf('basics');
+const ONBOARD_STEP_INDEX = WIZARD_STEP_IDS.indexOf('onboard');
+const GATEWAY_STEP_INDEX = WIZARD_STEP_IDS.indexOf('gateway');
+const ACCELERATOR_STEP_INDEX = WIZARD_STEP_IDS.indexOf('accelerator');
+const VERSIONS_STEP_INDEX = WIZARD_STEP_IDS.indexOf('versions');
+const STORAGE_STEP_INDEX = WIZARD_STEP_IDS.indexOf('storage');
+const REVIEW_STEP_INDEX = WIZARD_STEP_IDS.indexOf('review');
+const EXECUTE_STEP_INDEX = WIZARD_STEP_IDS.indexOf('execute');
+
+function KubernetesMark({ className }) {
+    return (
+        <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+            <path d="M10.204 14.35l.007.01-.999 2.413a5.171 5.171 0 0 1-2.075-2.597l2.578-.437.004.005a.44.44 0 0 1 .484.606zm-.833-2.129a.44.44 0 0 0 .173-.756l.002-.011L7.585 9.7a5.143 5.143 0 0 0-.73 3.255l2.514-.725.002-.009zm1.145-1.98a.44.44 0 0 0 .699-.337l.01-.005.15-2.62a5.144 5.144 0 0 0-3.01 1.442l2.147 1.523.004-.002zm.76 2.75l.723.349.722-.347.18-.78-.5-.623h-.804l-.5.623.179.779zm1.5-3.095a.44.44 0 0 0 .7.336l.008.003 2.134-1.513a5.188 5.188 0 0 0-2.992-1.442l.148 2.615.002.001zm10.876 5.97l-5.773 7.181a1.6 1.6 0 0 1-1.248.594l-9.261.003a1.6 1.6 0 0 1-1.247-.596l-5.776-7.18a1.583 1.583 0 0 1-.307-1.34L2.1 5.573c.108-.47.425-.864.863-1.073L11.305.513a1.606 1.606 0 0 1 1.385 0l8.345 3.985c.438.209.755.604.863 1.073l2.062 8.955c.108.47-.005.963-.308 1.34zm-3.289-2.057c-.042-.01-.103-.026-.145-.034-.174-.033-.315-.025-.479-.038-.35-.037-.638-.067-.895-.148-.105-.04-.18-.165-.216-.216l-.201-.059a6.45 6.45 0 0 0-.105-2.332 6.465 6.465 0 0 0-.936-2.163c.052-.047.15-.133.177-.159.008-.09.001-.183.094-.282.197-.185.444-.338.743-.522.142-.084.273-.137.415-.242.032-.024.076-.062.11-.089.24-.191.295-.52.123-.736-.172-.216-.506-.236-.745-.045-.034.027-.08.062-.111.088-.134.116-.217.23-.33.35-.246.25-.45.458-.673.609-.097.056-.239.037-.303.033l-.19.135a6.545 6.545 0 0 0-4.146-2.003l-.012-.223c-.065-.062-.143-.115-.163-.25-.022-.268.015-.557.057-.905.023-.163.061-.298.068-.475.001-.04-.001-.099-.001-.142 0-.306-.224-.555-.5-.555-.275 0-.499.249-.499.555l.001.014c0 .041-.002.092 0 .128.006.177.044.312.067.475.042.348.078.637.056.906a.545.545 0 0 1-.162.258l-.012.211a6.424 6.424 0 0 0-4.166 2.003 8.373 8.373 0 0 1-.18-.128c-.09.012-.18.04-.297-.029-.223-.15-.427-.358-.673-.608-.113-.12-.195-.234-.329-.349-.03-.026-.077-.062-.111-.088a.594.594 0 0 0-.348-.132.481.481 0 0 0-.398.176c-.172.216-.117.546.123.737l.007.005.104.083c.142.105.272.159.414.242.299.185.546.338.743.522.076.082.09.226.1.288l.16.143a6.462 6.462 0 0 0-1.02 4.506l-.208.06c-.055.072-.133.184-.215.217-.257.081-.546.11-.895.147-.164.014-.305.006-.48.039-.037.007-.09.02-.133.03l-.004.002-.007.002c-.295.071-.484.342-.423.608.061.267.349.429.645.365l.007-.001.01-.003.129-.029c.17-.046.294-.113.448-.172.33-.118.604-.217.87-.256.112-.009.23.069.288.101l.217-.037a6.5 6.5 0 0 0 2.88 3.596l-.09.218c.033.084.069.199.044.282-.097.252-.263.517-.452.813-.091.136-.185.242-.268.399-.02.037-.045.095-.064.134-.128.275-.034.591.213.71.248.12.556-.007.69-.282v-.002c.02-.039.046-.09.062-.127.07-.162.094-.301.144-.458.132-.332.205-.68.387-.897.05-.06.13-.082.215-.105l.113-.205a6.453 6.453 0 0 0 4.609.012l.106.192c.086.028.18.042.256.155.136.232.229.507.342.84.05.156.074.295.145.457.016.037.043.09.062.129.133.276.442.402.69.282.247-.118.341-.435.213-.71-.02-.039-.045-.096-.065-.134-.083-.156-.177-.261-.268-.398-.19-.296-.346-.541-.443-.793-.04-.13.007-.21.038-.294-.018-.022-.059-.144-.083-.202a6.499 6.499 0 0 0 2.88-3.622c.064.01.176.03.213.038.075-.05.144-.114.28-.104.266.039.54.138.87.256.154.06.277.128.448.173.036.01.088.019.13.028l.009.003.007.001c.297.064.584-.098.645-.365.06-.266-.128-.537-.423-.608zM16.4 9.701l-1.95 1.746v.005a.44.44 0 0 0 .173.757l.003.01 2.526.728a5.199 5.199 0 0 0-.108-1.674A5.208 5.208 0 0 0 16.4 9.7zm-4.013 5.325a.437.437 0 0 0-.404-.232.44.44 0 0 0-.372.233h-.002l-1.268 2.292a5.164 5.164 0 0 0 3.326.003l-1.27-2.296h-.01zm1.888-1.293a.44.44 0 0 0-.27.036.44.44 0 0 0-.214.572l-.003.004 1.01 2.438a5.15 5.15 0 0 0 2.081-2.615l-2.6-.44-.004.005z" />
+        </svg>
+    );
+}
+
+function OpenShiftMark({ className }) {
+    return (
+        <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+            <path d="M21.665,11.812c-0.11-1.377-0.476-2.724-1.08-3.966L24,6.599c-0.268-0.556-0.585-1.092-0.943-1.595 l-1.601,0.583c-3.534-4.95-10.412-6.098-15.363-2.565c-3.144,2.244-4.883,5.972-4.582,9.823l1.604-0.584 c0.051,0.615,0.153,1.224,0.305,1.822L0,15.335c0.338,1.339,0.922,2.604,1.721,3.731l1.812-0.659 c3.526,4.95,10.398,6.106,15.349,2.58c1.555-1.107,2.796-2.6,3.599-4.332c0.802-1.715,1.144-3.61,0.991-5.497L21.665,11.812z M16.925,9.177c0.687,1.227,0.998,2.629,0.895,4.032l1.809-0.657c-0.063,0.856-0.282,1.694-0.646,2.471 c-1.67,3.584-5.928,5.138-9.514,3.472c-0.782-0.365-1.491-0.87-2.092-1.49l-1.813,0.66c-0.979-1.01-1.64-2.285-1.903-3.667 l3.426-1.242c-0.121-0.624-0.159-1.262-0.111-1.896H6.97l-1.604,0.583c0.294-3.932,3.72-6.881,7.652-6.587 c0.868,0.065,1.716,0.288,2.504,0.658V5.508c0.778,0.364,1.483,0.867,2.082,1.483l1.599-0.582c0.002,0.002,0.004,0.003,0.006,0.005 c0.441,0.454,0.82,0.965,1.128,1.518L16.925,9.177z" />
+        </svg>
+    );
+}
+
+function IstioMark({ className }) {
+    return (
+        <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+            <path d="M4 21 20 21 10 24zM4 20 10 19 10 8zM11 19 20 20 11 0z" />
+        </svg>
+    );
+}
+
+function EnvoyAiGatewayMark({ className }) {
+    return (
+        <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+            <path d="m23.351 7.593-7.068-4.379a1.034 1.034 0 0 0-.84-.117c-.02.01-.052.021-.074.032L8.471 6.105a.695.695 0 0 0-.435.68l.17 7.355c.01.298.191.595.478.765l7.068 4.38c.255.159.574.201.84.116.02-.01.053-.021.074-.032l6.898-2.976a.705.705 0 0 0 .436-.68l-.17-7.355c-.011-.297-.192-.584-.479-.765m-7.185 10.044-6.143-3.805-.149-6.388 5.995-2.583 6.143 3.805.149 6.388zm.011-6.027a.832.832 0 0 0-.414-.67l-5.06-3.135-.159.064.032 1.52 4.007 2.487.095 4.06 1.53.946.086-.032zm-6.058 7.132L5.41 15.83l-.116-4.89 2.146-.924-.042-1.69-3.327 1.435a.611.611 0 0 0-.382.595l.138 5.74c0 .265.16.52.414.67l5.516 3.422c.224.138.5.18.734.106a.15.15 0 0 1 .064-.021l3.252-1.403-1.616-1zm-2.615-6.1-1.52-.947.032 1.446 1.52.946zm2.19 5.059-.032-1.414-1.329-.83c-.021-.01-.042-.031-.053-.042l.032 1.425zm-4.751 1.902-3.476-2.158-.085-3.613 1.7-.734-.031-1.445-2.72 1.17a.527.527 0 0 0-.33.51l.106 4.336c0 .223.138.446.35.574l4.167 2.582a.822.822 0 0 0 .627.096c.021-.01.043-.01.064-.021l2.561-1.106-1.392-.86Z" />
+        </svg>
+    );
+}
+
+function AgentgatewayMark({ className }) {
+    return (
+        <svg viewBox="330 225 540 615" fill="currentColor" className={className} aria-hidden="true">
+            <path d="M599.547 390.952C638.371 390.952 669.844 359.601 669.844 320.929C669.844 282.256 638.371 250.906 599.547 250.906C560.723 250.906 529.25 282.256 529.25 320.929C529.25 359.601 560.723 390.952 599.547 390.952Z" />
+            <path d="M599.547 602.389C638.371 602.389 669.844 571.039 669.844 532.366C669.844 493.694 638.371 462.344 599.547 462.344C560.723 462.344 529.25 493.694 529.25 532.366C529.25 571.039 560.723 602.389 599.547 602.389Z" />
+            <path d="M639.796 426.551C639.796 401.319 647.062 377.652 659.432 357.506L599.542 320.734L539.652 357.506C552.023 377.652 559.288 401.124 559.288 426.551C559.288 451.978 552.023 475.449 539.652 495.595L599.542 532.367L659.432 495.595C647.062 475.449 639.796 451.978 639.796 426.551Z" />
+            <path d="M772.141 496.573C810.965 496.573 842.438 465.222 842.438 426.55C842.438 387.878 810.965 356.527 772.141 356.527C733.317 356.527 701.844 387.878 701.844 426.55C701.844 465.222 733.317 496.573 772.141 496.573Z" />
+            <path d="M772.141 708.01C810.965 708.01 842.438 676.66 842.438 637.988C842.438 599.315 810.965 567.965 772.141 567.965C733.317 567.965 701.844 599.315 701.844 637.988C701.844 676.66 733.317 708.01 772.141 708.01Z" />
+            <path d="M812.39 532.367C812.39 507.136 819.655 483.469 832.026 463.322L772.136 426.551L712.246 463.322C724.617 483.469 731.882 506.94 731.882 532.367C731.882 557.794 724.617 581.266 712.246 601.412L772.136 638.184L832.026 601.412C819.655 581.266 812.39 557.794 812.39 532.367Z" />
+            <path d="M426.746 496.573C465.57 496.573 497.043 465.222 497.043 426.55C497.043 387.878 465.57 356.527 426.746 356.527C387.922 356.527 356.449 387.878 356.449 426.55C356.449 465.222 387.922 496.573 426.746 496.573Z" />
+            <path d="M426.746 708.008C465.57 708.008 497.043 676.658 497.043 637.986C497.043 599.313 465.57 567.963 426.746 567.963C387.922 567.963 356.449 599.313 356.449 637.986C356.449 676.658 387.922 708.008 426.746 708.008Z" />
+            <path d="M466.996 532.365C466.996 507.134 474.261 483.467 486.632 463.321L426.742 426.549L366.852 463.321C379.222 483.467 386.488 506.938 386.488 532.365C386.488 557.792 379.222 581.264 366.852 601.41L426.742 638.182L486.632 601.41C474.261 581.264 466.996 557.792 466.996 532.365Z" />
+            <path d="M599.547 813.631C638.371 813.631 669.844 782.281 669.844 743.609C669.844 704.936 638.371 673.586 599.547 673.586C560.723 673.586 529.25 704.936 529.25 743.609C529.25 782.281 560.723 813.631 599.547 813.631Z" />
+        </svg>
+    );
+}
+
+function GkeGatewayMark({ className }) {
+    return (
+        <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+            <path fillRule="evenodd" d="m14.68 13.06l4.55 2.63v.99l-4.94-2.85z" />
+            <path fillRule="evenodd" d="m9.98 13.65l-5.21 3.01l-.32-.8l5.08-2.94z" />
+            <path d="M11.55 3.29h.86v5.78h-.86z" />
+            <path fillRule="evenodd" d="M3.25 7v10L12 22l8.74-5V7L12 2Zm15.63 8.89L12 19.78l-6.88-3.89V8.11L12 4.22l6.87 3.89v7.78Z" />
+            <path fillRule="evenodd" d="m11.98 11.5l3.98-2.29l-3.98-2.3l-3.97 2.3z" />
+            <path fillRule="evenodd" d="m11.52 12.3l-3.86-2.29v4.59l3.86 2.29z" />
+            <path fillRule="evenodd" d="M12.48 12.3v4.59l3.86-2.29v-4.59z" />
+        </svg>
+    );
+}
+
+function IntelMark({ className, size = 15 }) {
+    return (
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+            <path d="M20.42 7.345v9.18h1.651v-9.18zM0 7.475v1.737h1.737V7.474zm9.78.352v6.053c0 .513.044.945.13 1.292.087.34.235.618.44.828.203.21.475.359.803.451.334.093.754.136 1.255.136h.216v-1.533c-.24 0-.445-.012-.593-.037a.672.672 0 0 1-.39-.173.693.693 0 0 1-.173-.377 4.002 4.002 0 0 1-.037-.606v-2.182h1.193v-1.416h-1.193V7.827zm-3.505 2.312c-.396 0-.76.08-1.082.241-.327.161-.6.384-.822.668l-.087.117v-.902H2.658v6.256h1.639v-3.214c.018-.588.16-1.02.433-1.299.29-.297.642-.445 1.044-.445.476 0 .841.149 1.082.433.235.284.359.686.359 1.2v3.324h1.663V12.97c.006-.89-.229-1.595-.686-2.09-.458-.495-1.1-.742-1.917-.742zm10.065.006a3.252 3.252 0 0 0-2.306.946c-.29.29-.525.637-.692 1.033a3.145 3.145 0 0 0-.254 1.273c0 .452.08.878.241 1.274.161.395.39.742.674 1.032.284.29.637.526 1.045.693.408.173.86.26 1.342.26 1.397 0 2.262-.637 2.782-1.23l-1.187-.904c-.248.297-.841.699-1.583.699-.464 0-.847-.105-1.138-.321a1.588 1.588 0 0 1-.593-.872l-.019-.056h4.915v-.587c0-.451-.08-.872-.235-1.267a3.393 3.393 0 0 0-.661-1.033 3.013 3.013 0 0 0-1.02-.692 3.345 3.345 0 0 0-1.311-.248zm-16.297.118v6.256h1.651v-6.256zm16.278 1.286c1.132 0 1.664.797 1.664 1.255l-3.32.006c0-.458.525-1.255 1.656-1.261zm7.073 3.814a.606.606 0 0 0-.606.606.606.606 0 0 0 .606.606.606.606 0 0 0 .606-.606.606.606 0 0 0-.606-.606zm-.008.105a.5.5 0 0 1 .002 0 .5.5 0 0 1 .5.501.5.5 0 0 1-.5.5.5.5 0 0 1-.5-.5.5.5 0 0 1 .498-.5zm-.233.155v.699h.13v-.285h.093l.173.285h.136l-.18-.297a.191.191 0 0 0 .118-.056c.03-.03.05-.074.05-.136 0-.068-.02-.117-.063-.154-.037-.038-.105-.056-.185-.056zm.13.099h.154c.019 0 .037.006.056.012a.064.064 0 0 1 .037.031c.013.013.012.031.012.056a.124.124 0 0 1-.012.055.164.164 0 0 1-.037.031c-.019.006-.037.013-.056.013h-.154Z" />
+        </svg>
+    );
+}
+
+function NvidiaMark({ className, size = 15 }) {
+    return (
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+            <path d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z" />
+        </svg>
+    );
+}
+
+// Official two-tone vLLM mark from the vLLM media kit (vLLM-Logo.svg):
+// yellow left triangle, blue right slanted shape.
+function VllmMark({ className }) {
+    return (
+        <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+            <path d="M9.83 24V5.142H.4Z" fill="var(--brand-vllm-yellow)" />
+            <path d="m23.6 0-8.721 4.59L9.829 24h7.41z" fill="var(--brand-vllm-blue)" />
+        </svg>
+    );
+}
+
+// Official SGLang icon from assets/logo_square.svg in
+// https://github.com/sgl-project/sglang: two connected nodes and a code tile.
+// The embedded raster glyph inside the tile is redrawn as vector strokes so
+// the mark stays monochrome via currentColor.
+function SglangMark({ className }) {
+    return (
+        <svg viewBox="0 0 555.625 638.625" fill="none" stroke="currentColor" className={className} aria-hidden="true">
+            <g transform="translate(-763.1875 -908.1875)" strokeWidth="20.625">
+                <path d="M1226.19 1083.5C1226.19 1171.04 1122.85 1258.59 1019.5 1258.59" />
+                <path d="M938.5 1204.5C1005.83 1204.5 1073.15 1305.05 1073.15 1405.6" />
+                <path d="M773.5 1204C773.5 1158.44 810.436 1121.5 856 1121.5 901.563 1121.5 938.5 1158.44 938.5 1204 938.5 1249.56 901.563 1286.5 856 1286.5 810.436 1286.5 773.5 1249.56 773.5 1204Z" />
+                <path d="M1143.5 1001C1143.5 955.437 1180.44 918.5 1226 918.5 1271.56 918.5 1308.5 955.437 1308.5 1001 1308.5 1046.56 1271.56 1083.5 1226 1083.5 1180.44 1083.5 1143.5 1046.56 1143.5 1001Z" />
+                <path d="M980.5 1427.33C980.5 1415.28 990.275 1405.5 1002.33 1405.5L1143.67 1405.5C1155.72 1405.5 1165.5 1415.28 1165.5 1427.33L1165.5 1514.67C1165.5 1526.72 1155.72 1536.5 1143.67 1536.5L1002.33 1536.5C990.275 1536.5 980.5 1526.72 980.5 1514.67Z" />
+            </g>
+            <g strokeWidth="12" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M280 532 262 563 280 594" />
+                <path d="M325 527 295 599" />
+                <path d="M340 532 358 563 340 594" />
+            </g>
+        </svg>
+    );
+}
+
+// vLLM-omni's official logo is the vLLM base mark plus an OMNI wordmark
+// (vllm_omni/entrypoints/cli/logo.py), so it shares VllmMark.
+const MODEL_SERVER_ICONS = {
+    vllm: VllmMark,
+    'vllm-omni': VllmMark,
+    sglang: SglangMark,
+};
+
+const MODEL_SERVER_ICON_CLASS = {
+    sglang: 'text-[var(--brand-sglang)]',
+};
+
+const ACCELERATOR_VENDOR_ICONS = {
+    intel: IntelMark,
+    nvidia: NvidiaMark,
+};
+
+const ACCELERATOR_VENDOR_ICON_CLASS = {
+    intel: 'text-[var(--brand-intel)]',
+    nvidia: 'text-[var(--brand-nvidia)]',
+};
+
+const ONBOARD_PROVIDER_ICONS = {
+    kubernetes: KubernetesMark,
+    openshift: OpenShiftMark,
+};
+
+const GATEWAY_PROVIDER_ICONS = {
+    istio: IstioMark,
+    'envoy-ai-gateway': EnvoyAiGatewayMark,
+    agentgateway: AgentgatewayMark,
+    gke: GkeGatewayMark,
+};
+
+const GATEWAY_PROVIDER_ICON_CLASS = {
+    istio: 'text-[var(--brand-istio)]',
+};
 
 function isPermissionError(error) {
     return error?.status === 403
@@ -235,8 +416,40 @@ function isPermissionError(error) {
         || error?.code === 'operation_blocked';
 }
 
-const ACCESS_MODE_LABEL = { dra: 'DRA (Dynamic Resource Allocation)', plugin: 'Device plugin' };
+const ACCESS_MODE_LABEL = { dra: 'DRA', plugin: 'Device plugin' };
 const ACCESS_MODE_SHORT = { dra: 'DRA', plugin: 'Device plugin' };
+const ACCELERATOR_MODE_HELP = {
+    intel: {
+        dra: {
+            text: 'Kubernetes Dynamic Resource Allocation via Intel Resource Drivers for Kubernetes.',
+            url: 'https://github.com/intel/intel-resource-drivers-for-kubernetes',
+        },
+        plugin: {
+            text: 'Kubernetes device plugin for Intel GPUs (intel-device-plugins-for-kubernetes).',
+            url: 'https://github.com/intel/intel-device-plugins-for-kubernetes',
+        },
+    },
+    nvidia: {
+        dra: {
+            text: 'Kubernetes Dynamic Resource Allocation via NVIDIA k8s-dra-driver-gpu.',
+            url: 'https://github.com/NVIDIA/k8s-dra-driver-gpu',
+        },
+        plugin: {
+            text: 'Kubernetes device plugin for NVIDIA GPUs (k8s-device-plugin).',
+            url: 'https://github.com/NVIDIA/k8s-device-plugin',
+        },
+    },
+};
+const ACCELERATOR_MODE_HELP_DEFAULT = {
+    dra: {
+        text: 'Kubernetes Dynamic Resource Allocation.',
+        url: 'https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/',
+    },
+    plugin: {
+        text: 'Kubernetes device plugin API.',
+        url: 'https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/',
+    },
+};
 const GATEWAY_PROVIDER_LABEL = {
     istio: 'Istio',
     gke: 'GKE Gateway',
@@ -245,16 +458,32 @@ const GATEWAY_PROVIDER_LABEL = {
 };
 const STORAGE_KIND_LABEL = { 'local-disk': 'hostPath', nfs: 'NFS' };
 
-function ReviewRow({ label, children, mono = false }) {
+function ReviewRow({ icon: Icon, label, children }) {
     return (
-        <div className="grid grid-cols-[8.5rem_minmax(0,1fr)] items-baseline gap-3 py-2">
-            <dt className="text-[11px] font-medium text-theme-muted">{label}</dt>
-            <dd className={cn(
-                'min-w-0 break-words text-xs text-theme-text',
-                mono && 'break-all font-mono text-[11px] text-theme-muted',
-            )}>
-                {children}
-            </dd>
+        <div className="grid grid-cols-1 gap-1.5 py-3 first:pt-0 last:pb-0 sm:grid-cols-[10rem_minmax(0,1fr)] sm:gap-4">
+            <dt className="flex items-center gap-2 text-[11px] font-medium text-theme-muted sm:pt-0.5">
+                {Icon && <Icon size={13} aria-hidden="true" className="shrink-0 text-theme-muted" />}
+                <span>{label}</span>
+            </dt>
+            <dd className="min-w-0 text-xs leading-relaxed text-theme-text">{children}</dd>
+        </div>
+    );
+}
+
+function ReviewFacts({ items }) {
+    return (
+        <div className="space-y-1.5">
+            {items.map((item) => (
+                <div key={item.label} className="grid grid-cols-[4.75rem_minmax(0,1fr)] items-baseline gap-2">
+                    <span className="text-[11px] text-theme-muted">{item.label}</span>
+                    <span className={cn(
+                        'min-w-0 break-words text-xs text-theme-text',
+                        item.mono && 'break-all font-mono text-[11px]',
+                    )}>
+                        {item.value}
+                    </span>
+                </div>
+            ))}
         </div>
     );
 }
@@ -265,6 +494,21 @@ function PanelHeading({ icon, children }) {
             <span className="text-sky-600 dark:text-sky-400">{icon}</span>
             {children}
         </span>
+    );
+}
+
+function SubStepNumber({ number }) {
+    return (
+        <span aria-hidden="true" className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[color-mix(in_srgb,var(--brand-accent)_45%,var(--border-color))] bg-[color-mix(in_srgb,var(--brand-accent)_8%,var(--bg-card))] text-[11px] font-semibold leading-none text-[var(--brand-accent)]">{number}</span>
+    );
+}
+
+function SubStepLegend({ number, children }) {
+    return (
+        <legend className="mb-2 flex items-center gap-2 text-base font-semibold text-theme-text">
+            <SubStepNumber number={number} />
+            {children}
+        </legend>
     );
 }
 
@@ -479,7 +723,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     }, []);
 
     const [stepIndex, setStepIndex] = useState(0);
-    const [cluster, setCluster] = useState(null); // created after Step 1
+    const [cluster, setCluster] = useState(null); // created on Step 2 (Onboard cluster)
     const [error, setError] = useState('');
     // The cluster (usually an unfinished draft) that holds this Lens namespace.
     const [namespaceConflict, setNamespaceConflict] = useState(null);
@@ -493,7 +737,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // runs the guarded operations with the same plan hash.
     const [plan, setPlan] = useState(null);
     const [planHash, setPlanHash] = useState(null);
-    const [planVersion, setPlanVersion] = useState(null);
+    const [, setPlanVersion] = useState(null);
     const [permissionReport, setPermissionReport] = useState(null);
     const [permissionBusy, setPermissionBusy] = useState(false);
     const [permissionError, setPermissionError] = useState('');
@@ -514,26 +758,45 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [handoffError, setHandoffError] = useState('');
     const [handoffWarning, setHandoffWarning] = useState('');
 
-    // Step 1: basic info
+    // Step 0: General Settings
     const [name, setName] = useState('');
     const [description, setDescription] = useState('');
+    // Active General panel tab (UI-only, not persisted).
+    const [generalTab, setGeneralTab] = useState('general');
+    const generalTabRefs = useRef({});
+    const handleGeneralTabKeyDown = (event) => {
+        const currentIndex = GENERAL_TABS.findIndex((tab) => tab.id === generalTab);
+        if (currentIndex < 0) return;
+        let nextIndex = null;
+        if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % GENERAL_TABS.length;
+        else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + GENERAL_TABS.length) % GENERAL_TABS.length;
+        else if (event.key === 'Home') nextIndex = 0;
+        else if (event.key === 'End') nextIndex = GENERAL_TABS.length - 1;
+        if (nextIndex === null) return;
+        event.preventDefault();
+        const nextTab = GENERAL_TABS[nextIndex];
+        setGeneralTab(nextTab.id);
+        generalTabRefs.current[nextTab.id]?.focus();
+    };
+    // Step 2: onboard cluster
+    const [onboardProvider, setOnboardProvider] = useState(DEFAULT_ONBOARD_PROVIDER);
     const [file, setFile] = useState(null);
     // "I have kubeconfig" (upload) vs "Bootstrap via Kubespray" -- see
     // docs/design/cluster-design.md#kubernetes-bootstrap. Bootstrapping only ever produces a
     // kubeconfig string that gets wrapped into a synthetic File below, so
-    // every other Step 1 field/validation/submit path stays untouched.
+    // every other Step 2 field/validation/submit path stays untouched.
     const [kubeconfigSource, setKubeconfigSource] = useState('upload'); // 'upload' | 'bootstrap'
     // Remount the native file input when a failed draft is discarded so the
     // same file can be selected again (a value-less input keeps the old file).
     const [kubeconfigInputKey, setKubeconfigInputKey] = useState(0);
 
-    // Step 2: proxy
+    // Proxy settings (cluster-level, not part of the plan) live in General Settings → Proxy.
     const [proxyMode, setProxyMode] = useState('auto');
     const [httpProxy, setHttpProxy] = useState('');
     const [httpsProxy, setHttpsProxy] = useState('');
     const [noProxy, setNoProxy] = useState('');
 
-    // Step 4: the llm-d component versions are fixed by the Lens stack profile
+    // Step 5: the llm-d component versions are fixed by the Lens stack profile
     // (GET /api/v1/versions) and shown read-only; they are never user choices.
     const [stackVersions, setStackVersions] = useState(null);
     // Version values written into the plan. They default from the read stack
@@ -544,6 +807,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [lwsVersion, setLwsVersion] = useState('');
     // Optional cluster-wide vLLM runtime image override (empty = hardware profile default).
     const [vllmImage, setVllmImage] = useState('');
+    // UI-only inline editor state for the cluster vLLM runtime image row.
+    const [vllmImageEditing, setVllmImageEditing] = useState(false);
+    // UI-only model-server selection. Only vLLM is enabled today and the
+    // provisioning plan has no model-server field (StackPlan carries vllmImage
+    // only), so selection never changes the saved plan.
+    const [modelServer, setModelServer] = useState(DEFAULT_MODEL_SERVER);
     // Shared llm-d Gateway provider installed once at cluster creation (the
     // model service then publishes HTTPRoute/IPP against it).
     const [gatewayProvider, setGatewayProvider] = useState('istio');
@@ -566,6 +835,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // Lens derive one from the cluster.
     const [gatewayPublicUrl, setGatewayPublicUrl] = useState('');
     const [gatewayAuthzHost, setGatewayAuthzHost] = useState('');
+    // UI-only disclosure for the Gateway step's "Customize gateway" sub-step.
+    // Not persisted; the wizard stays mounted across step changes so Back/Next
+    // keeps the user's choice. A fresh wizard mount starts collapsed.
+    const [gatewayCustomizeOpen, setGatewayCustomizeOpen] = useState(false);
     // Image pre-pull is on for new clusters with accelerators; a reused
     // namespace overrides this from its detected DaemonSet.
     const [imagePrepullEnabled, setImagePrepullEnabled] = useState(undefined);
@@ -606,9 +879,15 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // vendor -> model-server image (repository and version). Owned by the
     // hardware profile, not the pinned stack, so it is read from capabilities.
     const [modelServerImages, setModelServerImages] = useState({});
-    // Multi-select: vendor id -> selected driver access modes. Candidates are
-    // the device-plugin-supported hardware profiles, not cluster discovery.
-    const [selectedAccelerators, setSelectedAccelerators] = useState({});
+    // Multi-vendor: vendor id -> single selected driver access mode. Candidates
+    // are the device-plugin-supported hardware profiles, not cluster discovery.
+    // A fresh wizard preselects the first enabled accelerator and its first mode.
+    const [selectedAccelerators, setSelectedAccelerators] = useState(
+        () => defaultSelectedAccelerators(ACCELERATOR_VENDORS, accessModesForVendor),
+    );
+    // The profile-derived default only applies until the operator, a resumed
+    // plan or reuse defaults choose the selection explicitly.
+    const acceleratorSelectionTouchedRef = useRef(false);
 
     // Accelerator candidates come from the registered hardware profiles (the
     // device-plugin-supported set); the static list is the fallback. The same
@@ -618,7 +897,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         getHardwareProfiles({ signal: controller.signal })
             .then((payload) => {
                 if (controller.signal.aborted) return;
-                setAcceleratorVendors(acceleratorVendorsFromProfiles(payload?.profiles, ACCELERATOR_VENDORS));
+                const vendors = acceleratorVendorsFromProfiles(payload?.profiles, ACCELERATOR_VENDORS);
+                setAcceleratorVendors(vendors);
+                if (!acceleratorSelectionTouchedRef.current) {
+                    setSelectedAccelerators(defaultSelectedAccelerators(vendors, accessModesForVendor));
+                }
                 const images = {};
                 for (const profile of payload?.profiles || []) {
                     const vendor = String(profile?.vendor || profile?.id || '').toLowerCase();
@@ -649,7 +932,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
 
     // Refresh the pinned cluster prerequisites when the stack step opens.
     useEffect(() => {
-        if (stepIndex !== 4 || !cluster) return undefined;
+        if (stepIndex !== VERSIONS_STEP_INDEX || !cluster) return undefined;
         const controller = new AbortController();
         loadClusterCrds(cluster.id)
             .then((payload) => {
@@ -717,8 +1000,15 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [storageAdoptSourceOrigin, setStorageAdoptSourceOrigin] = useState('');
     const [storageAdoptSourceVerified, setStorageAdoptSourceVerified] = useState(false);
     const [storageNodes, setStorageNodes] = useState([]);
-    // Namespace-reuse inspection (plan-agnostic discovery after Basic Info).
+    // Namespace-reuse inspection (plan-agnostic discovery after General Settings).
     const [reuseInspection, setReuseInspection] = useState(null);
+    // Fallback component-detection rows for the llm-d stack table when the
+    // namespace reuse inspection has no per-component entries (for example GKE).
+    const [stackComponentReport, setStackComponentReport] = useState(null);
+    // Last successfully inspected cluster + trimmed Lens namespace. Back -> Next
+    // with the same pair must not re-apply reuse defaults over later edits or
+    // an explicit "Change" opt-out.
+    const reuseInspectionKeyRef = useRef(null);
     const [hfTokenExternalReuse, setHfTokenExternalReuse] = useState(false);
     // Proven reusable items; each non-null entry replaces its inputs with a
     // compact read-only summary.
@@ -726,6 +1016,25 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // Backend inspection notes about the Gateway (unknown controller, several
     // candidates, unreadable list). Shown only when the inputs are visible.
     const gatewayWarnings = (reuseInspection?.warnings || []).filter((warning) => /gateway/i.test(warning));
+
+    useEffect(() => {
+        setStackComponentReport(null);
+    }, [cluster?.id, cluster?.lensNamespace]);
+
+    // Fill missing stack row states from component detection when the reuse
+    // inspection did not return any components.
+    useEffect(() => {
+        if (stepIndex !== VERSIONS_STEP_INDEX || !cluster?.id) return undefined;
+        if ((reuseInspection?.components || []).length > 0) return undefined;
+        setStackComponentReport(null);
+        const controller = new AbortController();
+        componentDetection(cluster.id, { signal: controller.signal })
+            .then((report) => {
+                if (!controller.signal.aborted) setStackComponentReport(report?.components || []);
+            })
+            .catch(() => {});
+        return () => controller.abort();
+    }, [stepIndex, cluster?.id, cluster?.lensNamespace, reuseInspection]);
 
     // Step 9: execution progress
     const [finishing, setFinishing] = useState(false);
@@ -809,7 +1118,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     }, [stepIndex, cluster?.id, planHash]);
 
     useEffect(() => {
-        if (stepIndex !== 6 || !cluster || storageKind !== 'local-disk') return undefined;
+        if (stepIndex !== STORAGE_STEP_INDEX || !cluster || storageKind !== 'local-disk') return undefined;
         const controller = new AbortController();
         (async () => {
             try {
@@ -852,6 +1161,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const hfSecretNamespace = hfTokenExternal
         ? (secretNamespace || lensNamespace)
         : lensNamespace;
+    const hfSecretSummary = reuse.hfSecret || (
+        hfTokenExternal && secretName.trim() && hfSecretNamespace.trim()
+            ? { name: secretName.trim(), namespace: hfSecretNamespace.trim() }
+            : null
+    );
     // The namespace is fixed once the cluster is finalized or its plan started
     // executing; only a pristine draft may still change it.
     const lensNamespaceImmutable = Boolean(
@@ -875,6 +1189,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         clusterId: cluster?.id,
         kubeconfigNamespace,
         name,
+        onboardProvider,
         file,
         proxyMode,
         httpProxy,
@@ -894,6 +1209,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         inotifyMaxUserInstances,
         acceleratorVendors,
         selectedAccelerators,
+        acceleratorsReused: Boolean(reuse.accelerators),
         routerVersion: routerVersion || stackVersions?.llm_d_router || '',
         gieVersion: gieVersion || stackVersions?.k8s_gateway_api_inference_extension || '',
         ippVersion: ippVersion || stackVersions?.llm_d_inference_payload_processor || '',
@@ -940,6 +1256,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         permissionsFresh: !permissionReport?.planHash || permissionReport.planHash === planHash,
     };
     const canGoNext = wizardStepCanAdvance(WIZARD_STEP_IDS[stepIndex], wizardState);
+    const gatewayAuthzRequired = !(reuse.gateway || reuse.authz) && gatewayNamespaceMode !== 'existing' && gatewayProvider !== 'gke';
+    const proxyTabInvalid = !proxyStepValid(wizardState);
     const componentDetectionBlocked = (componentReport?.components || []).some(
         (component) => component.action === 'error',
     );
@@ -993,7 +1311,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (fields.gatewayPublicUrl !== undefined) setGatewayPublicUrl(fields.gatewayPublicUrl || '');
         if (fields.gatewayAuthzHost !== undefined) setGatewayAuthzHost(fields.gatewayAuthzHost || '');
         if (fields.inotifyMaxUserInstances !== undefined) setInotifyMaxUserInstances(fields.inotifyMaxUserInstances);
-        if (fields.selectedAccelerators !== undefined) setSelectedAccelerators(fields.selectedAccelerators);
+        if (fields.selectedAccelerators !== undefined) {
+            acceleratorSelectionTouchedRef.current = true;
+            setSelectedAccelerators(fields.selectedAccelerators);
+        }
         if (fields.routerVersion !== undefined) setRouterVersion(fields.routerVersion || '');
         if (fields.gieVersion !== undefined) setGieVersion(fields.gieVersion || '');
         if (fields.ippVersion !== undefined) setIppVersion(fields.ippVersion || '');
@@ -1062,36 +1383,54 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // after a namespace change (or an explicit opt-out) the wizard must not
     // carry it into the next plan.
     const resetReuseState = useCallback(() => {
-        applyWizardFields(reuseResetFields({ lensHosts }));
+        // Clearing reuse evidence must not leave the Accelerator step with no
+        // selection; restore the same fresh-wizard default (first enabled
+        // vendor and its first access mode).
+        applyWizardFields({
+            ...reuseResetFields({ lensHosts }),
+            selectedAccelerators: defaultSelectedAccelerators(acceleratorVendors, accessModesForVendor),
+        });
         setImagePrepullEnabled(undefined);
         setReuseInspection(null);
-    }, [applyWizardFields, lensHosts]);
+    }, [acceleratorVendors, applyWizardFields, lensHosts]);
 
     // Discover what a Lens namespace already contains and apply reuse defaults.
-    // Only proven values are set; a "Change" action clears them again.
+    // Only proven values are set; a "Change" action clears them again. The
+    // inspection is skipped for the cluster + namespace pair already inspected
+    // so Back -> Next keeps later-step edits and the operator's opt-out.
+    // Returns the applied fields so the caller can persist the post-inspection
+    // plan before React re-renders with those state updates.
     const runReuseInspection = useCallback(
         async (clusterId, namespace) => {
             const target = String(namespace || '').trim();
             if (!clusterId || !target) {
+                reuseInspectionKeyRef.current = null;
                 if (shouldResetReuseForInspection(reuseInspection, null)) resetReuseState();
                 else setReuseInspection(null);
-                return null;
+                return { inspection: null, appliedFields: null };
+            }
+            const key = reuseInspectionKey(clusterId, target);
+            if (reuseInspectionKeyRef.current === key) {
+                return { inspection: null, appliedFields: null, skipped: true };
             }
             try {
                 const inspection = await inspectLensNamespace(clusterId, target);
+                reuseInspectionKeyRef.current = key;
                 if (inspection?.exists) {
+                    const appliedFields = applyReuseDefaults({ lensNamespace: target }, inspection);
                     setReuseInspection(inspection);
-                    applyWizardFields(applyReuseDefaults({ lensNamespace: target }, inspection));
+                    applyWizardFields(appliedFields);
+                    return { inspection, appliedFields };
                 } else if (shouldResetReuseForInspection(reuseInspection, inspection)) {
                     resetReuseState();
                 } else {
                     // A namespace that never proved reuse must keep the operator's inputs.
                     setReuseInspection(inspection);
                 }
-                return inspection;
+                return { inspection, appliedFields: null };
             } catch {
                 setReuseInspection(null);
-                return null;
+                return { inspection: null, appliedFields: null };
             }
         },
         [applyWizardFields, resetReuseState, reuseInspection],
@@ -1231,7 +1570,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         setResumeBusy(true);
         setResumeError('');
         getCluster(draftId, { signal: controller.signal })
-            .then((detail) => {
+            .then(async (detail) => {
                 if (!isCurrent()) return;
                 const resumedCluster = detail?.cluster || null;
                 if (!resumedCluster?.id) {
@@ -1246,12 +1585,14 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 applyWizardFields(resumedFields);
                 // The draft record is authoritative for the user-chosen namespace;
                 // a plan may be missing (early draft) or predate the field.
-                setLensNamespace(resolveLensNamespace({ cluster: resumedCluster, plan: detail?.plan }));
+                const resumedLensNamespace = resolveLensNamespace({ cluster: resumedCluster, plan: detail?.plan });
+                setLensNamespace(resumedLensNamespace);
                 setLensNamespaceTouched(true);
                 if (resumedFields.vllmImage === undefined && resumedCluster.vllmImage) {
                     setVllmImage(resumedCluster.vllmImage);
                 }
-                setHfTokenSaved(Boolean(detail?.draftHfTokenSaved));
+                const draftHfTokenSaved = Boolean(detail?.draftHfTokenSaved);
+                setHfTokenSaved(draftHfTokenSaved);
                 setHfToken('');
                 setInlineToken('');
                 setInlineTokenError('');
@@ -1279,7 +1620,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     : loadExecutionToken(resumedCluster.id);
                 setExecutionToken(resumedToken);
                 const resumeStep = resumeStepForPlan(detail?.plan, {
-                    hasCluster: true,
                     finished: resumedFinished,
                     lastStep: loadResumeStep(),
                 });
@@ -1287,6 +1627,34 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 setStepIndex(resumeIndex >= 0 ? resumeIndex : 0);
                 saveResumeDraftId(resumedCluster.id);
                 saveResumeStep(resumeStep);
+                if (
+                    detail?.plan
+                    && resumedCluster.draft !== false
+                    && resumedStorageUnconfigured(resumedFields)
+                    && resumedLensNamespace
+                ) {
+                    try {
+                        const inspection = await inspectLensNamespace(resumedCluster.id, resumedLensNamespace, {
+                            signal: controller.signal,
+                        });
+                        if (!isCurrent()) return;
+                        const storageFields = missingStorageReuseFields(resumedFields, inspection, {
+                            lensNamespace: resumedLensNamespace,
+                        });
+                        const hfFields = missingHfSecretReuseFields(resumedFields, inspection, {
+                            lensNamespace: resumedLensNamespace,
+                            draftHfTokenSaved,
+                        });
+                        const resumedReuseFields = { ...storageFields, ...hfFields };
+                        if (Object.keys(resumedReuseFields).length) {
+                            applyWizardFields(resumedReuseFields);
+                            reuseInspectionKeyRef.current = reuseInspectionKey(resumedCluster.id, resumedLensNamespace);
+                        }
+                    } catch {
+                        // Best-effort backfill; keep the resumed plan fields.
+                        if (!isCurrent()) return;
+                    }
+                }
                 loadClusterKubernetesVersion(resumedCluster.id)
                     .then((check) => {
                         if (!isCurrent()) return;
@@ -1743,11 +2111,14 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         return runPermissionCheck({ forceVerify: true });
     };
 
-    // Save the current plan. A failed save keeps the wizard on the current
-    // step; a successful save stores the new hashes and invalidates the report.
-    const savePlan = async () => {
-        const nextPlan = planFromWizardState(wizardState);
-        const response = await putPlan(cluster.id, nextPlan, { ifMatch: planHash || undefined });
+    // Save the current plan, optionally using wizard state that includes fields
+    // applied asynchronously (e.g. namespace reuse defaults before the next
+    // render). A failed save keeps the wizard on the current step; a successful
+    // save stores the new hashes and invalidates the report.
+    const savePlan = async (stateOverride = null, targetClusterId = cluster?.id) => {
+        if (!targetClusterId) throw new Error('Cluster is not available yet');
+        const nextPlan = planFromWizardState(stateOverride || wizardState);
+        const response = await putPlan(targetClusterId, nextPlan, { ifMatch: planHash || undefined });
         const savedPlan = response.plan || nextPlan;
         setPlan(savedPlan);
         if (savedPlan.lensNamespace || savedPlan.lens_namespace) {
@@ -1803,7 +2174,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             setOperationLedger({});
             setExecutionFailedKey(null);
             setFinishStatus([]);
-            clearExecutionToken(cluster.id);
+            clearExecutionToken(targetClusterId);
         }
         return response;
     };
@@ -1845,8 +2216,13 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         setCluster(null);
         setK8sCheck(null);
         setFile(null);
-        setLensNamespace('');
-        setLensNamespaceTouched(false);
+        const namespaceState = namespaceStateAfterDraftDiscard({
+            lensNamespace,
+            lensNamespaceTouched,
+            draftId,
+        });
+        setLensNamespace(namespaceState.lensNamespace);
+        setLensNamespaceTouched(namespaceState.lensNamespaceTouched);
         setServerLensNamespaceImmutable(false);
         setSecretNamespace('llm-d-bench-storage');
         setSecretNamespaceMode('');
@@ -1865,10 +2241,28 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         setKubeconfigInputKey((current) => current + 1);
     };
 
+    const reportPlanSaveError = (nextError) => {
+        if (nextError?.code === 'execution_in_progress') {
+            setExecutionBlocked(true);
+            setError('Another execution run is active for this cluster, so the plan cannot be changed. Wait for it to finish or cancel it.');
+        } else if (nextError?.code === 'lens_namespace_in_use' && nextError.body?.clusterId) {
+            setNamespaceConflict({
+                clusterId: nextError.body.clusterId,
+                clusterName: nextError.body.clusterName || nextError.body.clusterId,
+                draft: Boolean(nextError.body.draft),
+                createdAt: nextError.body.createdAt || null,
+            });
+            setError(errorMessage(nextError, 'Lens namespace already in use'));
+        } else {
+            setNamespaceConflict(null);
+            setError(errorMessage(nextError, 'Could not save the plan'));
+        }
+    };
+
     const goNext = async () => {
         setError('');
         if (busy) return;
-        if (stepIndex === 0) {
+        if (stepIndex === BASICS_STEP_INDEX) {
             if (!canGoNext) return;
             // A resumed draft already exists; do not create a second one.
             if (cluster) {
@@ -1879,56 +2273,107 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     setError('The Lens namespace is fixed once the cluster is finalized or its plan starts executing.');
                     return;
                 }
-                if (namespaceChanged && nextLensNamespace) {
+                const nextName = name.trim();
+                const nextDescription = description.trim();
+                const nameChanged = nextName !== (cluster.name || '').trim();
+                const descriptionChanged = nextDescription !== (cluster.description || '').trim();
+                const namespacePatch = namespaceChanged && Boolean(nextLensNamespace);
+                const proxyPayload = proxyPayloadFromState({ proxyMode, httpProxy, httpsProxy, noProxy });
+                const proxyChanged = proxySettingsChanged(cluster, proxyPayload);
+                const patchBody = {};
+                if (nameChanged) patchBody.name = nextName;
+                if (descriptionChanged) patchBody.description = nextDescription;
+                if (namespacePatch) patchBody.lensNamespace = nextLensNamespace;
+                if (proxyChanged) patchBody.proxy = proxyPayload;
+                if (Object.keys(patchBody).length) {
                     setBusy(true);
                     try {
                         const patched = await request(`/api/cluster/clusters/${encodeURIComponent(cluster.id)}`, {
                             method: 'PATCH',
-                            body: JSON.stringify({ lensNamespace: nextLensNamespace }),
+                            body: JSON.stringify(patchBody),
                         });
                         if (patched.cluster) {
                             setCluster(patched.cluster);
-                            setLensNamespace(patched.cluster.lensNamespace || nextLensNamespace);
-                            setLensNamespaceTouched(true);
-                        }
-                        // The PATCH rewrites the stored plan namespace, so the
-                        // cached hash/report are stale. Prefer the refreshed plan
-                        // it returns; fall back to a detail read and surface a
-                        // failure instead of keeping a stale If-Match hash.
-                        if ('plan' in patched) {
-                            setPlan(patched.plan || null);
-                            setPlanHash(patched.planHash || null);
-                            setPlanVersion(patched.planVersion ?? null);
-                            setPermissionReport(null);
-                        } else {
-                            const detail = await getCluster(cluster.id).catch((error) => {
-                                setError(errorMessage(error, 'The Lens namespace changed, but the plan could not be reloaded. Retry to refresh it.'));
-                                return null;
-                            });
-                            if (!detail) {
-                                setPlan(null);
-                                setPlanHash(null);
-                                setPlanVersion(null);
-                                setPermissionReport(null);
-                                return;
+                            if (typeof patched.cluster.name === 'string') setName(patched.cluster.name);
+                            if (typeof patched.cluster.description === 'string') setDescription(patched.cluster.description);
+                            if (namespacePatch) {
+                                setLensNamespace(patched.cluster.lensNamespace || nextLensNamespace);
+                                setLensNamespaceTouched(true);
                             }
-                            setPlan(detail.plan || null);
-                            setPlanHash(detail.planHash || null);
-                            setPlanVersion(detail.planVersion ?? null);
-                            setPermissionReport(null);
+                            if (patched.cluster.proxy) {
+                                const proxyFields = proxyFieldsFromCluster(patched.cluster);
+                                setProxyMode(proxyFields.proxyMode);
+                                setHttpProxy(proxyFields.httpProxy);
+                                setHttpsProxy(proxyFields.httpsProxy);
+                                setNoProxy(proxyFields.noProxy);
+                            }
+                        }
+                        if (namespacePatch) {
+                            // The PATCH rewrites the stored plan namespace, so the
+                            // cached hash/report are stale. Prefer the refreshed plan
+                            // it returns; fall back to a detail read and surface a
+                            // failure instead of keeping a stale If-Match hash.
+                            if ('plan' in patched) {
+                                setPlan(patched.plan || null);
+                                setPlanHash(patched.planHash || null);
+                                setPlanVersion(patched.planVersion ?? null);
+                                setPermissionReport(null);
+                            } else {
+                                const detail = await getCluster(cluster.id).catch((error) => {
+                                    setError(errorMessage(error, 'The Lens namespace changed, but the plan could not be reloaded. Retry to refresh it.'));
+                                    return null;
+                                });
+                                if (!detail) {
+                                    setPlan(null);
+                                    setPlanHash(null);
+                                    setPlanVersion(null);
+                                    setPermissionReport(null);
+                                    return;
+                                }
+                                setPlan(detail.plan || null);
+                                setPlanHash(detail.planHash || null);
+                                setPlanVersion(detail.planVersion ?? null);
+                                setPermissionReport(null);
+                            }
                         }
                     } catch (nextError) {
-                        setError(errorMessage(nextError, 'Could not change the Lens namespace'));
+                        setError(errorMessage(nextError, namespacePatch ? 'Could not change the Lens namespace' : 'Could not update the cluster settings'));
                         return;
                     } finally {
                         setBusy(false);
                     }
                 }
                 // Reuse evidence belongs to the namespace it was read from.
-                if (namespaceChanged) resetReuseState();
-                await runReuseInspection(cluster.id, lensNamespace.trim());
-                setStepIndex(1);
-                saveResumeStep(WIZARD_STEP_IDS[1]);
+                if (namespaceChanged) {
+                    resetReuseState();
+                    reuseInspectionKeyRef.current = null;
+                }
+                setStepIndex(ONBOARD_STEP_INDEX);
+                saveResumeStep(WIZARD_STEP_IDS[ONBOARD_STEP_INDEX]);
+                return;
+            }
+            setStepIndex(ONBOARD_STEP_INDEX);
+            return;
+        }
+        if (stepIndex === ONBOARD_STEP_INDEX) {
+            if (!canGoNext) return;
+            if (cluster) {
+                setBusy(true);
+                try {
+                    const reuseResult = await runReuseInspection(cluster.id, lensNamespace.trim());
+                    const stateForPlan = reuseResult?.appliedFields
+                        ? { ...wizardState, ...reuseResult.appliedFields }
+                        : wizardState;
+                    // Persist the initial plan before Gateway so a draft parked
+                    // there survives refresh/close and restores reuse defaults.
+                    await savePlan(stateForPlan);
+                    setStepIndex(GATEWAY_STEP_INDEX);
+                    saveResumeStep(WIZARD_STEP_IDS[GATEWAY_STEP_INDEX]);
+                } catch (nextError) {
+                    reportPlanSaveError(nextError);
+                } finally {
+                    setBusy(false);
+                }
                 return;
             }
             setBusy(true);
@@ -1937,6 +2382,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 const body = new FormData();
                 body.append('name', name.trim());
                 body.append('description', description.trim());
+                body.append('proxy', JSON.stringify(proxyPayloadFromState({ proxyMode, httpProxy, httpsProxy, noProxy })));
                 body.append('file', file);
                 if (lensNamespace.trim()) {
                     body.append('lensNamespace', lensNamespace.trim());
@@ -1962,9 +2408,24 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     return;
                 }
                 setK8sWarning(check?.reason === 'forbidden' ? versionCheckMessage(check) : '');
-                await runReuseInspection(created.id, created.lensNamespace || lensNamespace.trim());
-                setStepIndex(1);
-                saveResumeStep(WIZARD_STEP_IDS[1]);
+                try {
+                    const reuseResult = await runReuseInspection(created.id, created.lensNamespace || lensNamespace.trim());
+                    const stateForPlan = {
+                        ...wizardState,
+                        ...(reuseResult?.appliedFields || {}),
+                        clusterId: created.id,
+                        kubeconfigNamespace: created.kubeconfigNamespace
+                            || check?.kubeconfig_namespace
+                            || wizardState.kubeconfigNamespace,
+                        lensNamespace: created.lensNamespace || lensNamespace.trim(),
+                    };
+                    await savePlan(stateForPlan, created.id);
+                    setStepIndex(GATEWAY_STEP_INDEX);
+                    saveResumeStep(WIZARD_STEP_IDS[GATEWAY_STEP_INDEX]);
+                } catch (planError) {
+                    reportPlanSaveError(planError);
+                    return;
+                }
             } catch (nextError) {
                 if (created?.id) await discardUnusableDraft(created.id);
                 setK8sWarning('');
@@ -1985,24 +2446,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             }
             return;
         }
-        if (stepIndex >= 1 && stepIndex <= 6) {
+        if (stepIndex >= GATEWAY_STEP_INDEX && stepIndex <= STORAGE_STEP_INDEX) {
             if (!canGoNext) return;
             setBusy(true);
             try {
-                if (stepIndex === 1) {
-                    // Proxy is not part of the plan; save it through PATCH.
-                    const payload = await request(`/api/cluster/clusters/${encodeURIComponent(cluster.id)}`, {
-                        method: 'PATCH',
-                        body: JSON.stringify({
-                            proxy:
-                                proxyMode === 'custom'
-                                    ? { mode: 'custom', httpProxy: httpProxy.trim() || null, httpsProxy: httpsProxy.trim() || null, noProxy: noProxy.trim() || null }
-                                    : { mode: 'auto' },
-                        }),
-                    });
-                    setCluster(payload.cluster);
-                }
-                if (stepIndex === 4) {
+                if (stepIndex === VERSIONS_STEP_INDEX) {
                     // Lens-local source download; the CRD/prepull/LWS cluster
                     // operations moved to Execute.
                     setVersionsDownloading(true);
@@ -2010,7 +2458,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     const nextCluster = await downloadClusterSoftware(cluster, { onUpdate: setVersionsDownloadStatus });
                     setCluster(nextCluster);
                 }
-                if (stepIndex === 5) {
+                if (stepIndex === STORAGE_STEP_INDEX) {
                     const trimmedToken = hfToken.trim();
                     if (trimmedToken) {
                         await saveDraftHfToken(cluster.id, trimmedToken, { executionToken });
@@ -2021,7 +2469,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     }
                 }
                 await savePlan();
-                if (stepIndex === 6) {
+                if (stepIndex === STORAGE_STEP_INDEX) {
                     setStepIndex(REVIEW_STEP_INDEX);
                     saveResumeStep(WIZARD_STEP_IDS[REVIEW_STEP_INDEX]);
                 } else {
@@ -2029,21 +2477,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     saveResumeStep(WIZARD_STEP_IDS[stepIndex + 1]);
                 }
             } catch (nextError) {
-                if (nextError?.code === 'execution_in_progress') {
-                    setExecutionBlocked(true);
-                    setError('Another execution run is active for this cluster, so the plan cannot be changed. Wait for it to finish or cancel it.');
-                } else if (nextError?.code === 'lens_namespace_in_use' && nextError.body?.clusterId) {
-                    setNamespaceConflict({
-                        clusterId: nextError.body.clusterId,
-                        clusterName: nextError.body.clusterName || nextError.body.clusterId,
-                        draft: Boolean(nextError.body.draft),
-                        createdAt: nextError.body.createdAt || null,
-                    });
-                    setError(errorMessage(nextError, 'Lens namespace already in use'));
-                } else {
-                    setNamespaceConflict(null);
-                    setError(errorMessage(nextError, 'Could not save the plan'));
-                }
+                reportPlanSaveError(nextError);
             } finally {
                 setVersionsDownloading(false);
                 setBusy(false);
@@ -2665,7 +3099,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
 
     if (dbStatus === null) {
         return (
-            <Modal isOpen onClose={onClose} title="Add a Kubernetes cluster" size="lg">
+            <Modal isOpen onClose={onClose} title="Add a llm-d cluster" variant="full">
                 <div className="flex flex-col items-center gap-3 py-10 text-sm text-theme-muted">
                     {dbStatusError ? (
                         <div role="alert" className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
@@ -2688,7 +3122,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         // this wizard, so reaching this should only ever happen if the installer
         // was skipped or the bootstrap file was manually removed.
         return (
-            <Modal isOpen onClose={onClose} title="Add a Kubernetes cluster" size="lg">
+            <Modal isOpen onClose={onClose} title="Add a llm-d cluster" variant="full">
                 <div role="alert" className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                     Prism's database is not configured yet. Re-run the Lens installer to set it up, then reopen this wizard.
@@ -2701,10 +3135,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         <Modal
             isOpen
             onClose={finishing ? undefined : handleClose}
-            title="Add a Kubernetes cluster"
-            subtitle={`Step ${stepIndex + 1} of ${STEPS.length} · ${STEPS[stepIndex].label}`}
-            size="xl"
-            variant="drawer"
+            title="Add a llm-d cluster"
+            variant="full"
             closeOnEscape={!finishing}
             footer={
                 <>
@@ -2723,7 +3155,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         <Button variant="outline" onClick={goBack} disabled={busy || finishing || executionBlocked || Boolean(discardResult)}>Back</Button>
                     )}
                     {stepIndex === REVIEW_STEP_INDEX && !finishing && (
-                        <Button variant="outline" onClick={() => { setError(''); setStepIndex(6); saveResumeStep(WIZARD_STEP_IDS[6]); }} disabled={busy || executionBlocked || Boolean(discardResult)}>Back</Button>
+                        <Button variant="outline" onClick={() => { setError(''); setStepIndex(STORAGE_STEP_INDEX); saveResumeStep(WIZARD_STEP_IDS[STORAGE_STEP_INDEX]); }} disabled={busy || executionBlocked || Boolean(discardResult)}>Back</Button>
                     )}
                     {stepIndex === EXECUTE_STEP_INDEX && !finished && (
                         <Button
@@ -2736,7 +3168,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     )}
                     {stepIndex < REVIEW_STEP_INDEX && (
                         <Button variant="sky" onClick={goNext} isLoading={busy} disabled={!canGoNext || executionBlocked || Boolean(discardResult)}>
-                            {stepIndex === 6 ? 'Review' : 'Next'} <ArrowRight className="h-3.5 w-3.5" />
+                            {stepIndex === STORAGE_STEP_INDEX ? 'Review' : 'Next'} <ArrowRight className="h-3.5 w-3.5" />
                         </Button>
                     )}
                     {stepIndex === REVIEW_STEP_INDEX && !finished && (
@@ -2771,7 +3203,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 </>
             }
         >
-            <div className="mx-auto max-w-4xl space-y-6">
+            <div className="mx-auto max-w-6xl space-y-6">
                 {resumeBusy && (
                     <p className="flex items-center gap-2 text-xs text-theme-muted">
                         <Spinner size="xs" /> Resuming saved draft…
@@ -2786,16 +3218,50 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         </Button>
                     </div>
                 )}
-                <ol className="grid gap-2" style={{ gridTemplateColumns: `repeat(${STEPS.length}, minmax(0, 1fr))` }} aria-label="Cluster creation progress">
-                    {STEPS.map((step, index) => (
-                        <li key={step.id} className="min-w-0">
-                            <div className={`h-1.5 rounded-full transition-colors ${index <= stepIndex ? 'bg-sky-400' : 'bg-slate-800'}`} />
-                            <div className={`mt-2 truncate text-[10px] font-bold uppercase tracking-wider ${index === stepIndex ? 'text-sky-300' : 'text-slate-500'}`}>
-                                {index + 1}. {step.label}
-                            </div>
-                        </li>
-                    ))}
-                </ol>
+                <div className="lg:grid lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-8">
+                    <aside className="hidden rounded-2xl border border-theme-border bg-theme-card p-5 lg:sticky lg:top-0 lg:block lg:self-start">
+                        <ol className="flex flex-col" aria-label="Cluster creation progress">
+                            {STEPS.map((step, index) => {
+                                const done = index < stepIndex;
+                                const current = index === stepIndex;
+                                return (
+                                    <li
+                                        key={step.id}
+                                        aria-current={current ? 'step' : undefined}
+                                        className="flex min-h-11 items-start gap-3 last:min-h-0"
+                                    >
+                                        <span className="flex flex-col items-center self-stretch" aria-hidden="true">
+                                            <span className={cn(
+                                                'flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold tabular-nums transition-[scale,background-color,border-color,color,box-shadow] duration-300 motion-reduce:transition-none',
+                                                done && 'border-[var(--brand-accent)] bg-[color-mix(in_srgb,var(--brand-accent)_12%,var(--bg-card))] text-[color-mix(in_srgb,var(--brand-accent)_70%,var(--text-primary))] dark:border-sky-400/40 dark:bg-sky-400/15 dark:text-sky-300',
+                                                current && 'scale-110 border-[var(--brand-accent)] bg-[var(--brand-accent)] not-dark:text-white ring-4 ring-[color-mix(in_srgb,var(--brand-accent)_20%,transparent)] dark:border-sky-400 dark:bg-sky-400 dark:text-slate-950 dark:ring-sky-400/25',
+                                                !done && !current && 'border-theme-border bg-theme-bg/60 text-theme-muted dark:text-slate-400',
+                                            )}>{index + 1}</span>
+                                            {index < STEPS.length - 1 && (
+                                                <span className={cn(
+                                                    'w-0.5 flex-1 rounded-full',
+                                                    done && 'bg-[color-mix(in_srgb,var(--brand-accent)_70%,transparent)] dark:bg-sky-400/50',
+                                                    current && 'bg-linear-to-b from-[color-mix(in_srgb,var(--brand-accent)_70%,transparent)] via-[color-mix(in_srgb,var(--brand-accent)_35%,transparent)] to-theme-border dark:from-sky-400/70 dark:via-sky-400/35',
+                                                    !done && !current && 'bg-theme-border',
+                                                )} />
+                                            )}
+                                        </span>
+                                        <span className={cn(
+                                            'flex min-h-7 flex-1 items-center text-sm leading-5 transition-colors duration-300 motion-reduce:transition-none',
+                                            current ? 'font-semibold text-theme-text' : done ? 'font-medium text-theme-text' : 'text-theme-muted dark:text-slate-400',
+                                        )}>{step.label}</span>
+                                    </li>
+                                );
+                            })}
+                        </ol>
+                    </aside>
+                    <div className="min-w-0 space-y-6">
+                        <div className="space-y-1 lg:pt-[calc(1.25rem+1px)]">
+                            <h2 className="text-lg font-semibold leading-tight text-theme-text lg:leading-7">{STEPS[stepIndex].label}</h2>
+                            <p className="text-xs text-theme-muted dark:text-slate-400 lg:hidden">
+                                Step {stepIndex + 1} of {STEPS.length}
+                            </p>
+                        </div>
 
                 {error && (
                     <div role="alert" className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
@@ -2911,7 +3377,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     </div>
                 )}
 
-            {reuseInspection?.exists && stepIndex >= 1 && stepIndex <= 6 && (
+            {reuseInspection?.exists && stepIndex >= ONBOARD_STEP_INDEX && stepIndex <= STORAGE_STEP_INDEX && (
                 <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-200">
                     <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span className="min-w-0 flex-1">
@@ -2925,314 +3391,470 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 </div>
             )}
 
-            {stepIndex === 0 && (
-                <section aria-labelledby="wizard-basics-heading">
-                    <h2 id="wizard-basics-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
-                        <Server className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Basic Info
-                    </h2>
-                <div className="space-y-4">
-                    {k8sWarning && (
-                        <p role="status" className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-200">
-                            <AlertTriangle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-                            <span>{k8sWarning} The plan-scoped permission check will cover the required access.</span>
-                        </p>
-                    )}
-                    {k8sCheck && versionCheckBlocks(k8sCheck) && (
-                        <p role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
-                            {versionCheckMessage(k8sCheck)}
-                        </p>
-                    )}
-                    <div>
-                        <Label htmlFor="wizard-cluster-name">Cluster name</Label>
-                        <Input id="wizard-cluster-name" ref={firstFieldRef} value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="my-cluster" />
+            {stepIndex === BASICS_STEP_INDEX && (
+                <section aria-label="General Settings" className="space-y-4">
+                    <div
+                        role="tablist"
+                        aria-label="General settings"
+                        className="flex flex-wrap gap-1 border-b border-theme-border pb-2"
+                    >
+                        {GENERAL_TABS.map((tab) => {
+                            const selected = generalTab === tab.id;
+                            const proxyWarning = tab.id === 'proxy' && proxyTabInvalid;
+                            return (
+                                <Button
+                                    key={tab.id}
+                                    id={`wizard-general-tab-${tab.id}`}
+                                    ref={(node) => { generalTabRefs.current[tab.id] = node; }}
+                                    type="button"
+                                    role="tab"
+                                    size="sm"
+                                    variant={selected ? 'secondary' : 'ghost'}
+                                    tabIndex={selected ? 0 : -1}
+                                    aria-selected={selected}
+                                    aria-controls="wizard-general-panel"
+                                    title={proxyWarning ? 'Enter at least one proxy value or choose Auto-detect' : undefined}
+                                    onClick={() => setGeneralTab(tab.id)}
+                                    onKeyDown={handleGeneralTabKeyDown}
+                                >
+                                    {tab.label}
+                                    {proxyWarning && (
+                                        <span className="inline-flex items-center text-amber-600 dark:text-amber-300">
+                                            <AlertTriangle size={12} aria-hidden="true" />
+                                            <span className="sr-only"> (incomplete)</span>
+                                        </span>
+                                    )}
+                                </Button>
+                            );
+                        })}
                     </div>
-                    <div>
-                        <Label htmlFor="wizard-cluster-description">Description</Label>
-                        <Textarea id="wizard-cluster-description" value={description} onChange={(event) => setDescription(event.target.value)} rows={3} placeholder="Optional description" />
-                    </div>
-                    <div>
-                        <Label htmlFor="wizard-lens-namespace">Lens namespace</Label>
-                        <Input
-                            id="wizard-lens-namespace"
-                            value={lensNamespace}
-                            disabled={lensNamespaceImmutable}
-                            onChange={(event) => {
-                                setLensNamespaceTouched(true);
-                                setLensNamespace(event.target.value);
-                                setNamespaceConflict(null);
-                            }}
-                            placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
-                            error={Boolean(lensNamespace) && Boolean(lensNamespaceError)}
-                        />
-                        <FormError message={lensNamespace ? lensNamespaceError : ''} />
-                        <p className="mt-1 text-xs text-theme-muted">
-                            {lensNamespaceImmutable
-                                ? 'The Lens namespace is fixed once the cluster is finalized or its plan starts executing. Recreate the cluster to use a different namespace.'
-                                : 'Every namespaced Lens component for this cluster installs here. Existing components found elsewhere are skipped when they are healthy and the required version.'}
-                        </p>
-                    </div>
-                    <div>
-                        <Label>Kubeconfig file</Label>
-                        <div className="mb-2 flex gap-2 text-xs">
-                            <label className="flex items-center gap-1.5">
-                                <input type="radio" name="kubeconfig-source" checked={kubeconfigSource === 'upload'} onChange={() => setKubeconfigSource('upload')} />
-                                I already have a kubeconfig
-                            </label>
-                            <label className="flex items-center gap-1.5">
-                                <input type="radio" name="kubeconfig-source" checked={kubeconfigSource === 'bootstrap'} onChange={() => setKubeconfigSource('bootstrap')} />
-                                Bootstrap a new cluster via Kubespray
-                                <Badge tone="warning" size="xs">Experimental</Badge>
-                            </label>
-                        </div>
-                        {kubeconfigSource === 'bootstrap' && !file && (
-                            <BootstrapNodesPanel
-                                onKubeconfigReady={(kubeconfigText) => {
-                                    setFile(new File([kubeconfigText], 'bootstrapped-kubeconfig.yaml', { type: 'text/plain' }));
-                                    setKubeconfigSource('upload');
-                                }}
-                                onCancel={() => setKubeconfigSource('upload')}
-                            />
-                        )}
-                        {(kubeconfigSource === 'upload' || file) && (
-                            <>
-                                <div className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2">
-                                    <Upload size={15} className="shrink-0 text-slate-400 dark:text-slate-500" />
-                                    <span className="flex-1 truncate text-sm text-theme-muted">{file ? file.name : 'Choose a kubeconfig file'}</span>
-                                    <input key={kubeconfigInputKey} type="file" onChange={(event) => { setFile(event.target.files?.[0] || null); setK8sCheck(null); setK8sWarning(''); }} className="hidden" id="wizard-kubeconfig-file" />
-                                    <label htmlFor="wizard-kubeconfig-file" className="cursor-pointer rounded-md border border-emerald-500/40 px-2 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10">Browse</label>
+                    <div
+                        id="wizard-general-panel"
+                        role="tabpanel"
+                        aria-labelledby={`wizard-general-tab-${generalTab}`}
+                    >
+                        {generalTab === 'general' ? (
+                            <div className="space-y-4">
+                                <div>
+                                    <Label htmlFor="wizard-cluster-name" required>Lens cluster name</Label>
+                                    <Input id="wizard-cluster-name" ref={firstFieldRef} value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="my-cluster" aria-required="true" />
                                 </div>
-                                <p className="mt-2 flex items-start gap-1.5 text-[11px] leading-4 text-theme-muted">
-                                    <BookOpen size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                                    <span>
-                                        <a
-                                            href={KUBECONFIG_GUIDE_URL}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="font-medium text-[var(--brand-accent)] underline-offset-2 hover:underline focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--brand-accent)] dark:text-cyan-300"
-                                        >
-                                            How to create a kubeconfig for Lens?
-                                        </a>{' '}
-                                        Use an Orchestration administrator identity for the simplest setup, or the least-privilege option in the guide.
-                                    </span>
-                                </p>
-                            </>
-                        )}
-                    </div>
-                </div>
-                </section>
-            )}
-
-            {stepIndex === 1 && (
-                <section aria-labelledby="wizard-proxy-heading">
-                    <h2 id="wizard-proxy-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
-                        <Globe className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Network Proxy
-                    </h2>
-                <div className="space-y-4">
-                    <div className="space-y-2">
-                        <label className="flex items-start gap-2 rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
-                            <input type="radio" className="mt-1" name="proxy-mode" checked={proxyMode === 'auto'} onChange={() => setProxyMode('auto')} />
-                            <span>
-                                <span className="block text-sm font-medium text-theme-text">Auto-detect this cluster's proxy (recommended)</span>
-                                <span className="block text-xs text-theme-muted mt-0.5">
-                                    Automatic detection from the target cluster is not implemented yet; until then this
-                                    falls back to the Prism backend's own proxy environment variables (pre-wizard
-                                    behavior). Use "Custom" below if this cluster needs a different proxy.
-                                </span>
-                            </span>
-                        </label>
-                        <label className="flex items-start gap-2 rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
-                            <input type="radio" className="mt-1" name="proxy-mode" checked={proxyMode === 'custom'} onChange={() => setProxyMode('custom')} />
-                            <span className="block text-sm font-medium text-theme-text">Custom proxy for this cluster</span>
-                        </label>
-                    </div>
-                    {proxyMode === 'custom' && (
-                        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                            <div>
-                                <Label htmlFor="wizard-http-proxy">HTTP_PROXY</Label>
-                                <Input id="wizard-http-proxy" value={httpProxy} onChange={(event) => setHttpProxy(event.target.value)} placeholder="http://proxy:3128" />
+                                <div>
+                                    <Label
+                                        htmlFor="wizard-lens-namespace"
+                                        help={lensNamespaceImmutable
+                                            ? 'The Lens namespace is fixed once the cluster is finalized or its plan starts executing. Recreate the cluster to use a different namespace.'
+                                            : 'Every namespaced Lens component for this cluster installs here. Existing components found elsewhere are skipped when they are healthy and the required version.'}
+                                        required
+                                    >
+                                        Lens namespace
+                                    </Label>
+                                    <Input
+                                        id="wizard-lens-namespace"
+                                        value={lensNamespace}
+                                        aria-required="true"
+                                        disabled={lensNamespaceImmutable}
+                                        onChange={(event) => {
+                                            setLensNamespaceTouched(true);
+                                            setLensNamespace(event.target.value);
+                                            setNamespaceConflict(null);
+                                        }}
+                                        placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
+                                        error={Boolean(lensNamespaceError) && (lensNamespaceTouched || Boolean(lensNamespace))}
+                                    />
+                                    <FormError message={(lensNamespaceTouched || lensNamespace) ? lensNamespaceError : ''} />
+                                </div>
+                                <div>
+                                    <Label htmlFor="wizard-cluster-description">Description</Label>
+                                    <Textarea id="wizard-cluster-description" value={description} onChange={(event) => setDescription(event.target.value)} rows={3} placeholder="Optional description" />
+                                </div>
                             </div>
-                            <div>
-                                <Label htmlFor="wizard-https-proxy">HTTPS_PROXY</Label>
-                                <Input id="wizard-https-proxy" value={httpsProxy} onChange={(event) => setHttpsProxy(event.target.value)} placeholder="http://proxy:3128" />
-                            </div>
-                            <div>
-                                <Label htmlFor="wizard-no-proxy">NO_PROXY</Label>
-                                <Input id="wizard-no-proxy" value={noProxy} onChange={(event) => setNoProxy(event.target.value)} placeholder="localhost,.svc" />
-                            </div>
-                        </div>
-                    )}
-                </div>
-                </section>
-            )}
-
-            {stepIndex === 2 && (
-                <section aria-labelledby="wizard-gateway-heading">
-                    <h2 id="wizard-gateway-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
-                        <Waypoints className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Model gateway
-                    </h2>
-                    <div className="space-y-4">
-                        {reuse.gateway ? (
-                            <ReuseSummary>
-                                {`${GATEWAY_PROVIDER_LABEL[reuse.gateway.provider] || reuse.gateway.provider} gateway`
-                                    + `${reuse.gateway.name ? ` ${reuse.gateway.name}` : ''} in ${reuse.gateway.namespace}`}
-                            </ReuseSummary>
-                        ) : (
-                            <>
-                                {gatewayWarnings.length > 0 && (
-                                    <div role="status" className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-200">
-                                        {gatewayWarnings.map((warning) => (
-                                            <p key={warning} className="flex items-start gap-2">
-                                                <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                                                <span className="min-w-0 flex-1">{warning}</span>
-                                            </p>
-                                        ))}
+                        ) : generalTab === 'proxy' ? (
+                            <div className="space-y-4">
+                                <div className="space-y-2">
+                                    <div className="rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2.5">
+                                        <div className="flex items-start gap-2">
+                                            <input
+                                                id="proxy-mode-auto"
+                                                type="radio"
+                                                className="mt-1"
+                                                name="proxy-mode"
+                                                checked={proxyMode === 'auto'}
+                                                onChange={() => setProxyMode('auto')}
+                                            />
+                                            <span className="flex min-w-0 items-center gap-1.5">
+                                                <label htmlFor="proxy-mode-auto" className="cursor-pointer text-sm font-medium text-theme-text">
+                                                    Auto-detect this cluster&apos;s proxy (recommended)
+                                                </label>
+                                                <HelpTooltip label="Auto-detect proxy help" nonInteractive iconSize={13} align="start">
+                                                    Automatic detection from the target cluster is not implemented yet; until then this
+                                                    falls back to the Prism backend&apos;s own proxy environment variables (pre-wizard
+                                                    behavior). Use &quot;Custom&quot; below if this cluster needs a different proxy.
+                                                </HelpTooltip>
+                                            </span>
+                                        </div>
                                     </div>
-                                )}
-                                {reuse.gatewayCandidates.length > 1 && (
+                                    <div className="rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2.5">
+                                        <label className="flex items-start gap-2">
+                                            <input type="radio" className="mt-1" name="proxy-mode" checked={proxyMode === 'custom'} onChange={() => setProxyMode('custom')} />
+                                            <span className="block text-sm font-medium text-theme-text">Custom proxy for this cluster</span>
+                                        </label>
+                                        {proxyMode === 'custom' && (
+                                            <div className="mt-3 flex flex-col gap-3 pl-5">
+                                                <div>
+                                                    <Label htmlFor="wizard-http-proxy">HTTP_PROXY</Label>
+                                                    <Input id="wizard-http-proxy" value={httpProxy} onChange={(event) => setHttpProxy(event.target.value)} placeholder="http://proxy:3128" />
+                                                </div>
+                                                <div>
+                                                    <Label htmlFor="wizard-https-proxy">HTTPS_PROXY</Label>
+                                                    <Input id="wizard-https-proxy" value={httpsProxy} onChange={(event) => setHttpsProxy(event.target.value)} placeholder="http://proxy:3128" />
+                                                </div>
+                                                <div>
+                                                    <Label htmlFor="wizard-no-proxy">NO_PROXY</Label>
+                                                    <Input id="wizard-no-proxy" value={noProxy} onChange={(event) => setNoProxy(event.target.value)} placeholder="localhost,.svc" />
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="space-y-4">
+                                {reuse.inotify ? (
+                                    <ReuseSummary>{`Node inotify limit in ${reuse.inotify.namespace}`}</ReuseSummary>
+                                ) : (
                                     <div>
-                                        <Label htmlFor="wizard-gateway-candidate">Existing Gateway</Label>
-                                        <Select
-                                            id="wizard-gateway-candidate"
-                                            value={gatewayName}
-                                            onChange={(event) => {
-                                                const candidate = reuse.gatewayCandidates.find((entry) => entry.name === event.target.value);
-                                                if (!candidate) return;
-                                                setGatewayName(candidate.name);
-                                                setGatewayClassName(candidate.gatewayClassName);
-                                                if (candidate.provider) setGatewayProvider(candidate.provider);
-                                            }}
-                                        >
-                                            {reuse.gatewayCandidates.map((candidate) => (
-                                                <option key={`${candidate.namespace}/${candidate.name}`} value={candidate.name}>
-                                                    {`${candidate.name} · ${candidate.provider || 'unknown provider'}${candidate.gatewayClassName ? ` · ${candidate.gatewayClassName}` : ''}${candidate.healthy ? '' : ' · unhealthy'}`}
-                                                </option>
-                                            ))}
-                                        </Select>
+                                        <Label htmlFor="wizard-inotify-limit" help={'Applied to every node so a busy node does not exhaust inotify (kind defaults to 128, causing "too many open files"). 8192 is recommended.'}>Node inotify limit (fs.inotify.max_user_instances)</Label>
+                                        <Input id="wizard-inotify-limit" type="number" min="1" value={inotifyMaxUserInstances}
+                                            onChange={(event) => setInotifyMaxUserInstances(event.target.value)} placeholder="8192" />
                                     </div>
                                 )}
-                                <div>
-                                    <Label htmlFor="wizard-gateway-provider">Provider</Label>
-                                    <Select id="wizard-gateway-provider" value={gatewayProvider}
-                                        onChange={(event) => setGatewayProvider(event.target.value)}>
-                                        <option value="istio">Istio</option>
-                                        <option value="envoy-ai-gateway" disabled>Envoy AI Gateway (not supported yet)</option>
-                                        <option value="agentgateway" disabled>agentgateway (not supported yet)</option>
-                                        <option value="gke" disabled>GKE Gateway (not supported yet)</option>
-                                    </Select>
-                                    <p className="mt-1 text-[11px] text-theme-muted">
-                                        Installed once for the whole cluster during Execute, after the permission check. Deployments keep their own InferencePool + EPP (no per-deployment gateway); each model service publishes an HTTPRoute/IPP against this shared Gateway.
-                                    </p>
-                                </div>
-                                {reuse.gatewayCandidates.length <= 1 && (
-                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                        <div>
-                                            <Label htmlFor="wizard-gateway-name">Gateway name</Label>
-                                            <Input id="wizard-gateway-name" value={gatewayName}
-                                                onChange={(event) => setGatewayName(event.target.value)}
-                                                placeholder={GATEWAY_DEFAULTS.name} />
-                                        </div>
-                                        <div>
-                                            <Label htmlFor="wizard-gateway-class">GatewayClass</Label>
-                                            <Input id="wizard-gateway-class" value={gatewayClassName}
-                                                onChange={(event) => setGatewayClassName(event.target.value)}
-                                                placeholder="Optional, e.g. istio" />
-                                        </div>
-                                    </div>
-                                )}
-                                <div>
-                                    <Label htmlFor="wizard-gateway-port">Gateway exposed port (NodePort, optional)</Label>
-                                    <Input id="wizard-gateway-port" type="number" min="30000" max="32767" value={gatewayPort}
-                                        onChange={(event) => setGatewayPort(event.target.value)} placeholder="Optional, e.g. 30080" />
-                                    <p className="mt-1 text-[11px] text-theme-muted">
-                                        NodePort the shared Gateway is exposed on. Leave empty and the cluster assigns a
-                                        random one — the actual port is shown in the Gateway status. Clients reach it at
-                                        http://&lt;node-ip&gt;:&lt;port&gt;/v1; bind your domain to that IP:PORT outside Lens.
-                                    </p>
-                                </div>
-                                <div>
-                                    <Label htmlFor="wizard-gateway-public-url">Gateway host/IP (optional)</Label>
-                                    <Input id="wizard-gateway-public-url" value={gatewayPublicUrl}
-                                        onChange={(event) => setGatewayPublicUrl(event.target.value)}
-                                        placeholder="e.g. 10.112.229.74" />
-                                    <p className="mt-1 text-[11px] text-theme-muted">
-                                        Externally reachable host/IP clients call to reach the Gateway (Lens combines it with the
-                                        exposed port). Leave empty and Lens derives one from the exposed port and the cluster node.
-                                    </p>
-                                </div>
-                            </>
-                        )}
-                        {reuse.authz ? (
-                            <ReuseSummary>
-                                {`Gateway ext_authz${reuse.authz.host ? ` at ${reuse.authz.host}` : ''} in ${reuse.authz.namespace}`}
-                            </ReuseSummary>
-                        ) : (
-                            <div>
-                                <Label htmlFor="wizard-gateway-authz-host">Lens address</Label>
-                                <Input id="wizard-gateway-authz-host" list="wizard-lens-hosts" value={gatewayAuthzHost}
-                                    onChange={(event) => setGatewayAuthzHost(event.target.value)}
-                                    placeholder="Pick one or type a host/IP" disabled={gatewayProvider === 'gke'} />
-                                <datalist id="wizard-lens-hosts">
-                                    {lensHosts.map((host) => <option key={host} value={host} />)}
-                                </datalist>
-                                <p className="mt-1 text-[11px] text-theme-muted">
-                                    {gatewayProvider === 'gke'
-                                        ? 'GKE Gateway has no Lens address hook, so callers are not checked.'
-                                        : reuseInspection?.exists
-                                            ? (reuseInspection?.suggestions?.gateway?.authzPresent === true
-                                                ? 'This namespace already enforces ext_authz through its lens-authz Service; the address is kept so Lens can skip the install.'
-                                                : reuseInspection?.suggestions?.gateway?.authzPresent === false
-                                                    ? 'This namespace has no Gateway ext_authz. Leave empty to mirror it; entering an address opts in to the administrator-only ext_authz install.'
-                                                    : 'The kubeconfig cannot verify whether this namespace has Gateway ext_authz; the current address is kept.')
-                                            : 'The host or IP this cluster uses to reach Lens (Lens adds its own port). Auto-filled; leave empty and Lens fills it in.'}
-                                </p>
-                            </div>
-                        )}
-                        {reuse.inotify ? (
-                            <ReuseSummary>{`Node inotify limit in ${reuse.inotify.namespace}`}</ReuseSummary>
-                        ) : (
-                            <div>
-                                <Label htmlFor="wizard-inotify-limit">Node inotify limit (fs.inotify.max_user_instances)</Label>
-                                <Input id="wizard-inotify-limit" type="number" min="1" value={inotifyMaxUserInstances}
-                                    onChange={(event) => setInotifyMaxUserInstances(event.target.value)} placeholder="8192" />
-                                <p className="mt-1 text-[11px] text-theme-muted">
-                                    Applied to every node so a busy node does not exhaust inotify (kind defaults to 128,
-                                    which causes "too many open files"). 8192 is recommended.
-                                </p>
                             </div>
                         )}
                     </div>
                 </section>
             )}
 
-            {stepIndex === 4 && (
-                <section aria-labelledby="wizard-versions-heading">
-                    <h2 id="wizard-versions-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
-                        <Tag className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> llm-d stack
-                    </h2>
+            {stepIndex === ONBOARD_STEP_INDEX && (
+                <section aria-label="Onboard cluster">
                 <div className="space-y-4">
-                    <p className="text-xs text-theme-muted">
-                        These versions are fixed by this Lens release. Clicking Next downloads the llm-d and
-                        llm-d-benchmark sources on the Lens host so they are ready for later steps. The image
-                        pre-pull, Gateway CRDs and LeaderWorkerSet (LWS) controller are installed during Execute,
-                        after the permission check. Automatic scaling support (KEDA) is always arranged: Lens
-                        reuses a healthy existing installation or installs one, with no separate choice here.
-                    </p>
+                    <fieldset>
+                        <SubStepLegend number="1">Select provider</SubStepLegend>
+                        <div className="grid grid-cols-1 gap-3 pl-7 sm:grid-cols-2">
+                            {ONBOARD_PROVIDERS.map((provider) => (
+                                <Radio
+                                    key={provider.id}
+                                    variant="card"
+                                    name="onboard-provider"
+                                    checked={onboardProvider === provider.id}
+                                    disabled={provider.disabled}
+                                    onChange={() => setOnboardProvider(provider.id)}
+                                    icon={ONBOARD_PROVIDER_ICONS[provider.id]}
+                                    iconClassName={provider.id === 'openshift'
+                                        ? 'text-red-500 dark:text-red-400'
+                                        : 'text-[var(--brand-kubernetes)]'}
+                                    label={provider.label}
+                                    badge={provider.comingSoon
+                                        ? <Badge tone="neutral" size="xs" className="shrink-0">Coming soon</Badge>
+                                        : undefined}
+                                />
+                            ))}
+                        </div>
+                    </fieldset>
+                    {onboardProvider === 'kubernetes' && (
+                        <fieldset className="pt-2">
+                            <SubStepLegend number="2">Provide Kubeconfig file</SubStepLegend>
+                            <div className="space-y-4 pl-7">
+                                {k8sWarning && (
+                                    <p role="status" className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-200">
+                                        <AlertTriangle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                                        <span>{k8sWarning} The plan-scoped permission check will cover the required access.</span>
+                                    </p>
+                                )}
+                                {k8sCheck && versionCheckBlocks(k8sCheck) && (
+                                    <p role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+                                        {versionCheckMessage(k8sCheck)}
+                                    </p>
+                                )}
+                                <div>
+                                    {cluster ? (
+                                        <div className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2">
+                                            <Upload size={15} className="shrink-0 text-slate-400 dark:text-slate-500" />
+                                            <span className="flex-1 truncate text-sm text-theme-muted">{file?.name || 'Kubeconfig uploaded'}</span>
+                                        </div>
+                                    ) : (
+                                        <>
+                                            <div className="mb-2 flex gap-2 text-xs">
+                                                <label className="flex items-center gap-1.5">
+                                                    <input type="radio" name="kubeconfig-source" checked={kubeconfigSource === 'upload'} onChange={() => setKubeconfigSource('upload')} />
+                                                    I already have a kubeconfig
+                                                </label>
+                                                <label className="flex items-center gap-1.5">
+                                                    <input type="radio" name="kubeconfig-source" checked={kubeconfigSource === 'bootstrap'} onChange={() => setKubeconfigSource('bootstrap')} />
+                                                    Bootstrap a new cluster via Kubespray
+                                                    <Badge tone="warning" size="xs">Experimental</Badge>
+                                                </label>
+                                            </div>
+                                            {kubeconfigSource === 'bootstrap' && !file && (
+                                                <BootstrapNodesPanel
+                                                    onKubeconfigReady={(kubeconfigText) => {
+                                                        setFile(new File([kubeconfigText], 'bootstrapped-kubeconfig.yaml', { type: 'text/plain' }));
+                                                        setKubeconfigSource('upload');
+                                                    }}
+                                                    onCancel={() => setKubeconfigSource('upload')}
+                                                />
+                                            )}
+                                            {(kubeconfigSource === 'upload' || file) && (
+                                                <div className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2">
+                                                    <Upload size={15} className="shrink-0 text-slate-400 dark:text-slate-500" />
+                                                    <span className="flex-1 truncate text-sm text-theme-muted">{file ? file.name : 'Choose a kubeconfig file'}</span>
+                                                    <input key={kubeconfigInputKey} type="file" onChange={(event) => { setFile(event.target.files?.[0] || null); setK8sCheck(null); setK8sWarning(''); }} className="hidden" id="wizard-kubeconfig-file" />
+                                                    <label htmlFor="wizard-kubeconfig-file" className="cursor-pointer rounded-md border border-emerald-500/40 px-2 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10">Browse</label>
+                                                </div>
+                                            )}
+                                        </>
+                                    )}
+                                    <p className="mt-2 flex items-start gap-1.5 text-[11px] leading-4 text-theme-muted">
+                                        <BookOpen size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                                        <span>
+                                            <a
+                                                href={KUBECONFIG_GUIDE_URL}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="font-medium text-[var(--brand-accent)] underline-offset-2 hover:underline focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--brand-accent)] dark:text-cyan-300"
+                                            >
+                                                How to create a kubeconfig for Lens?
+                                            </a>{' '}
+                                            Use an Orchestration administrator identity for the simplest setup, or the least-privilege option in the guide.
+                                        </span>
+                                    </p>
+                                </div>
+                            </div>
+                        </fieldset>
+                    )}
+                </div>
+                </section>
+            )}
+
+            {stepIndex === GATEWAY_STEP_INDEX && (
+                <section aria-label="Gateway">
+                    <div className="space-y-4">
+                        {!reuse.gateway && gatewayWarnings.length > 0 && (
+                            <div role="status" className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-200">
+                                {gatewayWarnings.map((warning) => (
+                                    <p key={warning} className="flex items-start gap-2">
+                                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                                        <span className="min-w-0 flex-1">{warning}</span>
+                                    </p>
+                                ))}
+                            </div>
+                        )}
+                        <fieldset>
+                            <SubStepLegend number="1">
+                                <span className="flex items-center gap-1.5">
+                                    Select provider
+                                    <HelpTooltip label="Provider help" iconSize={13} align="start">
+                                        Installed once for the cluster during Execute. Deployments share this Gateway and
+                                        keep their own InferencePool + EPP; each model service publishes an HTTPRoute/IPP
+                                        against it.
+                                    </HelpTooltip>
+                                </span>
+                            </SubStepLegend>
+                            {reuse.gateway ? (
+                                <div className="pl-7">
+                                    <ReuseSummary>
+                                        {`${GATEWAY_PROVIDER_LABEL[reuse.gateway.provider] || reuse.gateway.provider} gateway`
+                                            + `${reuse.gateway.name ? ` ${reuse.gateway.name}` : ''} in ${reuse.gateway.namespace}`}
+                                    </ReuseSummary>
+                                </div>
+                            ) : (
+                                <div className="grid grid-cols-1 gap-3 pl-7 sm:grid-cols-2">
+                                    {GATEWAY_PROVIDERS.map((provider) => (
+                                        <div key={provider.id} title={provider.disabled ? 'Not supported yet' : undefined}>
+                                            <Radio
+                                                variant="card"
+                                                name="wizard-gateway-provider"
+                                                checked={gatewayProvider === provider.id}
+                                                disabled={provider.disabled}
+                                                onChange={() => setGatewayProvider(provider.id)}
+                                                icon={GATEWAY_PROVIDER_ICONS[provider.id]}
+                                                iconClassName={GATEWAY_PROVIDER_ICON_CLASS[provider.id]}
+                                                label={provider.label}
+                                            />
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </fieldset>
+                        <div>
+                            <h4 className="mb-2">
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    aria-expanded={gatewayCustomizeOpen}
+                                    aria-controls="wizard-gateway-customize-panel"
+                                    onClick={() => setGatewayCustomizeOpen((open) => !open)}
+                                    className="h-auto w-full justify-start gap-2 rounded-md px-0 py-0 text-left whitespace-normal"
+                                >
+                                    <SubStepNumber number="2" />
+                                    <span className="flex-1 text-base font-semibold leading-6 text-theme-text">
+                                        Customize gateway <span className="font-normal text-theme-muted">(optional)</span>
+                                    </span>
+                                    {!gatewayCustomizeOpen && !canGoNext && (
+                                        <span className="flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-300">
+                                            <AlertTriangle size={13} aria-hidden="true" />
+                                            Lens address required
+                                        </span>
+                                    )}
+                                    {gatewayCustomizeOpen
+                                        ? <ChevronDown size={16} className="shrink-0 text-theme-muted" aria-hidden="true" />
+                                        : <ChevronRight size={16} className="shrink-0 text-theme-muted" aria-hidden="true" />}
+                                </Button>
+                            </h4>
+                            <div
+                                id="wizard-gateway-customize-panel"
+                                hidden={!gatewayCustomizeOpen}
+                                className="space-y-4 pl-7"
+                            >
+                                {!reuse.gateway && (
+                                    <>
+                                        {reuse.gatewayCandidates.length > 1 && (
+                                            <div>
+                                                <Label htmlFor="wizard-gateway-candidate" help="Pick which existing Gateway in this namespace to reuse.">Existing Gateway</Label>
+                                                <Select
+                                                    id="wizard-gateway-candidate"
+                                                    value={gatewayName}
+                                                    onChange={(event) => {
+                                                        const candidate = reuse.gatewayCandidates.find((entry) => entry.name === event.target.value);
+                                                        if (!candidate) return;
+                                                        setGatewayName(candidate.name);
+                                                        setGatewayClassName(candidate.gatewayClassName);
+                                                        if (candidate.provider) setGatewayProvider(candidate.provider);
+                                                    }}
+                                                >
+                                                    {reuse.gatewayCandidates.map((candidate) => (
+                                                        <option key={`${candidate.namespace}/${candidate.name}`} value={candidate.name}>
+                                                            {`${candidate.name} · ${candidate.provider || 'unknown provider'}${candidate.gatewayClassName ? ` · ${candidate.gatewayClassName}` : ''}${candidate.healthy ? '' : ' · unhealthy'}`}
+                                                        </option>
+                                                    ))}
+                                                </Select>
+                                            </div>
+                                        )}
+                                        {reuse.gatewayCandidates.length <= 1 && (
+                                            <div>
+                                                <Label htmlFor="wizard-gateway-name" help={`Name for the shared Gateway created in this cluster. Leave empty to use the default ${GATEWAY_DEFAULTS.name}.`}>Gateway name</Label>
+                                                <Input id="wizard-gateway-name" value={gatewayName}
+                                                    onChange={(event) => setGatewayName(event.target.value)}
+                                                    placeholder={GATEWAY_DEFAULTS.name} />
+                                            </div>
+                                        )}
+                                        <div>
+                                            <Label htmlFor="wizard-gateway-public-url" help="External host/IP clients use to reach the Gateway. Leave empty and Lens derives it from the cluster node and exposed port.">Gateway host/IP</Label>
+                                            <Input id="wizard-gateway-public-url" value={gatewayPublicUrl}
+                                                onChange={(event) => setGatewayPublicUrl(event.target.value)}
+                                                placeholder="e.g. 10.112.229.74" />
+                                        </div>
+                                        <div>
+                                            <Label htmlFor="wizard-gateway-port" help={'NodePort exposing the shared Gateway. Leave empty and the cluster picks one; clients reach it at http://<node-ip>:<port>/v1.'}>Gateway port</Label>
+                                            <Input id="wizard-gateway-port" type="number" min="30000" max="32767" value={gatewayPort}
+                                                onChange={(event) => setGatewayPort(event.target.value)} placeholder="Optional, e.g. 30080" />
+                                        </div>
+                                    </>
+                                )}
+                                {reuse.authz ? (
+                                    <ReuseSummary>
+                                        {`Gateway ext_authz${reuse.authz.host ? ` at ${reuse.authz.host}` : ''} in ${reuse.authz.namespace}`}
+                                    </ReuseSummary>
+                                ) : (
+                                    <div>
+                                        <Label
+                                            htmlFor="wizard-gateway-authz-host"
+                                            required={gatewayAuthzRequired}
+                                            help={
+                                                gatewayProvider === 'gke'
+                                                    ? 'GKE Gateway has no Lens address hook, so callers are not checked.'
+                                                    : reuseInspection?.exists
+                                                        ? (reuseInspection?.suggestions?.gateway?.authzPresent === true
+                                                            ? 'This namespace already enforces ext_authz through its lens-authz Service; the address is kept so Lens can skip the install.'
+                                                            : reuseInspection?.suggestions?.gateway?.authzPresent === false
+                                                                ? 'This namespace has no Gateway ext_authz. Leave empty to mirror it; entering an address opts in to the administrator-only ext_authz install.'
+                                                                : 'The kubeconfig cannot verify whether this namespace has Gateway ext_authz; the current address is kept.')
+                                                        : 'The host or IP this cluster uses to reach Lens (Lens adds its own port). Auto-filled; leave empty and Lens fills it in.'
+                                            }
+                                        >
+                                            Lens address
+                                        </Label>
+                                        <Input id="wizard-gateway-authz-host" list="wizard-lens-hosts" value={gatewayAuthzHost}
+                                            onChange={(event) => setGatewayAuthzHost(event.target.value)}
+                                            placeholder="Pick one or type a host/IP" disabled={gatewayProvider === 'gke'}
+                                            aria-required={gatewayAuthzRequired ? 'true' : undefined} />
+                                        <datalist id="wizard-lens-hosts">
+                                            {lensHosts.map((host) => <option key={host} value={host} />)}
+                                        </datalist>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </section>
+            )}
+
+            {stepIndex === VERSIONS_STEP_INDEX && (
+                <section aria-label="llm-d stack">
+                <div className="space-y-4">
+                    <fieldset>
+                        <SubStepLegend number="1">Select model server</SubStepLegend>
+                        <div className="grid grid-cols-1 gap-3 pl-7 sm:grid-cols-3">
+                            {MODEL_SERVERS.map((server) => (
+                                <div key={server.id} title={server.disabled ? 'Not supported yet' : undefined}>
+                                    <Radio
+                                        variant="card"
+                                        id={`wizard-model-server-${server.id}`}
+                                        name="wizard-model-server"
+                                        checked={modelServer === server.id}
+                                        disabled={server.disabled}
+                                        onChange={() => setModelServer(server.id)}
+                                        icon={MODEL_SERVER_ICONS[server.id]}
+                                        iconClassName={MODEL_SERVER_ICON_CLASS[server.id]}
+                                        label={server.label}
+                                    />
+                                </div>
+                            ))}
+                        </div>
+                    </fieldset>
+                    <fieldset className="pt-2">
+                        <SubStepLegend number="2">
+                            <span className="flex items-center gap-1.5">
+                                Confirm llm-d stack
+                                <HelpTooltip label="Confirm llm-d stack help" iconSize={13} align="start">
+                                    Versions are fixed by this Lens release. Automatic scaling support (KEDA) is always
+                                    arranged: Lens reuses a healthy existing installation or installs one, with no
+                                    separate choice.
+                                </HelpTooltip>
+                            </span>
+                        </SubStepLegend>
+                        <div className="space-y-4 pl-7">
                     <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-3">
                     {(() => {
                         const providerKeys = { istio: 'istio', 'envoy-ai-gateway': 'envoy_ai_gateway', agentgateway: 'agentgateway' };
                         const providerLabels = { istio: 'Istio', 'envoy-ai-gateway': 'Envoy AI Gateway', agentgateway: 'agentgateway', gke: 'GKE Gateway' };
                         const providerLabel = providerLabels[gatewayProvider] || gatewayProvider;
                         const providerVersion = providerKeys[gatewayProvider] ? stackVersions?.gateway_providers?.[providerKeys[gatewayProvider]] : null;
-                        // Only show the model-server image for the accelerators the user
-                        // selected in the previous step (derived from hardware profiles).
-                        const selectedModelServerRows = selectedAcceleratorIds.map((vendorId) => {
+                        // Only show the model-server image for the accelerators the user selected in
+                        // the previous step (derived from hardware profiles). Group shared defaults
+                        // so one image is listed once.
+                        const selectedDefaultImageRows = selectedAcceleratorIds.reduce((rows, vendorId) => {
                             const vendor = acceleratorVendors.find((entry) => entry.id === vendorId);
                             const key = String(vendorId).toLowerCase();
-                            return {
-                                label: vendor?.label || vendorId,
-                                value: modelServerImages[key] || modelServerImages[vendorId],
-                            };
-                        });
+                            const value = modelServerImages[key] || modelServerImages[vendorId];
+                            if (!value) return rows;
+                            const label = vendor?.label || vendorId;
+                            const existing = rows.find((row) => row.value === value);
+                            if (existing) existing.labels.push(label);
+                            else rows.push({ value, labels: [label] });
+                            return rows;
+                        }, []);
                         const reusedStates = new Set(['skipped-existing', 'running', 'installed']);
                         const reusedComponentState = (key) => (
                             (reuseInspection?.components || []).find((component) => component.key === key)?.state
@@ -3247,6 +3869,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 prepull: reuseLabel(reuseInspection?.suggestions?.imagePrepullEnabled, 'images.prepull'),
                             }
                             : null;
+                        const stackInspection = (reuseInspection?.components || []).length
+                            ? reuseInspection
+                            : (stackComponentReport ? { components: stackComponentReport } : reuseInspection);
                         const bundleForRow = (row) => {
                             if (!row.crd) return null;
                             const components = reuseInspection?.components || [];
@@ -3267,18 +3892,47 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             if (normalizeVersion(installed) === normalizeVersion(row.value)) return '';
                             return ` · installed ${installed}`;
                         };
+                        const selectedDefaultImages = selectedDefaultImageRows.map((row) => row.value);
+                        const allDefaultImages = Object.values(modelServerImages).filter(Boolean);
+                        const vllmDefaultImage = selectedDefaultImages[0] || allDefaultImages[0] || '';
+                        const vllmPlaceholder = vllmDefaultImage || 'Hardware profile default (e.g. registry.example.com/vllm:tag)';
+                        const vllmImageError = vllmImageValidationError(wizardState);
+                        const customVllmImage = vllmImage.trim();
+                        const isCustomVllmImage = Boolean(customVllmImage);
                         const groups = [
                             {
                                 title: 'llm-d ecosystem',
                                 rows: [
-                                    { label: 'llm-d', value: stackVersions?.llm_d, download: 'llmD' },
-                                    { label: 'llm-d-router (chart / EPP / P/D sidecar)', value: stackVersions?.llm_d_router },
-                                    { label: 'llm-d-benchmark', value: stackVersions?.llm_d_lensmark, download: 'llmDBenchmark' },
-                                    { label: 'Inference Payload Processor', value: stackVersions?.llm_d_inference_payload_processor },
+                                    {
+                                        label: 'llm-d',
+                                        value: stackVersions?.llm_d,
+                                        download: 'llmD',
+                                        help: 'Clicking Next downloads this source to the Lens host so it is ready for later steps.',
+                                    },
+                                    {
+                                        label: 'llm-d-router (chart / EPP / P/D sidecar)',
+                                        value: stackVersions?.llm_d_router,
+                                        deploymentScoped: true,
+                                        help: 'The chart, EPP and P/D sidecar are deployed with each model service; cluster setup installs the Router CRDs and pre-pulls the router images',
+                                    },
+                                    {
+                                        label: 'llm-d-benchmark',
+                                        value: stackVersions?.llm_d_lensmark,
+                                        download: 'llmDBenchmark',
+                                        help: 'Clicking Next downloads this source to the Lens host so it is ready for later steps.',
+                                    },
+                                    {
+                                        label: 'Inference Payload Processor',
+                                        value: stackVersions?.llm_d_inference_payload_processor,
+                                        componentKey: 'ipp',
+                                        reuseKey: 'ipp',
+                                        help: 'Lens installs the Inference Payload Processor in the Lens namespace during Execute; a healthy copy at the pinned version is reused.',
+                                    },
                                 ],
                             },
                             {
                                 title: 'Cluster prerequisites',
+                                help: 'Missing Gateway CRDs, LeaderWorkerSet controller and image pre-pull are installed during Execute, after the permission check.',
                                 rows: [
                                     { label: 'Kubernetes Gateway API', value: stackVersions?.k8s_gateway_api, crd: 'gateway_api', reuseKey: 'gateway.crds' },
                                     { label: 'Gateway API Inference Extension', value: stackVersions?.k8s_gateway_api_inference_extension, crd: 'gateway_api_inference_extension', reuseKey: 'stack.crds' },
@@ -3314,16 +3968,24 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             },
                             {
                                 title: 'Model server images (hardware profile defaults)',
-                                rows: selectedModelServerRows.length
-                                    ? selectedModelServerRows
-                                    : [{ label: 'Selected accelerators', value: 'None selected' }],
+                                editableRuntimeImage: true,
+                                rows: [],
                             },
                         ];
                         return (
                             <div className="divide-y divide-theme-border">
                                 {groups.map((group) => (
                                     <section key={group.title} className="py-3 first:pt-0 last:pb-0">
-                                        <SectionLabel tone="blue" uppercase={false} className="text-[11px] font-semibold">{group.title}</SectionLabel>
+                                        <SectionLabel tone="blue" uppercase={false} className="text-[11px] font-semibold">
+                                            <span className="inline-flex items-center gap-1.5">
+                                                {group.title}
+                                                {group.help && (
+                                                    <HelpTooltip label={`${group.title} help`} iconSize={12} align="start">
+                                                        {group.help}
+                                                    </HelpTooltip>
+                                                )}
+                                            </span>
+                                        </SectionLabel>
                                         <dl className="space-y-2 text-xs">
                                             {group.rows.map((row) => {
                                                 const rowStatus = resolveStackRowStatus(row, {
@@ -3331,10 +3993,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                     versionsDownloadStatus,
                                                     crdStatus,
                                                     lwsStatus,
-                                                    inspection: reuseInspection,
+                                                    inspection: stackInspection,
                                                 });
                                                 const reusedLabel = row.reuseKey
-                                                    ? reuseComponentLabel(reuseInspection, row.reuseKey, { bundle: row.crd })
+                                                    ? reuseComponentLabel(stackInspection, row.reuseKey, { bundle: row.crd })
                                                     : null;
                                                 const rowStatusWins = rowStatus
                                                     && ['failed', 'unverified', 'to_be_upgraded'].includes(rowStatus.state);
@@ -3390,6 +4052,94 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                     </div>
                                                 );
                                             })}
+                                            {group.editableRuntimeImage && (
+                                                <div className={cn('flex gap-3', vllmImageEditing && 'items-start')}>
+                                                    <dt className={cn('flex w-72 shrink-0 items-center gap-1.5 text-theme-muted', vllmImageEditing && 'pt-2')}>
+                                                        <span>vLLM runtime image</span>
+                                                        <HelpTooltip
+                                                            label="vLLM runtime image help"
+                                                            className="relative shrink-0"
+                                                            iconSize={12}
+                                                            tooltipClassName="left-0 top-full w-72 pt-1"
+                                                        >
+                                                            Leave empty to use the hardware profile default. When set, Execute pre-pulls this image onto worker nodes and it becomes this cluster's default vLLM image for deployments and evaluations unless overridden per deployment.
+                                                        </HelpTooltip>
+                                                    </dt>
+                                                    <dd className="min-w-0 flex-1 text-theme-text">
+                                                        <div className="space-y-2">
+                                                            {vllmImageEditing ? (
+                                                                <>
+                                                                    <Input
+                                                                        id="wizard-vllm-image"
+                                                                        aria-label="vLLM runtime image"
+                                                                        aria-invalid={Boolean(vllmImageError) || undefined}
+                                                                        value={vllmImage}
+                                                                        onChange={(event) => setVllmImage(event.target.value)}
+                                                                        placeholder={vllmPlaceholder}
+                                                                        error={Boolean(vllmImageError)}
+                                                                        disabled={busy}
+                                                                        autoFocus
+                                                                    />
+                                                                    <div className="flex flex-wrap items-center gap-2">
+                                                                        {Boolean(vllmImage) && (
+                                                                            <Button
+                                                                                type="button"
+                                                                                variant="ghost"
+                                                                                size="xs"
+                                                                                onClick={() => setVllmImage('')}
+                                                                                disabled={busy}
+                                                                            >
+                                                                                Reset to default
+                                                                            </Button>
+                                                                        )}
+                                                                        <Button
+                                                                            type="button"
+                                                                            variant="secondary"
+                                                                            size="xs"
+                                                                            onClick={() => setVllmImageEditing(false)}
+                                                                            disabled={busy}
+                                                                        >
+                                                                            Done
+                                                                        </Button>
+                                                                    </div>
+                                                                </>
+                                                            ) : (
+                                                                <div className="flex items-center gap-2">
+                                                                    {isCustomVllmImage ? (
+                                                                        <span className="min-w-0 flex-1 break-words">{customVllmImage}</span>
+                                                                    ) : (
+                                                                        <span className="min-w-0 flex-1 space-y-0.5">
+                                                                            {selectedDefaultImageRows.length > 0 ? selectedDefaultImageRows.map((row) => (
+                                                                                <span key={row.value} className="block break-words">
+                                                                                    {selectedDefaultImageRows.length > 1 && (
+                                                                                        <span className="text-theme-muted">{row.labels.join(', ')}: </span>
+                                                                                    )}
+                                                                                    {row.value}
+                                                                                </span>
+                                                                            )) : (
+                                                                                <span className="block">Hardware profile default</span>
+                                                                            )}
+                                                                        </span>
+                                                                    )}
+                                                                    <Button
+                                                                        type="button"
+                                                                        variant="ghost"
+                                                                        size="xs"
+                                                                        className="shrink-0"
+                                                                        onClick={() => setVllmImageEditing(true)}
+                                                                        disabled={busy}
+                                                                        aria-label="Edit vLLM runtime image"
+                                                                        title="Edit vLLM runtime image"
+                                                                    >
+                                                                        <Pencil size={12} aria-hidden="true" />
+                                                                    </Button>
+                                                                </div>
+                                                            )}
+                                                            <FormError message={vllmImageError} />
+                                                        </div>
+                                                    </dd>
+                                                </div>
+                                            )}
                                         </dl>
                                     </section>
                                 ))}
@@ -3397,62 +4147,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         );
                     })()}
                     </div>
-
-                    {(() => {
-                        const selectedDefaultImages = selectedAcceleratorIds
-                            .map((vendorId) => modelServerImages[String(vendorId).toLowerCase()] || modelServerImages[vendorId])
-                            .filter(Boolean);
-                        const allDefaultImages = Object.values(modelServerImages).filter(Boolean);
-                        const vllmPlaceholder = selectedDefaultImages[0]
-                            || allDefaultImages[0]
-                            || 'Hardware profile default (e.g. registry.example.com/vllm:tag)';
-                        const vllmImageError = vllmImageValidationError(wizardState);
-                        const isCustomVllmImage = Boolean(vllmImage.trim());
-                        return (
-                            <Panel padding="sm" tone="soft" className="shadow-none" title="vLLM runtime image">
-                                <div className="space-y-2">
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <div className="flex flex-wrap items-center gap-2">
-                                            <Label htmlFor="wizard-vllm-image" className="mb-0">
-                                                vLLM image (optional)
-                                            </Label>
-                                            <Badge tone={isCustomVllmImage ? 'info' : 'neutral'} size="xs">
-                                                {isCustomVllmImage ? 'Custom' : 'Default (hardware profile)'}
-                                            </Badge>
-                                        </div>
-                                        {Boolean(vllmImage) && (
-                                            <Button
-                                                type="button"
-                                                variant="ghost"
-                                                size="xs"
-                                                onClick={() => setVllmImage('')}
-                                                disabled={busy}
-                                            >
-                                                Reset to default
-                                            </Button>
-                                        )}
-                                    </div>
-                                    <Input
-                                        id="wizard-vllm-image"
-                                        value={vllmImage}
-                                        onChange={(event) => setVllmImage(event.target.value)}
-                                        placeholder={vllmPlaceholder}
-                                        error={Boolean(vllmImageError)}
-                                        disabled={busy}
-                                    />
-                                    <FormError message={vllmImageError} />
-                                    <p className="text-xs text-theme-muted">
-                                        Leave empty to use the hardware profile default. When set, this image is
-                                        pre-pulled onto worker nodes during Execute and used as the default vLLM
-                                        image for deployments and evaluations on this cluster unless overridden per
-                                        deployment.
-                                    </p>
-                                </div>
-                            </Panel>
-                        );
-                    })()}
-
-                    <Panel padding="sm" tone="soft" className="shadow-none" title="Monitoring & Observability">
+                        </div>
+                    </fieldset>
+                    <fieldset className="pt-2">
+                        <SubStepLegend number="3">Configure observability</SubStepLegend>
+                        <div className="pl-7">
+                            <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-3">
                         <div className="space-y-4">
                             <p className="text-xs text-theme-muted">
                                 Lens reuses a healthy Prometheus/Grafana stack in the chosen namespaces; when none is
@@ -3469,7 +4169,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 <div className="space-y-3">
                                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                         <div>
-                                            <Label htmlFor="wizard-monitoring-namespace">Monitoring namespace</Label>
+                                            <Label htmlFor="wizard-monitoring-namespace" required>Monitoring namespace</Label>
                                             <Input
                                                 id="wizard-monitoring-namespace"
                                                 value={effectiveMonitoringNamespace}
@@ -3498,7 +4198,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                             </p>
                                         </div>
                                         <div>
-                                            <Label htmlFor="wizard-grafana-namespace">Grafana namespace</Label>
+                                            <Label htmlFor="wizard-grafana-namespace" required>Grafana namespace</Label>
                                             <Input
                                                 id="wizard-grafana-namespace"
                                                 value={effectiveGrafanaNamespace}
@@ -3517,18 +4217,18 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                             </p>
                                         </div>
                                         <div>
-                                            <Label htmlFor="wizard-monitoring-host">Monitoring host / IP (optional)</Label>
+                                            <Label htmlFor="wizard-monitoring-host">Monitoring host / IP</Label>
                                             <Input
                                                 id="wizard-monitoring-host"
                                                 value={monitoringHost}
                                                 onChange={(event) => setMonitoringHost(event.target.value)}
-                                                placeholder="Optional, e.g. 10.112.229.74"
+                                                placeholder="e.g. 10.112.229.74"
                                             />
                                         </div>
                                     </div>
                                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                         <div>
-                                            <Label htmlFor="wizard-prometheus-node-port">Prometheus NodePort (optional)</Label>
+                                            <Label htmlFor="wizard-prometheus-node-port">Prometheus NodePort</Label>
                                             <Input
                                                 id="wizard-prometheus-node-port"
                                                 type="number"
@@ -3536,11 +4236,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                 max="32767"
                                                 value={prometheusNodePort}
                                                 onChange={(event) => setPrometheusNodePort(event.target.value)}
-                                                placeholder="Optional, 30000–32767"
+                                                placeholder="30000–32767"
                                             />
                                         </div>
                                         <div>
-                                            <Label htmlFor="wizard-grafana-node-port">Grafana NodePort (optional)</Label>
+                                            <Label htmlFor="wizard-grafana-node-port">Grafana NodePort</Label>
                                             <Input
                                                 id="wizard-grafana-node-port"
                                                 type="number"
@@ -3548,7 +4248,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                 max="32767"
                                                 value={grafanaNodePort}
                                                 onChange={(event) => setGrafanaNodePort(event.target.value)}
-                                                placeholder="Optional, 30000–32767"
+                                                placeholder="30000–32767"
                                             />
                                         </div>
                                     </div>
@@ -3563,7 +4263,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
 
                             <FormError message={monitoringValidationError(wizardState)} />
                         </div>
-                    </Panel>
+                            </div>
+                        </div>
+                    </fieldset>
 
                     {error && (
                         <p role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
@@ -3574,205 +4276,163 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 </section>
             )}
 
-            {stepIndex === 3 && (
-                <section aria-labelledby="wizard-accelerator-heading">
-                    <h2 id="wizard-accelerator-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
-                        <Cpu className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Accelerator
-                    </h2>
+            {stepIndex === ACCELERATOR_STEP_INDEX && (
+                <section aria-label="Accelerator">
                 <div className="space-y-4">
-                    {reuse.accelerators ? (
-                        <ReuseSummary>
-                            {`${reuse.accelerators.items
-                                .map((entry) => {
-                                    const vendor = acceleratorVendors.find((item) => item.id === entry.vendor);
-                                    return `${vendor?.label || entry.vendor} (${ACCESS_MODE_SHORT[entry.mode] || entry.mode})`;
-                                })
-                                .join(', ')} in ${reuse.accelerators.namespace}`}
-                        </ReuseSummary>
-                    ) : (
-                        <>
-                            <p className="text-xs text-theme-muted">
-                                Select every accelerator this cluster hosts (a heterogeneous cluster selects several). Candidates
-                                are the accelerators Lens supports through a device plugin/driver. Selection only writes the
-                                provisioning plan; Lens installs the selected drivers and device plugins during Execute.
-                            </p>
-                            <div className="space-y-3">
+                    <fieldset>
+                        <SubStepLegend number="1">Select accelerator</SubStepLegend>
+                        {reuse.accelerators ? (
+                            <div className="pl-7">
+                                <ReuseSummary>
+                                    {`${reuse.accelerators.items
+                                        .map((entry) => {
+                                            const vendor = acceleratorVendors.find((item) => item.id === entry.vendor);
+                                            return `${vendor?.label || entry.vendor} (${ACCESS_MODE_SHORT[entry.mode] || entry.mode})`;
+                                        })
+                                        .join(', ')} in ${reuse.accelerators.namespace}`}
+                                </ReuseSummary>
+                            </div>
+                        ) : (
+                            <div className="grid grid-cols-1 gap-3 pl-7 sm:grid-cols-2">
                                 {acceleratorVendors.map((vendor) => {
                                     const selectedModes = selectedAccelerators[vendor.id] || [];
                                     const included = selectedModes.length > 0;
                                     const modes = accessModesForVendor(acceleratorVendors, vendor.id);
                                     return (
-                                        <div key={vendor.id} className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-3">
-                                            <label className="flex items-center gap-2 text-sm font-medium">
-                                                <input
-                                                    type="checkbox"
-                                                    disabled={vendor.disabled}
-                                                    checked={included}
-                                                    onChange={(event) => setSelectedAccelerators((current) => {
-                                                        const next = { ...current };
-                                                        if (event.target.checked) next[vendor.id] = modes.length ? [modes[0]] : [];
-                                                        else delete next[vendor.id];
-                                                        return next;
-                                                    })}
-                                                />
-                                                {vendor.label}
-                                                {vendor.disabled && (
-                                                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-slate-500">
-                                                        Coming soon
-                                                    </span>
+                                        <Checkbox
+                                            key={vendor.id}
+                                            variant="tile"
+                                            id={`wizard-accelerator-${vendor.id}`}
+                                            name="wizard-accelerator-vendor"
+                                            checked={included}
+                                            disabled={vendor.disabled}
+                                            onChange={(event) => {
+                                                acceleratorSelectionTouchedRef.current = true;
+                                                setSelectedAccelerators((current) => {
+                                                    const next = { ...current };
+                                                    if (event.target.checked) next[vendor.id] = modes.length ? [modes[0]] : [];
+                                                    else delete next[vendor.id];
+                                                    return next;
+                                                });
+                                            }}
+                                            icon={ACCELERATOR_VENDOR_ICONS[vendor.id]}
+                                            iconClassName={ACCELERATOR_VENDOR_ICON_CLASS[vendor.id]}
+                                            label={vendor.label}
+                                            badge={vendor.disabled
+                                                ? <Badge tone="neutral" size="xs" className="shrink-0">Coming soon</Badge>
+                                                : undefined}
+                                        />
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </fieldset>
+                    {!reuse.accelerators && selectedAcceleratorIds.length === 0 && (
+                        <FormError message="Select at least one accelerator." />
+                    )}
+                    {!reuse.accelerators && selectedAcceleratorIds.length > 0 && (
+                        <fieldset className="pt-2">
+                            <SubStepLegend number="2">Select device plugin</SubStepLegend>
+                            <div className="space-y-4 pl-7">
+                                {selectedAcceleratorIds.map((vendorId) => {
+                                    const vendor = acceleratorVendors.find((item) => item.id === vendorId);
+                                    const selectedModes = selectedAccelerators[vendorId] || [];
+                                    const modes = accessModesForVendor(acceleratorVendors, vendorId);
+                                    const VendorIcon = ACCELERATOR_VENDOR_ICONS[vendorId];
+                                    const labelId = `wizard-accelerator-${vendorId}-modes-label`;
+                                    return (
+                                        <div key={vendorId} role="group" aria-labelledby={labelId} className="space-y-2">
+                                            <div id={labelId} className="flex items-center gap-1.5 text-xs font-semibold text-theme-muted">
+                                                {VendorIcon && (
+                                                    <VendorIcon size={14} className={ACCELERATOR_VENDOR_ICON_CLASS[vendorId]} />
                                                 )}
-                                            </label>
-                                            {included && (
-                                                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1.5 pl-6">
-                                                    {modes.map((mode) => (
-                                                        <label key={mode} className="flex items-center gap-1.5 text-xs">
-                                                            <input
-                                                                type="checkbox"
+                                                <span>{vendor?.label || vendorId}</span>
+                                            </div>
+                                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                                {modes.map((mode) => {
+                                                    const modeLabel = ACCESS_MODE_LABEL[mode] || mode;
+                                                    const help = ACCELERATOR_MODE_HELP[vendorId]?.[mode]
+                                                        || ACCELERATOR_MODE_HELP_DEFAULT[mode];
+                                                    return (
+                                                        <div key={mode}>
+                                                            <Radio
+                                                                variant="card"
+                                                                id={`wizard-accelerator-${vendorId}-mode-${mode}`}
+                                                                name={`wizard-accelerator-mode-${vendorId}`}
                                                                 checked={selectedModes.includes(mode)}
-                                                                onChange={(event) => setSelectedAccelerators((current) => {
-                                                                    const currentModes = current[vendor.id] || [];
-                                                                    const nextModes = event.target.checked
-                                                                        ? [...currentModes, mode]
-                                                                        : currentModes.filter((item) => item !== mode);
-                                                                    const next = { ...current, [vendor.id]: nextModes };
-                                                                    if (!nextModes.length) delete next[vendor.id];
-                                                                    return next;
-                                                                })}
+                                                                onChange={() => {
+                                                                    acceleratorSelectionTouchedRef.current = true;
+                                                                    setSelectedAccelerators((current) => ({
+                                                                        ...current,
+                                                                        [vendorId]: [mode],
+                                                                    }));
+                                                                }}
+                                                                label={(
+                                                                    <span className="inline-flex items-center gap-1.5">
+                                                                        {ACCESS_MODE_LABEL[mode] || mode}
+                                                                        {help && (
+                                                                            <span
+                                                                                className="inline-flex"
+                                                                                onClick={(event) => {
+                                                                                    if (event.target.closest('a')) return;
+                                                                                    event.preventDefault();
+                                                                                    event.stopPropagation();
+                                                                                }}
+                                                                            >
+                                                                                <HelpTooltip
+                                                                                    label={`${vendor?.label || vendorId} ${modeLabel} help`}
+                                                                                    iconSize={13}
+                                                                                    align="start"
+                                                                                    tooltipClassName="w-64 max-w-[min(18rem,80vw)]"
+                                                                                >
+                                                                                    <span>
+                                                                                        {help.text}
+                                                                                        <a
+                                                                                            href={help.url}
+                                                                                            target="_blank"
+                                                                                            rel="noopener noreferrer"
+                                                                                            className="mt-1 block font-medium text-[var(--brand-accent)] underline underline-offset-2 hover:no-underline"
+                                                                                        >
+                                                                                            Official docs
+                                                                                        </a>
+                                                                                    </span>
+                                                                                </HelpTooltip>
+                                                                            </span>
+                                                                        )}
+                                                                    </span>
+                                                                )}
                                                             />
-                                                            {ACCESS_MODE_LABEL[mode]}
-                                                        </label>
-                                                    ))}
-                                                </div>
-                                            )}
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
                                         </div>
                                     );
                                 })}
                             </div>
-                        </>
+                        </fieldset>
                     )}
                 </div>
                 </section>
             )}
 
 
-            {stepIndex === 5 && (
-                <section aria-labelledby="wizard-modelcache-heading">
-                    <h2 id="wizard-modelcache-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
-                        <Database className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Model Cache
-                    </h2>
+            {stepIndex === STORAGE_STEP_INDEX && (
+                <section aria-label="Model Storage">
                 <div className="space-y-4">
-                    <p className="text-xs text-theme-muted">
-                        {reuse.hfSecret
-                            ? 'This namespace already supplies an HF_TOKEN Secret; Lens reuses it so gated models can be pulled without asking for a token again.'
-                            : 'The HF_TOKEN Secret is required for every cluster. Lens creates it during Execute, and Deploy/Evaluate reuse it so gated models can be pulled without asking for a token again.'}
-                    </p>
-                    {reuse.hfSecret ? (
-                        <ReuseSummary>
-                            {`Existing HF token secret ${reuse.hfSecret.namespace}/${reuse.hfSecret.name}`}
-                        </ReuseSummary>
-                    ) : (
-                        <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
-                            <div className="space-y-4">
-                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                    <div>
-                                        <Label htmlFor="wizard-secret-namespace">HF_TOKEN secret namespace</Label>
-                                        <Input
-                                            id="wizard-secret-namespace"
-                                            value={hfSecretNamespace}
-                                            disabled
-                                            readOnly
-                                            placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
-                                        />
-                                        {hfTokenExternal && (
-                                            <p className="mt-1 text-[11px] text-theme-muted">
-                                                An existing external Secret keeps its explicit namespace; Lens does not create it.
-                                            </p>
-                                        )}
-                                    </div>
-                                    <div>
-                                        <Label htmlFor="wizard-secret-name">Secret name</Label>
-                                        <Input
-                                            id="wizard-secret-name"
-                                            value={hfTokenExternal ? secretName : LENS_HF_SECRET_NAME}
-                                            onChange={(event) => setSecretName(event.target.value)}
-                                            disabled={!hfTokenExternal}
-                                            readOnly={!hfTokenExternal}
-                                        />
-                                        {!hfTokenExternal && (
-                                            <p className="mt-1 text-[11px] text-theme-muted">
-                                                Fixed per Lens namespace so a reused namespace needs no administrator.
-                                            </p>
-                                        )}
-                                    </div>
-                                </div>
-                                <div>
-                                    <div className="mb-1.5 flex items-center gap-2">
-                                        <Label htmlFor="wizard-hf-token" className="mb-0">HuggingFace token</Label>
-                                        {hfTokenSaved && (
-                                            <Badge tone="success" size="xs">Saved for this draft</Badge>
-                                        )}
-                                    </div>
-                                    <Input
-                                        id="wizard-hf-token"
-                                        type="password"
-                                        autoComplete="new-password"
-                                        value={hfToken}
-                                        onChange={(event) => setHfToken(event.target.value)}
-                                        placeholder={
-                                            hfTokenSaved
-                                                ? 'Leave empty to keep the saved token, or enter a new one to replace'
-                                                : 'hf_...'
-                                        }
-                                    />
-                                    <p className="mt-1 text-[11px] text-theme-muted">
-                                        Stored encrypted for this draft until Execute creates the Kubernetes Secret,
-                                        deleted when finalized or discarded, and never stored in the plan.
-                                    </p>
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
-                    <div className="space-y-3 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
-                        <div>
-                            <Label>Pre-download a model (optional)</Label>
-                            <p className="text-[11px] leading-relaxed text-slate-400">
-                                Starts a Model Cache download into the Storage volume configured on the next step
-                                during Execute. Storage is required when prewarm is enabled.
-                            </p>
-                        </div>
-                        <Checkbox
-                            id="wizard-prewarm-enabled"
-                            checked={prewarmEnabled}
-                            onChange={(event) => setPrewarmEnabled(event.target.checked)}
-                            label="Also pre-download (prewarm) a model into this cache now"
-                        />
-                        {prewarmEnabled && (
-                            <div className="grid grid-cols-1 gap-3 pt-2 md:grid-cols-2">
-                                <div>
-                                    <Label htmlFor="wizard-repo-id">Model repo id</Label>
-                                    <Input id="wizard-repo-id" value={repoId} onChange={(event) => setRepoId(event.target.value)} placeholder="meta-llama/Llama-3.1-8B-Instruct" error={Boolean(repoId) && !REPO_ID_PATTERN.test(repoId.trim())} />
-                                </div>
-                                <div>
-                                    <Label htmlFor="wizard-revision">Revision</Label>
-                                    <Input id="wizard-revision" value={revision} onChange={(event) => setRevision(event.target.value)} placeholder="main" />
-                                </div>
-                            </div>
-                        )}
-                    </div>
-                </div>
-                </section>
-            )}
-
-            {stepIndex === 6 && (
-                <section aria-labelledby="wizard-storage-heading">
-                    <h2 id="wizard-storage-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
-                        <HardDrive className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Storage
-                    </h2>
-                    <div className="space-y-4">
+                    <fieldset>
+                        <SubStepLegend number="1">
+                            <span className="flex items-center gap-1.5">
+                                Configure storage
+                                <HelpTooltip label="Configure storage help" iconSize={13} align="start">
+                                    Created during Execute with the Model Cache purpose. Nothing is provisioned now.
+                                </HelpTooltip>
+                            </span>
+                        </SubStepLegend>
+                        <div className="space-y-4 pl-7">
                         {!reuse.storage && storagePickerVisible && (
                             <div>
-                                <Label htmlFor="wizard-storage-adopt">Existing storage volume</Label>
+                                <Label htmlFor="wizard-storage-adopt" help="Existing volumes are reused by default. Choose another or create a new one.">Existing storage volume</Label>
                                 <Select
                                     id="wizard-storage-adopt"
                                     value={selectedStorageCandidate?.pvcName || ''}
@@ -3787,26 +4447,31 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         </option>
                                     ))}
                                 </Select>
-                                <p className="mt-1 text-[11px] text-theme-muted">
-                                    Existing volumes are reused by default. Choose another volume or create a new one.
-                                </p>
                             </div>
                         )}
                         {storageSummaryVisible ? (
                             <>
-                                <ReuseSummary>
-                                    {`${storageReuseSummary.kind
-                                        ? `${STORAGE_KIND_LABEL[storageReuseSummary.kind] || storageReuseSummary.kind} `
-                                        : ''}volume ${storageReuseSummary.storageName || storageReuseSummary.pvcName} (${storageReuseSummary.capacity}) in ${storageReuseSummary.namespace}`}
-                                </ReuseSummary>
-                                {storageAdoptSourceUnknown ? (
+                                <div className="flex items-start gap-1.5">
+                                    <div className="min-w-0 flex-1">
+                                        <ReuseSummary>
+                                            {`${storageReuseSummary.kind
+                                                ? `${STORAGE_KIND_LABEL[storageReuseSummary.kind] || storageReuseSummary.kind} `
+                                                : ''}volume ${storageReuseSummary.storageName || storageReuseSummary.pvcName} (${storageReuseSummary.capacity}) in ${storageReuseSummary.namespace}`}
+                                        </ReuseSummary>
+                                    </div>
+                                    {!storageAdoptSourceUnknown && (
+                                        <HelpTooltip label="Storage source help" iconSize={13} align="end">
+                                            {storageReuseSummary.sourceVerified
+                                                ? 'Retained PersistentVolume source verified; Lens only reads this claim.'
+                                                : 'Prefilled from the PVC annotation; the administrator script verifies the PersistentVolume and stops on mismatch.'}
+                                        </HelpTooltip>
+                                    )}
+                                </div>
+                                {storageAdoptSourceUnknown && (
                                     <div className="space-y-4 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
-                                        <p className="text-xs text-theme-muted">
-                                            Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so Model Cache serving Pods can mount it directly.
-                                        </p>
                                         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                             <div>
-                                                <Label htmlFor="wizard-storage-kind">Type</Label>
+                                                <Label htmlFor="wizard-storage-kind" help="The PersistentVolume source is unreadable. Enter the existing hostPath or NFS coordinates so Model Cache Pods can mount it.">Type</Label>
                                                 <Select id="wizard-storage-kind" value={storageKind} onChange={(event) => setStorageKind(event.target.value)}>
                                                     <option value="local-disk">hostPath</option>
                                                     <option value="nfs">NFS</option>
@@ -3815,75 +4480,64 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         </div>
                                         {storageKind === 'local-disk' && (
                                             <div>
-                                                <Label htmlFor="wizard-host-path">Host path</Label>
+                                                <Label htmlFor="wizard-host-path" required>Host path</Label>
                                                 <Input id="wizard-host-path" value={hostPath} onChange={(event) => setHostPath(event.target.value.trim())} placeholder="/data/model-cache" />
                                             </div>
                                         )}
                                         {storageKind === 'nfs' && (
                                             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                                 <div>
-                                                    <Label htmlFor="wizard-nfs-server">Server</Label>
+                                                    <Label htmlFor="wizard-nfs-server" required>Server</Label>
                                                     <Input id="wizard-nfs-server" value={nfsServer} onChange={(event) => setNfsServer(event.target.value.trim())} placeholder="nfs.example.com" />
                                                 </div>
                                                 <div>
-                                                    <Label htmlFor="wizard-nfs-path">Export path</Label>
+                                                    <Label htmlFor="wizard-nfs-path" required>Export path</Label>
                                                     <Input id="wizard-nfs-path" value={nfsPath} onChange={(event) => setNfsPath(event.target.value.trim())} placeholder="/export/models" />
                                                 </div>
                                             </div>
                                         )}
                                     </div>
-                                ) : (
-                                    <p className="text-xs text-theme-muted">
-                                        {storageReuseSummary.sourceVerified
-                                            ? 'The retained PersistentVolume source is verified; Lens only reads this claim.'
-                                            : 'Source prefilled from an editable PVC annotation. The administrator script verifies it against the PersistentVolume and stops without changes on mismatch.'}
-                                    </p>
                                 )}
                             </>
                         ) : (
                             <>
-                                <p className="text-xs text-theme-muted">
-                                    A storage volume is created for every cluster during Execute, using the same fields as
-                                    the Storage page's manual "New storage volume" form. Nothing is created now; fill in the
-                                    values below.
-                                </p>
                                 {storageAdoptExisting && (
-                                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-200">
-                                        <p className="font-medium">Reusing {storageAdoptExisting.pvcName}</p>
-                                        <p className="mt-0.5">
+                                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-200">
+                                        <span className="font-medium">Reusing {storageAdoptExisting.pvcName}</span>
+                                        <HelpTooltip label="Reused storage source help" iconSize={13} align="start">
                                             {storageAdoptSourceUnknown
                                                 ? ((storageKind === 'local-disk'
                                                     ? hostPath.trim()
                                                     : nfsServer.trim() && nfsPath.trim())
-                                                    ? 'Source supplied: Model Cache serving Pods mount it directly.'
-                                                    : 'Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so Model Cache serving Pods can mount it directly.')
+                                                    ? 'Source supplied: Model Cache Pods mount it directly.'
+                                                    : 'Source unreadable. Enter the existing hostPath or NFS coordinates so Model Cache Pods can mount it.')
                                                 : storageAdoptSourceVerified
-                                                    ? 'The retained PersistentVolume source is verified; Lens only reads this claim.'
-                                                    : 'Source prefilled from an editable PVC annotation. The administrator script verifies it against the PersistentVolume and stops without changes on mismatch.'}
-                                        </p>
+                                                    ? 'Retained PersistentVolume source verified; Lens only reads this claim.'
+                                                    : 'Prefilled from the PVC annotation; the administrator script verifies the PersistentVolume and stops on mismatch.'}
+                                        </HelpTooltip>
                                     </div>
                                 )}
                                 <div className="space-y-4 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
                                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                         <div>
-                                            <Label htmlFor="wizard-storage-kind">Type</Label>
+                                            <Label htmlFor="wizard-storage-kind" required>Type</Label>
                                             <Select id="wizard-storage-kind" value={storageKind} onChange={(event) => setStorageKind(event.target.value)}>
                                                 <option value="local-disk">hostPath</option>
                                                 <option value="nfs">NFS</option>
                                             </Select>
                                         </div>
                                         <div>
-                                            <Label htmlFor="wizard-storage-capacity">Capacity</Label>
+                                            <Label htmlFor="wizard-storage-capacity" required>Capacity</Label>
                                             <Input id="wizard-storage-capacity" value={storageCapacity} onChange={(event) => setStorageCapacity(event.target.value.trim())} placeholder="100Gi" error={Boolean(storageCapacity) && !CAPACITY_PATTERN.test(storageCapacity.trim())} />
                                         </div>
                                     </div>
                                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                         <div>
-                                            <Label htmlFor="wizard-storage-name">Name (optional)</Label>
+                                            <Label htmlFor="wizard-storage-name">Name</Label>
                                             <Input id="wizard-storage-name" value={storageName} onChange={(event) => setStorageName(event.target.value)} placeholder="model-cache" />
                                         </div>
                                         <div>
-                                            <Label htmlFor="wizard-storage-namespace">PVC namespace</Label>
+                                            <Label htmlFor="wizard-storage-namespace" required help="The Lens namespace, where the Model Cache home PVC and Jobs run.">PVC namespace</Label>
                                             <Input
                                                 id="wizard-storage-namespace"
                                                 value={lensNamespace}
@@ -3891,14 +4545,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                 readOnly
                                                 placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
                                             />
-                                            <p className="mt-1 text-[11px] text-theme-muted">
-                                                Namespace where the home PVC for Model Cache Jobs lives (the Lens namespace).
-                                            </p>
                                         </div>
                                     </div>
                                     {storageKind === 'local-disk' && (
                                         <div>
-                                            <Label htmlFor="wizard-host-path">Host path</Label>
+                                            <Label htmlFor="wizard-host-path" required>Host path</Label>
                                             <Input id="wizard-host-path" value={hostPath} onChange={(event) => setHostPath(event.target.value.trim())} placeholder="/data/model-cache" />
                                             {storageNodes.length > 0 && (
                                                 <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -3912,11 +4563,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     {storageKind === 'nfs' && (
                                         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                             <div>
-                                                <Label htmlFor="wizard-nfs-server">Server</Label>
+                                                <Label htmlFor="wizard-nfs-server" required>Server</Label>
                                                 <Input id="wizard-nfs-server" value={nfsServer} onChange={(event) => setNfsServer(event.target.value.trim())} placeholder="nfs.example.com" />
                                             </div>
                                             <div>
-                                                <Label htmlFor="wizard-nfs-path">Export path</Label>
+                                                <Label htmlFor="wizard-nfs-path" required>Export path</Label>
                                                 <Input id="wizard-nfs-path" value={nfsPath} onChange={(event) => setNfsPath(event.target.value.trim())} placeholder="/export/models" />
                                             </div>
                                         </div>
@@ -3924,16 +4575,140 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 </div>
                             </>
                         )}
+                        </div>
+                    </fieldset>
+
+                    <fieldset className="pt-2">
+                        <SubStepLegend number="2">
+                            <span className="flex items-center gap-1.5">
+                                Configure HF token
+                                <HelpTooltip label="Configure HF token help" iconSize={13} align="start">
+                                    Creates the HF_TOKEN Secret during Execute for gated model downloads. Deploy and Evaluate reuse it; the storage volume above becomes the Model Cache storage.
+                                </HelpTooltip>
+                            </span>
+                        </SubStepLegend>
+                        <div className="space-y-4 pl-7">
+                            {hfSecretSummary ? (
+                                <ReuseSummary>
+                                    {`Existing HF token secret ${hfSecretSummary.namespace}/${hfSecretSummary.name}`}
+                                </ReuseSummary>
+                            ) : (
+                                <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
+                                    <div className="space-y-4">
+                                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                            <div>
+                                                <Label
+                                                    htmlFor="wizard-secret-namespace"
+                                                    required
+                                                    help={hfTokenExternal ? 'An existing external Secret keeps its own namespace; Lens does not create it.' : undefined}
+                                                >
+                                                    HF_TOKEN secret namespace
+                                                </Label>
+                                                <Input
+                                                    id="wizard-secret-namespace"
+                                                    value={hfSecretNamespace}
+                                                    disabled
+                                                    readOnly
+                                                    placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
+                                                />
+                                            </div>
+                                            <div>
+                                                <Label
+                                                    htmlFor="wizard-secret-name"
+                                                    required
+                                                    help={!hfTokenExternal ? 'Fixed per Lens namespace so a reused namespace needs no administrator.' : undefined}
+                                                >
+                                                    Secret name
+                                                </Label>
+                                                <Input
+                                                    id="wizard-secret-name"
+                                                    value={hfTokenExternal ? secretName : LENS_HF_SECRET_NAME}
+                                                    onChange={(event) => setSecretName(event.target.value)}
+                                                    disabled={!hfTokenExternal}
+                                                    readOnly={!hfTokenExternal}
+                                                />
+                                            </div>
+                                        </div>
+                                        <div>
+                                            <div className="mb-1.5 flex items-center gap-2">
+                                                <Label htmlFor="wizard-hf-token" className="mb-0" required>HuggingFace token</Label>
+                                                <HelpTooltip label="HuggingFace token help" iconSize={13} align="start">
+                                                    Encrypted for this draft until Execute creates the Secret; deleted on finalize or discard and never stored in the plan.
+                                                </HelpTooltip>
+                                                {hfTokenSaved && (
+                                                    <Badge tone="success" size="xs">Saved for this draft</Badge>
+                                                )}
+                                            </div>
+                                            <Input
+                                                id="wizard-hf-token"
+                                                type="password"
+                                                autoComplete="new-password"
+                                                value={hfToken}
+                                                onChange={(event) => setHfToken(event.target.value)}
+                                                placeholder={
+                                                    hfTokenSaved
+                                                        ? 'Leave empty to keep the saved token, or enter a new one to replace'
+                                                        : 'hf_...'
+                                                }
+                                            />
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </fieldset>
+
+                    <div className="pt-2">
+                        <div className="flex items-center gap-1.5">
+                            <h4 className="min-w-0 flex-1">
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    aria-expanded={prewarmEnabled}
+                                    aria-controls="wizard-prewarm-panel"
+                                    onClick={() => setPrewarmEnabled((open) => !open)}
+                                    className="h-auto w-full justify-start gap-2 rounded-md px-0 py-0 text-left whitespace-normal"
+                                >
+                                    <SubStepNumber number="3" />
+                                    <span className="flex-1 text-base font-semibold leading-6 text-theme-text">
+                                        Pre-download a model <span className="font-normal text-theme-muted">(optional)</span>
+                                    </span>
+                                    {prewarmEnabled
+                                        ? <ChevronDown size={16} className="shrink-0 text-theme-muted" aria-hidden="true" />
+                                        : <ChevronRight size={16} className="shrink-0 text-theme-muted" aria-hidden="true" />}
+                                </Button>
+                            </h4>
+                            <HelpTooltip label="Pre-download help" iconSize={13} align="end">
+                                Downloads a model into the storage volume above during Execute.
+                            </HelpTooltip>
+                        </div>
+                        <div
+                            id="wizard-prewarm-panel"
+                            hidden={!prewarmEnabled}
+                            className="pl-7 pt-3"
+                        >
+                            <div className="space-y-3 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
+                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                    <div>
+                                        <Label htmlFor="wizard-repo-id">Model repo id</Label>
+                                        <Input id="wizard-repo-id" value={repoId} onChange={(event) => setRepoId(event.target.value)} placeholder="meta-llama/Llama-3.1-8B-Instruct" error={Boolean(repoId) && !REPO_ID_PATTERN.test(repoId.trim())} />
+                                    </div>
+                                    <div>
+                                        <Label htmlFor="wizard-revision">Revision</Label>
+                                        <Input id="wizard-revision" value={revision} onChange={(event) => setRevision(event.target.value)} placeholder="main" />
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
+                </div>
                 </section>
             )}
 
             {stepIndex === REVIEW_STEP_INDEX && (
-                <section aria-labelledby="wizard-review-heading" className="space-y-4">
+                <section aria-label="Review" className="space-y-4">
                     <div>
-                        <h2 id="wizard-review-heading" className="flex items-center gap-2 text-lg font-semibold text-slate-100">
-                            <ListChecks className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Review
-                        </h2>
                         <p className="mt-1 text-sm text-theme-muted">
                             Review the saved provisioning plan, then choose Preflight to check cluster permissions on the Execute step.
                         </p>
@@ -3954,11 +4729,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         />
                     )}
 
-                    <Panel padding="sm" tone="soft" className="shadow-none">
+                    <Panel padding="sm" tone="soft" className="border-theme-border shadow-none">
                         <div className="flex flex-wrap items-start justify-between gap-3">
                             <div className="flex min-w-0 items-start gap-3">
                                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-sky-500/20 bg-sky-500/10 text-sky-600 dark:text-sky-400">
-                                    <Server size={17} aria-hidden="true" />
+                                    <Network size={17} aria-hidden="true" />
                                 </span>
                                 <div className="min-w-0">
                                     <p className="truncate text-base font-semibold text-theme-text">
@@ -3981,9 +4756,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     </div>
                                 </div>
                             </div>
-                            {planVersion != null && (
-                                <Badge tone="neutral" size="xs">Plan v{planVersion}</Badge>
-                            )}
                         </div>
                     </Panel>
 
@@ -3993,150 +4765,108 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         title={<PanelHeading icon={<ListChecks size={14} />}>Provisioning plan</PanelHeading>}
                     >
                         <dl className="divide-y divide-theme-border">
-                            <ReviewRow label="Network proxy" mono={proxyMode === 'custom'}>
-                                {proxyMode === 'custom'
-                                    ? `HTTP=${httpProxy.trim() || '—'} · HTTPS=${httpsProxy.trim() || '—'} · NO_PROXY=${noProxy.trim() || '—'}`
-                                    : 'Auto-detect (Lens backend environment)'}
+                            <ReviewRow icon={Globe} label="Network proxy">
+                                {proxyMode === 'custom' ? 'Custom proxy configured' : 'Auto-detect from Lens backend environment'}
                             </ReviewRow>
-                            <ReviewRow label="Model gateway">
-                                <span className="block">
-                                    {GATEWAY_PROVIDER_LABEL[gatewayProvider] || gatewayProvider}
-                                    {' · '}
-                                    <span className="font-mono text-[11px]">
-                                        {plan?.gateway?.namespace || gatewayNamespace || 'lens-gateway'}/{plan?.gateway?.name || gatewayName || 'lens-inference-gateway'}
-                                    </span>
-                                </span>
-                                <span className="mt-0.5 block text-[11px] text-theme-muted">
-                                    {`NodePort: ${gatewayPort.trim() || 'auto'} · Host/IP: ${gatewayPublicUrl.trim() || 'auto'}${gatewayProvider === 'gke' ? '' : ` · Lens: ${gatewayAuthzHost.trim() || 'auto'}`} · inotify: ${inotifyMaxUserInstances.trim() || '8192'}`}
-                                </span>
+                            <ReviewRow icon={Network} label="Gateway">
+                                <ReviewFacts
+                                    items={[
+                                        { label: 'Provider', value: GATEWAY_PROVIDER_LABEL[gatewayProvider] || gatewayProvider },
+                                        {
+                                            label: 'Name',
+                                            value: `${plan?.gateway?.namespace || gatewayNamespace || 'lens-gateway'}/${plan?.gateway?.name || gatewayName || 'lens-inference-gateway'}`,
+                                            mono: true,
+                                        },
+                                        { label: 'NodePort', value: gatewayPort.trim() || 'Auto-assigned' },
+                                    ]}
+                                />
                             </ReviewRow>
-                            <ReviewRow label="Accelerators">
+                            <ReviewRow icon={Cpu} label="Accelerators">
                                 {(() => {
                                     const customVllmImage = vllmImage.trim() || plan?.stack?.vllmImage || '';
-                                    const runtimeImages = [...new Set(
-                                        selectedAcceleratorIds
-                                            .map((vendorId) => modelServerImages[String(vendorId).toLowerCase()] || modelServerImages[vendorId])
-                                            .filter(Boolean),
-                                    )];
                                     return (
-                                        <>
-                                            {acceleratorPairs.length > 0 ? (
-                                                <span className="block">
-                                                    {acceleratorPairs.map((pair) => `${pair.label} (${ACCESS_MODE_SHORT[pair.mode] || pair.mode})`).join(', ')}
-                                                </span>
-                                            ) : (
-                                                <span className="text-theme-muted">None selected (drivers and device plugins skipped)</span>
-                                            )}
-                                            {customVllmImage ? (
-                                                <span className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-theme-text">
-                                                    <span className="break-all">{customVllmImage}</span>
-                                                    <Badge tone="info" size="xs">Custom</Badge>
-                                                </span>
-                                            ) : (
-                                                acceleratorPairs.length > 0 && runtimeImages.length > 0 && (
-                                                    <span className="mt-0.5 block break-all font-mono text-[11px] text-theme-muted">
-                                                        {runtimeImages.join(' · ')}
-                                                    </span>
-                                                )
-                                            )}
-                                        </>
+                                        <ReviewFacts
+                                            items={[
+                                                {
+                                                    label: 'Selected',
+                                                    value: acceleratorPairs.length > 0
+                                                        ? acceleratorPairs
+                                                            .map((pair) => `${pair.label} (${ACCESS_MODE_SHORT[pair.mode] || pair.mode})`)
+                                                            .join(', ')
+                                                        : 'None (GPU drivers and device plugins skipped)',
+                                                },
+                                                ...(customVllmImage ? [{ label: 'Image', value: customVllmImage, mono: true }] : []),
+                                            ]}
+                                        />
                                     );
                                 })()}
                             </ReviewRow>
-                            <ReviewRow label="llm-d stack" mono>
-                                {(() => {
-                                    const llmDRef = stackVersions?.llm_d || cluster?.llmDRef;
-                                    const routerRef = plan?.stack?.routerVersion || stackVersions?.llm_d_router;
-                                    const gieRef = plan?.stack?.gieVersion || stackVersions?.k8s_gateway_api_inference_extension;
-                                    const ippRef = plan?.stack?.ippVersion || stackVersions?.llm_d_inference_payload_processor;
-                                    const lwsRef = plan?.stack?.lwsVersion || stackVersions?.k8s_lws;
-                                    const parts = [
-                                        llmDRef ? `llm-d ${llmDRef}` : null,
-                                        routerRef ? `router ${routerRef}` : null,
-                                        gieRef ? `GIE ${gieRef}` : null,
-                                        ippRef ? `IPP ${ippRef}` : null,
-                                        plan?.stack?.lwsEnabled !== false ? (lwsRef ? `LWS ${lwsRef}` : 'LWS') : null,
-                                        plan?.stack?.crdsEnabled !== false
-                                            ? (stackVersions?.k8s_gateway_api ? `Gateway CRDs (${stackVersions.k8s_gateway_api})` : 'Gateway CRDs')
-                                            : null,
-                                    ].filter(Boolean);
-                                    return parts.length ? parts.join(' · ') : 'Pinned stack';
-                                })()}
+                            <ReviewRow icon={Layers} label="llm-d stack">
+                                <ReviewFacts
+                                    items={[{
+                                        label: 'Version',
+                                        value: stackVersions?.llm_d || cluster?.llmDRef || 'Pinned stack',
+                                        mono: true,
+                                    }]}
+                                />
                             </ReviewRow>
-                            <ReviewRow label="Monitoring">
+                            <ReviewRow icon={Activity} label="Monitoring">
                                 {(() => {
                                     const mon = plan?.monitoring || {};
                                     const mode = mon.mode || monitoringMode || 'managed';
                                     const ns = mon.namespace || effectiveMonitoringNamespace || '—';
                                     const grafanaNs = mon.grafanaNamespace || effectiveGrafanaNamespace || ns;
-                                    const detectionFor = (key) => (componentReport?.components || []).find((item) => item.key === key);
-                                    const monitoringDecision = detectionFor('monitoring')?.action;
-                                    const grafanaDecision = detectionFor('monitoring.grafana')?.action;
-                                    const exporters = mon.installAcceleratorExporters ?? installAcceleratorExporters;
-                                    const promUrl = mon.prometheusUrl || (mode === 'existing' ? prometheusUrl.trim() : '');
-                                    const grafUrl = mon.grafanaUrl || (mode === 'existing' ? grafanaUrl.trim() : '');
-                                    const promPort = mon.prometheusNodePort ?? (mode === 'managed' && prometheusNodePort.trim() ? prometheusNodePort.trim() : null);
-                                    const grafPort = mon.grafanaNodePort ?? (mode === 'managed' && grafanaNodePort.trim() ? grafanaNodePort.trim() : null);
-                                    const monHost = mon.host || (mode === 'managed' ? monitoringHost.trim() : '');
-                                    const details = mode === 'existing'
-                                        ? [
-                                            promUrl
-                                                ? `Prometheus: ${promUrl}`
-                                                : `Prometheus: existing stack in ${ns}`,
-                                            grafUrl ? `Grafana: ${grafUrl}` : null,
-                                            `Exporters & RBAC: ${exporters ? 'on' : 'off'}`,
-                                        ]
-                                        : [
-                                            `Prometheus NodePort: ${promPort || 'auto'}`,
-                                            `Grafana NodePort: ${grafPort || 'auto'}`,
-                                            `Host/IP: ${monHost || 'auto'}`,
-                                            `Accelerator exporters: ${exporters ? 'on' : 'off'}`,
-                                        ];
                                     return (
-                                        <>
-                                            <span className="block">
-                                                {mode === 'existing' ? 'Existing monitoring' : 'Monitoring'}
-                                                {' · '}
-                                                <span className="font-mono text-[11px]">{ns}</span>
-                                                {monitoringDecision
-                                                    ? ` (${monitoringDecision === 'skip' ? 'reuse existing' : monitoringDecision === 'install' ? 'install' : monitoringDecision})`
-                                                    : ''}
-                                            </span>
-                                            <span className="mt-0.5 block text-[11px] text-theme-muted">
-                                                {`Grafana ${grafanaNs}${grafanaDecision ? ` (${grafanaDecision === 'skip' ? 'reuse existing' : grafanaDecision === 'install' ? 'install' : grafanaDecision})` : ''}`}
-                                            </span>
-                                            <span className="mt-0.5 block text-[11px] text-theme-muted">
-                                                {details.filter(Boolean).join(' · ')}
-                                            </span>
-                                        </>
+                                        <ReviewFacts
+                                            items={[
+                                                {
+                                                    label: 'Mode',
+                                                    value: mode === 'existing'
+                                                        ? 'Reuse monitoring stack already in the cluster'
+                                                        : 'Install Lens-managed monitoring stack',
+                                                },
+                                                { label: 'Namespace', value: ns, mono: true },
+                                                ...(grafanaNs !== ns ? [{ label: 'Grafana', value: grafanaNs, mono: true }] : []),
+                                            ]}
+                                        />
                                     );
                                 })()}
                             </ReviewRow>
-                            <ReviewRow label="HF_TOKEN secret">
-                                <span className="break-all font-mono text-[11px]">{`${hfSecretNamespace.trim() || '—'}/${secretName.trim() || '—'}`}</span>
-                                <span className="ml-1.5 text-[11px] text-theme-muted">
-                                    ({hfTokenStatusLabel})
-                                </span>
+                            <ReviewRow icon={KeyRound} label="HF_TOKEN secret">
+                                <ReviewFacts
+                                    items={[
+                                        {
+                                            label: 'Secret',
+                                            value: `${hfSecretNamespace.trim() || '—'}/${secretName.trim() || '—'}`,
+                                            mono: true,
+                                        },
+                                        { label: 'Status', value: hfTokenStatusLabel },
+                                    ]}
+                                />
                             </ReviewRow>
-                            <ReviewRow label="Storage">
-                                <span>{`${STORAGE_KIND_LABEL[storageKind] || storageKind} · ${storageCapacity.trim() || '—'} · `}</span>
-                                <span className="break-all font-mono text-[11px]">
-                                    {`${plan?.storage?.namespace || lensNamespace || '—'}/${plannedStorageVolumeName(wizardState) || 'auto-named'}`}
-                                </span>
-                                <span className="ml-1 break-all font-mono text-[11px] text-theme-muted">
-                                    ({storageKind === 'local-disk' ? (hostPath.trim() || '—') : `${nfsServer.trim() || '—'}:${nfsPath.trim() || '—'}`})
-                                </span>
+                            <ReviewRow icon={Database} label="Storage">
+                                <ReviewFacts
+                                    items={[
+                                        { label: 'Type', value: STORAGE_KIND_LABEL[storageKind] || storageKind },
+                                        { label: 'Capacity', value: storageCapacity.trim() || '—' },
+                                        {
+                                            label: 'Volume',
+                                            value: `${plan?.storage?.namespace || lensNamespace || '—'}/${plannedStorageVolumeName(wizardState) || 'auto-named'}`,
+                                            mono: true,
+                                        },
+                                    ]}
+                                />
                             </ReviewRow>
-                            <ReviewRow label="Model cache">
+                            <ReviewRow icon={Package} label="Model cache">
                                 {prewarmEnabled ? (
-                                    <>
-                                        Prewarm{' '}
-                                        <span className="break-all font-mono text-[11px]">
-                                            {`${repoId.trim() || '—'}@${revision.trim() || 'main'}`}
-                                        </span>
-                                    </>
+                                    <ReviewFacts
+                                        items={[
+                                            { label: 'Prewarm', value: 'Enabled' },
+                                            { label: 'Model', value: `${repoId.trim() || '—'}@${revision.trim() || 'main'}`, mono: true },
+                                        ]}
+                                    />
                                 ) : (
-                                    <span className="text-theme-muted">No prewarm</span>
+                                    <ReviewFacts items={[{ label: 'Prewarm', value: 'Disabled — model downloads on first use' }]} />
                                 )}
                             </ReviewRow>
                         </dl>
@@ -4173,29 +4903,44 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         ) : null}
                         {componentReport ? (
                             <div className="space-y-3">
-                                <ul className="divide-y divide-theme-border">
-                                    {(componentReport.components || []).map((component) => {
-                                        const { tone, label: actionLabel } = componentReportRendering(component);
-                                        return (
-                                            <li key={component.key} className="flex flex-wrap items-start justify-between gap-2 py-2 first:pt-0 last:pb-0">
-                                                <div className="min-w-0">
-                                                    <p className="text-sm text-theme-text">{component.title}</p>
-                                                    <p className="mt-0.5 break-words text-[11px] text-theme-muted">
-                                                        {component.detail || (component.namespace
-                                                            ? `${component.namespace}${component.version ? ` · ${component.version}` : ''}`
-                                                            : component.requiredVersion ? `requires ${component.requiredVersion}` : 'Not detected')}
-                                                    </p>
-                                                </div>
-                                                <Badge tone={tone} size="xs">{actionLabel}</Badge>
-                                            </li>
-                                        );
-                                    })}
-                                </ul>
-                                {componentReport.pool ? (
-                                    <p className="text-[11px] text-theme-muted">
-                                        {`Deployment pool: ${componentReport.pool.available || 0} available of ${componentReport.pool.total || 0}`}
-                                        {componentReport.pool.adminRequired ? ' · administrator script required' : ''}
+                                {(componentReport.components || []).length > 0 ? (
+                                    <ul className="divide-y divide-theme-border overflow-hidden rounded-lg border border-theme-border bg-theme-bg/20">
+                                        {(componentReport.components || []).map((component) => {
+                                            const { tone, label: actionLabel } = componentReportRendering(component);
+                                            const detail = component.detail || (component.namespace
+                                                ? `${component.namespace}${component.version ? ` · ${component.version}` : ''}`
+                                                : component.requiredVersion ? `requires ${component.requiredVersion}` : 'Not detected');
+                                            return (
+                                                <li key={component.key} className="flex items-center justify-between gap-3 px-3 py-2.5">
+                                                    <p className="min-w-0 flex-1 text-xs font-medium leading-5 text-theme-text">{component.title}</p>
+                                                    <HelpTooltip
+                                                        label={`${component.title} details`}
+                                                        align="end"
+                                                        trigger={(
+                                                            <Badge tone={tone} size="xs" tabIndex={0} className="shrink-0 cursor-help">
+                                                                {actionLabel}
+                                                            </Badge>
+                                                        )}
+                                                    >
+                                                        {detail}
+                                                    </HelpTooltip>
+                                                </li>
+                                            );
+                                        })}
+                                    </ul>
+                                ) : (
+                                    <p className="rounded-lg border border-theme-border bg-theme-bg/20 px-3 py-3 text-xs text-theme-muted">
+                                        No components detected.
                                     </p>
+                                )}
+                                {componentReport.pool && (componentReport.pool.total || 0) > 0 ? (
+                                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-theme-border bg-theme-bg/20 px-3 py-2 text-[11px]">
+                                        <span className="text-theme-muted">Deployment pool</span>
+                                        <span className="font-medium text-theme-text">
+                                            {`${componentReport.pool.available || 0} available of ${componentReport.pool.total || 0}`}
+                                            {componentReport.pool.adminRequired ? ' · administrator script required' : ''}
+                                        </span>
+                                    </div>
                                 ) : null}
                             </div>
                         ) : null}
@@ -4204,12 +4949,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             )}
 
             {stepIndex === EXECUTE_STEP_INDEX && (
-                <section aria-labelledby="wizard-execute-heading" className="space-y-4">
+                <section aria-label="Execute" className="space-y-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                         <div>
-                            <h2 id="wizard-execute-heading" className="flex items-center gap-2 text-lg font-semibold text-slate-100">
-                                <Rocket className="h-5 w-5 text-[var(--brand-accent)] dark:text-sky-400" /> Execute
-                            </h2>
                             <p className="mt-1 text-sm text-theme-muted">
                                 Checks cluster permissions for the saved plan first, then runs the user operations in
                                 dependency order and finalizes the cluster. A 403 refreshes the Orchestration administrator handoff
@@ -4332,7 +5074,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 hasToken={Boolean(executionToken)}
                                 canExecute={canExecute && !canResume}
                                 onRecheck={!finishing ? recheckPermissions : undefined}
-                                onEditSecretNamespace={!finishing ? () => { setError(''); setStepIndex(5); saveResumeStep(WIZARD_STEP_IDS[5]); } : undefined}
+                                onEditSecretNamespace={!finishing ? () => { setError(''); setStepIndex(STORAGE_STEP_INDEX); saveResumeStep(WIZARD_STEP_IDS[STORAGE_STEP_INDEX]); } : undefined}
                                 busy={permissionBusy || handoffBusy || resumeBusy}
                                 error={handoffError || permissionError}
                                 warning={handoffWarning}
@@ -4414,6 +5156,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     )}
                 </section>
             )}
+                    </div>
+                </div>
             </div>
         </Modal>
     );
