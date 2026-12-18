@@ -287,6 +287,17 @@ main span:has(> :only-child) + p.text-slate-600 {
   }
 }
 
+/* Dark mode: cluster creation wizard accents match its sky-400 step indicator. */
+.dark .cluster-create-wizard {
+  --brand-accent: var(--color-sky-400);
+  --brand-accent-hover: var(--color-sky-300);
+  --brand-accent-bg: color-mix(in srgb, var(--color-sky-400) 15%, transparent);
+}
+.dark .cluster-create-wizard input[type="checkbox"],
+.dark .cluster-create-wizard input[type="radio"] {
+  accent-color: var(--brand-accent);
+}
+
 /* Recharts hover cursor & default tooltip surfaces (override Recharts #ccc / #fff inline defaults). */
 html.dark .recharts-rectangle.recharts-tooltip-cursor,
 :root.dark .recharts-rectangle.recharts-tooltip-cursor {

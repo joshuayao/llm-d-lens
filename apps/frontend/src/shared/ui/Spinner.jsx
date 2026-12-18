@@ -27,7 +27,7 @@ export function Spinner({ size = 'sm', className }) {
     return (
         <Loader2
             aria-label="Loading"
-            className={cn('animate-spin text-emerald-600 dark:text-emerald-400', SIZES[size], className)}
+            className={cn('animate-spin text-emerald-600 dark:text-[var(--brand-accent)]', SIZES[size], className)}
         />
     );
 }

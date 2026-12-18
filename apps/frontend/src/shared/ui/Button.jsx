@@ -56,7 +56,7 @@ export const Button = React.forwardRef(function Button(
             disabled={disabled || isLoading}
             className={cn(
                 'inline-flex items-center justify-center font-medium transition-colors whitespace-nowrap',
-                'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 not-dark:focus-visible:ring-[var(--brand-accent)]',
+                'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 not-dark:focus-visible:ring-[var(--brand-accent)] dark:focus-visible:ring-[var(--brand-accent)]/50',
                 'disabled:opacity-50 disabled:pointer-events-none',
                 VARIANTS[variant],
                 SIZES[size],

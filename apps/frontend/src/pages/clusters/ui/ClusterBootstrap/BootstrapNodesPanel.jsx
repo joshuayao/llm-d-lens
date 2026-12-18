@@ -301,7 +301,7 @@ export function BootstrapNodesPanel({ onKubeconfigReady, onCancel }) {
                         <div className="col-span-2">
                             <Label className="text-[11px]">SSH private key</Label>
                             <textarea
-                                className="h-9 w-full resize-none overflow-hidden rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-theme-text placeholder:text-theme-muted transition-colors focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 dark:border-slate-700 dark:bg-slate-900"
+                                className="h-9 w-full resize-none overflow-hidden rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-theme-text placeholder:text-theme-muted transition-colors focus:border-[#037ffc] focus:outline-none focus:ring-2 focus:ring-[#037ffc]/30 dark:border-slate-700 dark:bg-slate-900 dark:focus:border-sky-400 dark:focus:ring-sky-400/40"
                                 rows={1}
                                 value={node.privateKey}
                                 onChange={(event) => updateNode(node.key, { privateKey: event.target.value, password: '' })}
@@ -453,7 +453,7 @@ export function BootstrapNodesPanel({ onKubeconfigReady, onCancel }) {
                         Run preflight
                     </Button>
                 )}
-                <Button type="button" disabled={!allPassed || !hostKeysConfirmed} onClick={startBootstrap}>
+                <Button type="button" variant="sky" disabled={!allPassed || !hostKeysConfirmed} onClick={startBootstrap}>
                     Start bootstrap
                 </Button>
                 <Button type="button" variant="ghost" onClick={onCancel}>

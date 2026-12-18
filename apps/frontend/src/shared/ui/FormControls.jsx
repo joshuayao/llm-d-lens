@@ -20,7 +20,7 @@ import { cn } from '../lib/cn';
 const fieldBase =
     'w-full rounded-lg border bg-white dark:bg-slate-900 border-[#cbd5e1] dark:border-slate-700 hover:border-[#94a3b8] dark:hover:border-slate-600 ' +
     'px-3 py-2 text-sm text-theme-text placeholder:text-theme-muted transition-colors focus:bg-white dark:focus:bg-slate-900 ' +
-    'focus:outline-none focus:ring-2 focus:ring-[#037ffc]/30 focus:border-[#037ffc] dark:focus:ring-emerald-500/40 dark:focus:border-emerald-500 ' +
+    'focus:outline-none focus:ring-2 focus:ring-[#037ffc]/30 focus:border-[#037ffc] dark:focus:ring-sky-400/40 dark:focus:border-sky-400 ' +
     'disabled:opacity-50 disabled:cursor-not-allowed';
 
 const fieldVariants = {
@@ -290,7 +290,7 @@ export const Checkbox = React.forwardRef(function Checkbox(
             type="checkbox"
             className={cn(
                 'h-4 w-4 shrink-0 rounded border-slate-300 dark:border-slate-600 accent-emerald-600',
-                'focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40',
+                'focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 dark:focus-visible:ring-[var(--brand-accent)]/40',
                 className
             )}
             {...props}
@@ -349,7 +349,7 @@ export const Radio = React.forwardRef(function Radio(
             type="radio"
             className={cn(
                 'h-4 w-4 shrink-0 border-slate-300 accent-emerald-600 dark:border-slate-600',
-                'focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40',
+                'focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 dark:focus-visible:ring-[var(--brand-accent)]/40',
                 className,
             )}
             {...props}
@@ -402,7 +402,7 @@ export function HelpTooltip({
                     aria-describedby={helpId}
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') e.stopPropagation(); }}
-                    className="inline-flex cursor-help rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                    className="inline-flex cursor-help rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 dark:focus-visible:ring-[var(--brand-accent)]/40"
                 >
                     <CircleHelp size={iconSize} aria-hidden="true" />
                 </span>
@@ -411,7 +411,7 @@ export function HelpTooltip({
                     type="button"
                     aria-label={label}
                     aria-describedby={helpId}
-                    className="inline-flex rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                    className="inline-flex rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 dark:focus-visible:ring-[var(--brand-accent)]/40"
                 >
                     <CircleHelp size={iconSize} aria-hidden="true" />
                 </button>

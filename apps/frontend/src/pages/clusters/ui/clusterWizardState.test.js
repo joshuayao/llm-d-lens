@@ -5291,3 +5291,12 @@ test('a live token never enters the repeated not_required cancel loop', () => {
         }
     }
 });
+
+test('the cluster wizard scopes its dark accent to sky-400', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    const css = readFileSync(new URL('../../../app/styles/index.css', import.meta.url), 'utf8');
+
+    assert.equal(source.match(/className="cluster-create-wizard"/g)?.length, 3);
+    assert.match(css, /\.dark \.cluster-create-wizard \{/);
+    assert.match(css, /--brand-accent: var\(--color-sky-400\);/);
+});

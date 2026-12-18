@@ -3099,7 +3099,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
 
     if (dbStatus === null) {
         return (
-            <Modal isOpen onClose={onClose} title="Add a llm-d cluster" variant="full">
+            <Modal isOpen onClose={onClose} title="Add a llm-d cluster" variant="full" className="cluster-create-wizard">
                 <div className="flex flex-col items-center gap-3 py-10 text-sm text-theme-muted">
                     {dbStatusError ? (
                         <div role="alert" className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
@@ -3122,7 +3122,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         // this wizard, so reaching this should only ever happen if the installer
         // was skipped or the bootstrap file was manually removed.
         return (
-            <Modal isOpen onClose={onClose} title="Add a llm-d cluster" variant="full">
+            <Modal isOpen onClose={onClose} title="Add a llm-d cluster" variant="full" className="cluster-create-wizard">
                 <div role="alert" className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                     Prism's database is not configured yet. Re-run the Lens installer to set it up, then reopen this wizard.
@@ -3137,6 +3137,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             onClose={finishing ? undefined : handleClose}
             title="Add a llm-d cluster"
             variant="full"
+            className="cluster-create-wizard"
             closeOnEscape={!finishing}
             footer={
                 <>
@@ -3609,7 +3610,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                     <Upload size={15} className="shrink-0 text-slate-400 dark:text-slate-500" />
                                                     <span className="flex-1 truncate text-sm text-theme-muted">{file ? file.name : 'Choose a kubeconfig file'}</span>
                                                     <input key={kubeconfigInputKey} type="file" onChange={(event) => { setFile(event.target.files?.[0] || null); setK8sCheck(null); setK8sWarning(''); }} className="hidden" id="wizard-kubeconfig-file" />
-                                                    <label htmlFor="wizard-kubeconfig-file" className="cursor-pointer rounded-md border border-emerald-500/40 px-2 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10">Browse</label>
+                                                    <label htmlFor="wizard-kubeconfig-file" className="cursor-pointer rounded-md border border-emerald-500/40 px-2 py-1 text-xs font-medium text-emerald-600 hover:bg-emerald-500/10 dark:border-sky-400/40 dark:text-sky-400 dark:hover:bg-sky-400/10">Browse</label>
                                                 </div>
                                             )}
                                         </>
@@ -3621,7 +3622,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                 href={KUBECONFIG_GUIDE_URL}
                                                 target="_blank"
                                                 rel="noopener noreferrer"
-                                                className="font-medium text-[var(--brand-accent)] underline-offset-2 hover:underline focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--brand-accent)] dark:text-cyan-300"
+                                                className="font-medium text-[var(--brand-accent)] underline-offset-2 hover:underline focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--brand-accent)]"
                                             >
                                                 How to create a kubeconfig for Lens?
                                             </a>{' '}
