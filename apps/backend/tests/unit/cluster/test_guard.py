@@ -21,7 +21,7 @@ def _cluster() -> registry.Cluster:
 def _plan():
     return normalize_plan(
         {
-            "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            "gateway": {"provider": "gke", "name": "lens-gateway"},
             "accelerators": [],
             "storage": {"kind": "none"},
             "hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway"},
@@ -143,7 +143,7 @@ def test_old_enabled_cache_plan_without_entry_id_requires_a_resave():
     cluster = _cluster()
     plan = normalize_plan(
         {
-            "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            "gateway": {"provider": "gke", "name": "lens-gateway"},
             "accelerators": [],
             "storage": {
                 "kind": "local-disk",
@@ -305,6 +305,7 @@ def test_load_plan_uses_the_draft_lens_namespace_for_a_legacy_plan():
     )
     raw = _plan().model_dump(mode="json", by_alias=True)
     raw.pop("lensNamespace", None)
+    raw["gateway"].pop("namespace", None)
     assert ClusterDao().set_provisioning_plan(cluster.id, raw) is True
 
     state = guard.load_plan(cluster.id)

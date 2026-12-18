@@ -100,6 +100,7 @@ __all__ = [
     "persist_admin_namespace_ownership",
     "render_admin_detection_lines",
     "lens_namespace_read_resources",
+    "namespace_read_resources",
 ]
 
 COMPONENT_STATE_RUNNING = "running"
@@ -1202,6 +1203,14 @@ def _plan_namespace(plan: Any) -> str:
     return str(getattr(gateway, "namespace", "") or "") or "default"
 
 
+def _gateway_namespace(plan: Any) -> str:
+    gateway = getattr(plan, "gateway", None)
+    namespace = str(getattr(gateway, "namespace", "") or "").strip()
+    if namespace:
+        return namespace
+    return str(getattr(plan, "lens_namespace", "") or "").strip()
+
+
 def lws_owned_namespaces(plan: Any) -> tuple[str, ...]:
     """Namespaces where Lens may own and upgrade the LeaderWorkerSet controller.
 
@@ -1572,7 +1581,10 @@ def _namespace_specs(plan: Any) -> list[DetectionSpec]:
     """Namespaces Lens only creates when absent; reuse is proven by any read in them."""
     namespaces: list[str] = []
     gateway = getattr(plan, "gateway", None)
+    gateway_namespace = _gateway_namespace(plan)
     if getattr(gateway, "namespace_mode", "") == "create":
+        namespaces.append(gateway_namespace)
+    if gateway_namespace != _plan_namespace(plan) and getattr(plan, "lens_namespace_mode", None) == "create":
         namespaces.append(_plan_namespace(plan))
     secret = getattr(plan, "hf_token_secret", None)
     if getattr(secret, "secret_namespace_mode", "") == "create":
@@ -1658,7 +1670,7 @@ def _gateway_instance_spec(plan: Any) -> DetectionSpec | None:
     return DetectionSpec(
         key="gateway.manifests",
         title="Shared inference Gateway",
-        namespace=_plan_namespace(plan),
+        namespace=_gateway_namespace(plan),
         kind="gateway",
         object_name=name,
         preferred_name=stored_class or expected_class,
@@ -1703,7 +1715,7 @@ def _gateway_authz_spec(plan: Any, *, cluster_id: str | None = None) -> Detectio
     return DetectionSpec(
         key="gateway.authz",
         title="Gateway ext_authz",
-        namespace=_plan_namespace(plan),
+        namespace=_gateway_namespace(plan),
         kind="authz",
         api_group=api_group,
         names=resources,
@@ -1749,7 +1761,7 @@ def component_specs(plan: Any, *, cluster_id: str | None = None) -> tuple[Detect
             DetectionSpec(
                 key="ipp",
                 title="Inference Payload Processor",
-                namespace=_plan_namespace(plan),
+                namespace=_gateway_namespace(plan),
                 kind="deployment",
                 required_version=(getattr(stack, "ipp_version", None) or inference_payload_processor_version()),
                 name_contains=("payload-processor", "lens-ipp"),
@@ -1841,12 +1853,12 @@ def versioned_component_requirements(plan: Any) -> dict[str, VersionedComponentR
     return requirements
 
 
-def lens_namespace_read_resources(plan: Any, namespace: str) -> tuple[tuple[str, str], ...]:
-    """``(api_group, resource)`` reads the edit identity needs in the lens namespace.
+def namespace_read_resources(plan: Any, namespace: str) -> tuple[tuple[str, str], ...]:
+    """``(api_group, resource)`` reads the edit identity needs in one plan namespace.
 
-    Derived from the detection specs whose namespace is the lens namespace, so a
-    component Lens owns there is detected with namespace-scoped reads instead of
-    an unreadable cluster-wide list. Only read verbs are implied; secrets are
+    Derived from the detection specs whose namespace matches, so a component
+    Lens owns there is detected with namespace-scoped reads instead of an
+    unreadable cluster-wide list. Only read verbs are implied; secrets are
     deliberately not included.
     """
     if not namespace:
@@ -1865,6 +1877,11 @@ def lens_namespace_read_resources(plan: Any, namespace: str) -> tuple[tuple[str,
         if spec.kind == "authz" and spec.namespace == namespace and spec.api_group:
             resources.update((spec.api_group, resource) for resource in spec.names)
     return tuple(sorted(resources))
+
+
+def lens_namespace_read_resources(plan: Any, namespace: str) -> tuple[tuple[str, str], ...]:
+    """Backward-compatible alias for :func:`namespace_read_resources`."""
+    return namespace_read_resources(plan, namespace)
 
 
 def operation_component_key(operation: Any) -> str | None:
@@ -3841,7 +3858,7 @@ async def _plan_live_gateway_uid(runner: Any, plan: Any, cluster_id: str | None)
     """Live UID of the plan's shared Gateway, accepted only when unowned."""
     gateway = getattr(plan, "gateway", None)
     name = str(getattr(gateway, "name", "") or "").strip()
-    namespace = str(getattr(plan, "lens_namespace", "") or "").strip()
+    namespace = _gateway_namespace(plan)
     if not name or not namespace or not callable(getattr(runner, "run", None)):
         return None
     try:

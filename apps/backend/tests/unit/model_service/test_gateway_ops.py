@@ -4103,6 +4103,7 @@ async def test_gateway_repair_script_grants_authz_read_and_writes_the_record(mon
     cluster_id = "cluster-repair-rbac"
     cluster = SimpleNamespace(
         id=cluster_id,
+        lens_namespace="lens-gateway",
         gateway_provider="istio",
         gateway_namespace="lens-gateway",
         gateway_name="lens-inference-gateway",
@@ -4329,6 +4330,7 @@ async def test_permitted_member_docs_are_not_pending_and_handoff_grants_future_r
     )
     cluster = SimpleNamespace(
         id=cluster_id,
+        lens_namespace="lens-gateway",
         gateway_provider="istio",
         gateway_namespace="lens-gateway",
         gateway_name="lens-inference-gateway",
@@ -10267,3 +10269,137 @@ async def test_reachable_gateway_base_url_keeps_configured_api_host_urls(monkeyp
     )
     assert url_global == "http://10.112.228.229/v1"
     assert reachable_global is True
+
+
+@pytest.mark.asyncio
+async def test_read_admin_record_data_reads_from_the_lens_namespace(monkeypatch):
+    commands: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, **_kwargs):
+            command = [str(item) for item in argv]
+            commands.append(command)
+            return _Result(stdout=json.dumps({"data": {"status": "complete"}}))
+
+    monkeypatch.setattr(gateway_ops_module, "lens_namespace_for", lambda _cid: "lens-control")
+    service = GatewayOpsService(runner_factory=lambda _cid: _Runner())
+
+    data = await service._read_admin_record_data("cluster-a")
+
+    assert data == {"status": "complete"}
+    assert commands[0] == [
+        "kubectl",
+        "get",
+        "configmap",
+        "lens-admin-verification",
+        "-n",
+        "lens-control",
+        "-o",
+        "json",
+    ]
+
+
+def test_handoff_script_writes_the_admin_record_in_the_lens_namespace():
+    script = GatewayOpsService._build_handoff_script(
+        cluster_id="cluster-a",
+        gw_ns="gateway-data",
+        mode="routes",
+        desired_hash="a" * 64,
+        marker_namespace="lens-edit",
+        marker_name="lens-ms-handoff-" + "a" * 16,
+        apply_docs=[
+            {
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {
+                    "name": "route",
+                    "namespace": "gateway-data",
+                    "annotations": {"lens.llm-d.ai/authz": "true"},
+                },
+            }
+        ],
+        delete_items=[],
+        epp_targets=[],
+        ipp_release=None,
+        gw_name="lens-inference-gateway",
+        gw_provider="istio",
+        lens_namespace="lens-control",
+    )
+
+    assert "LENS_INSTALL_NAMESPACE=lens-control" in script
+    assert 'kubectl patch configmap lens-admin-verification -n "$LENS_INSTALL_NAMESPACE"' in script
+    assert 'kubectl get configmap lens-admin-verification -n "$LENS_INSTALL_NAMESPACE"' in script
+    assert '-n "$GATEWAY_NAMESPACE" --type merge' not in script
+    assert '"component.gateway.authz.namespace":"gateway-data"' in script
+
+
+@pytest.mark.asyncio
+async def test_model_service_route_rbac_names_the_role_for_the_target_namespace(monkeypatch):
+    async def subject(_cluster_id, **_kwargs):
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    monkeypatch.setattr("llm_d_lens.cluster.evaluator.detect_kubeconfig_subject", subject)
+    service = GatewayOpsService(runner_factory=lambda _cid: _FakeRunner([]))
+    caps = gateway_ops_module.ClusterGatewayCapabilities(
+        can_manage_gateway_infra=False,
+        can_manage_gateway_config=True,
+        can_reconcile_routes=False,
+        can_read_gateway_namespace=False,
+        can_read_authz_policy=False,
+        access_mode="non_admin",
+        permitted_member_namespaces=frozenset(),
+        probe_conclusive=True,
+    )
+
+    warnings: list[str] = []
+    gateway_lines = await service._model_service_route_rbac_lines(
+        "abcdef123456",
+        "gateway-data",
+        caps=caps,
+        warnings=warnings,
+        provider="istio",
+        lens_namespace="lens-control",
+    )
+    gateway_text = "\n".join(gateway_lines)
+    assert "lens-gateway-operator-abcdef12" in gateway_text
+    assert "lens-namespace-operator" not in gateway_text
+    assert "namespace: gateway-data" in gateway_text
+    assert any("kubectl auth reconcile" in line for line in gateway_lines)
+
+    lens_lines = await service._model_service_route_rbac_lines(
+        "abcdef123456",
+        "lens-control",
+        caps=caps,
+        warnings=warnings,
+        provider="istio",
+        lens_namespace="lens-control",
+    )
+    lens_text = "\n".join(lens_lines)
+    assert "lens-namespace-operator" in lens_text
+    assert "lens-gateway-operator" not in lens_text
+
+
+@pytest.mark.asyncio
+async def test_node_port_owner_uses_the_stored_gateway_namespace(monkeypatch):
+    cluster = SimpleNamespace(
+        gateway_namespace="gateway-data",
+        gateway_provider="istio",
+        gateway_name="lens-inference-gateway",
+    )
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr("llm_d_lens.cluster.registry.get_cluster", lambda _cid: cluster)
+    service = GatewayOpsService()
+    gateway_service = AsyncMock(return_value=("gateway-data", "lens-inference-gateway"))
+    owner = AsyncMock(return_value=None)
+    monkeypatch.setattr(service, "_gateway_service", gateway_service)
+    monkeypatch.setattr(service, "_node_port_owner", owner)
+
+    assert await service.node_port_owner("cluster-a", 30080) is None
+    gateway_service.assert_awaited_once_with("cluster-a", "gateway-data", "lens-inference-gateway", "istio")

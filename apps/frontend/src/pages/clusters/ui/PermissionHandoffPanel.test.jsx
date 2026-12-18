@@ -1285,7 +1285,7 @@ test('isClusterStatusLoading covers initial load, cluster switch, explicit refre
 
 test('OptimizationClusterOverview wires ModulePage loading, silent polling, and keeps modals outside ModulePage', () => {
     const source = fs.readFileSync(new URL('./OptimizationClusterOverview.jsx', import.meta.url), 'utf8');
-    assert.match(source, /<ModulePage className="cluster-page" loading=\{clusterStatusLoading\} loadingLabel="Loading cluster status…">/);
+    assert.match(source, /<ModulePage className="cluster-page" loading=\{clusterStatusLoading\} loadingLabel="Loading cluster status…" contentClassName="flex min-h-\[var\(--workspace-height,100dvh\)\] flex-col">/);
     assert.match(source, /usePolling\(\(\) => refreshClusters\(\{ quiet: true \}\)\)/);
     assert.match(source, /if \(clusterStatusLoading\) setOpenActions\(null\);/);
     assert.match(source, /setSettledOverviewKey\(''\);/);
@@ -1301,6 +1301,32 @@ test('OptimizationClusterOverview wires ModulePage loading, silent polling, and 
     assert.ok(editModalUse > modulePageClose);
     assert.ok(deleteModalUse > modulePageClose);
     assert.ok(maintenanceModalUse > modulePageClose);
+});
+
+test('OptimizationClusterOverview shows one compact empty state instead of the split layout when no clusters exist', () => {
+    const source = fs.readFileSync(new URL('./OptimizationClusterOverview.jsx', import.meta.url), 'utf8');
+    assert.match(source, /const clustersEmpty = !clusters\.length && !clustersLoading;/);
+    const emptyBranchStart = source.indexOf('{clustersEmpty ? (');
+    const splitLayoutStart = source.indexOf('\n                ) : (\n', emptyBranchStart);
+    assert.ok(emptyBranchStart !== -1);
+    assert.ok(splitLayoutStart > emptyBranchStart);
+    const emptyBranch = source.slice(emptyBranchStart, splitLayoutStart);
+    assert.match(emptyBranch, /<div className="flex flex-1 flex-col gap-4">/);
+    assert.match(emptyBranch, /<ClusterErrorAlert message=\{clusterListError \|\| error\} \/>/);
+    assert.match(emptyBranch, /<Panel padding="sm" className="flex flex-1 flex-col shadow-none sm:p-6">/);
+    assert.match(emptyBranch, /<EmptyState\s+className="flex-1 px-4 py-8 sm:px-6 sm:py-12"/);
+    assert.match(emptyBranch, /onClick=\{openCreate\}/);
+    assert.match(emptyBranch, /<Plus size=\{14\} \/>Add a llm-d cluster</);
+    assert.equal((emptyBranch.match(/<Button\b/g) || []).length, 1);
+    assert.doesNotMatch(emptyBranch, /Search clusters by name|Target cluster|lg:grid-cols-\[18rem_minmax\(0,1fr\)\]|Deploy a model/);
+
+    const splitLayout = source.slice(splitLayoutStart, source.indexOf('</ModulePage>'));
+    assert.match(splitLayout, /lg:grid-cols-\[18rem_minmax\(0,1fr\)\]/);
+    assert.match(splitLayout, /Target cluster/);
+    assert.match(splitLayout, /Search clusters by name/);
+    assert.equal((splitLayout.match(/onClick=\{openCreate\}/g) || []).length, 1);
+    assert.match(splitLayout, /<Button variant="sky" size="sm" className="shrink-0" onClick=\{openCreate\}><Plus size=\{14\} \/>Add<\/Button>/);
+    assert.doesNotMatch(splitLayout, /title="No clusters yet"/);
 });
 
 test('advisory-only reports render a neutral optional section with download and re-check controls without a token', () => {

@@ -39,27 +39,55 @@ ClusterRole、ClusterRoleBinding、替换 kubeconfig 或专用 Lens 身份。编
 operation 可能需要编排平台管理员；Lens 会把它们作为单独的移交展示，而不是要求更宽的
 凭据。
 
-每个集群的所有带命名空间的 Lens 组件都安装在一个命名空间中，并在向导中选择
-（**Lens namespace**，必填，例如 `lens-system-283db094`）。其中包括 Gateway provider、共享 Gateway 与鉴权资源、
-IPP、LWS、加速器驱动与 exporter、监控栈、HF token Secret、模型缓存 home PVC 与
-Job，以及镜像预拉取 DaemonSet。未显式指定命名空间的新存储卷也默认使用该命名空间。
-对于非管理员用户，编排平台管理员引导脚本会创建命名空间级 `Role` 和
-`RoleBinding`（存储使用 `lens-storage-operator`，并包含
-`lens-namespace-operator` 权限），使 kubeconfig 无需手动配置 RBAC。
+Lens 为每个集群使用两个逻辑命名空间，均在向导中选择：
+
+- **Lens namespace**（必填，例如 `lens-system-283db094`）是控制面命名空间，保存 Lens
+  安装的 provider 控制面 release、节点 inotify DaemonSet、KEDA/LWS、加速器驱动与
+  exporter、存储 PV/PVC 与模型缓存 Job、HF token Secret、监控栈、
+  `lens-admin-verification` 管理员记录以及 handoff marker。未显式指定命名空间的新存储卷
+  默认使用该命名空间。
+- **Gateway namespace**（可选，默认跟随 Lens 命名空间）是数据面命名空间。当它与 Lens
+  命名空间不同时，保存共享 Gateway 自定义资源及 provider 配套对象、ext_authz
+  Service/Endpoints 与策略、exposure 发现目标、IPP Helm release，以及 model-service
+  路由、model map 和 ConfigMap。两个命名空间相等时行为不变：所有带命名空间的组件都安装在
+  同一个 Lens 命名空间中。
+
+在 plan 中，`gateway.namespace` 可选：省略或为空表示“跟随 Lens 命名空间”，实际生效值保存在
+`plan.gateway.namespace` 并镜像到集群记录的 `gatewayNamespace`。当两个命名空间不同时，
+`plan.lensNamespaceMode`（`create` | `existing`）区分由 Lens 创建的 Lens 命名空间与复用的
+Lens 命名空间；两者相等时它跟随 `gateway.namespaceMode`，且不参与 canonical plan
+JSON/hash（`PLAN_VERSION` 不变）。
+
+Gateway namespace 必须是长度不超过 63 的 DNS-1123 标签，不能以保留的 `lens-deploy-`
+池前缀开头；在 `create` 模式下不能是受保护的集群命名空间（`default`、`kube-system`、
+`kube-public`、`kube-node-lease`、`istio-system`、`envoy-gateway-system`、
+`envoy-ai-gateway-system`、`agentgateway-system`），kubeconfig 自身命名空间除外。在
+`existing`（复用）模式下这些受保护命名空间可以使用，因为 Lens 只复用它们而不会在其中安装
+新的栈。
+
+对于非管理员用户，编排平台管理员引导脚本会创建命名空间级 `Role` 和 `RoleBinding`
+（存储使用 `lens-storage-operator`，Lens 命名空间使用 `lens-namespace-operator`；
+Gateway 命名空间与 Lens 命名空间不同时，还在 Gateway 命名空间创建
+`lens-gateway-operator-<cluster8>`），使 kubeconfig 无需手动配置 RBAC。
 
 Lens 命名空间必须是长度不超过 63 的 DNS-1123 标签。它不能是受保护的集群命名空间
 （`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、
 `envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`），除非它是
 kubeconfig 自身命名空间；也不能使用保留的 `lens-deploy-` 池前缀。集群 finalize、
-执行已开始或 operation ledger 非空后，命名空间不可更改：**Edit cluster** 和保存计划
-会返回 `409 lens_namespace_immutable`，API 会报告 `lensNamespaceImmutable`。在向导
+执行已开始或 operation ledger 非空后，Lens 命名空间不可更改：`PATCH /clusters/{id}` 和保存计划
+会返回 `409 lens_namespace_immutable`，API 会报告 `lensNamespaceImmutable`。Gateway
+命名空间在同一时刻变为不可更改；此后修改会返回 `409 gateway_namespace_immutable`。在向导
 中，不可变后 **General Settings** 中的 Lens namespace 字段会被禁用并显示说明；后续步骤以
 只读方式展示命名空间，但 HF token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式
 命名空间。
-同一 Kubernetes API 服务器上的两个存活集群不能共享 Lens 命名空间：Lens 返回
-`409 lens_namespace_in_use` 并指出另一个集群、其 `createdAt`，若对方是未完成 draft
-还包含 `action: "discard-draft"`；向导会提供 **Discard that draft**。删除该集群后
+同一 Kubernetes API 服务器上的两个存活集群不能将同一命名空间用作 Lens 命名空间或
+Gateway 命名空间：Lens 命名空间冲突返回 `409 lens_namespace_in_use`，Gateway 命名空间
+冲突返回 `409 gateway_namespace_in_use`，并指出另一个集群、其 `createdAt`，若对方是未完成
+draft 还包含 `action: "discard-draft"`；向导会提供 **Discard that draft**。删除该集群后
 命名空间可重新使用；不同 API 服务器可以使用相同名称。
+
+当 `PATCH /clusters/{id}` 修改 Lens 命名空间时，原本使用默认值或与旧
+Lens 命名空间相同的 Gateway 命名空间会跟随变化；显式指定的不同 Gateway 命名空间保持不变。
 
 部署不会自行创建命名空间。配置部署时，Lens 会从集群的部署命名空间池
 （`lens-deploy-01` … `lens-deploy-NN`）中锁定一个命名空间；参见
@@ -71,18 +99,19 @@ kubeconfig 自身命名空间；也不能使用保留的 `lens-deploy-` 池前�
 
 | 命名空间 | Lens 用途 |
 | --- | --- |
-| Lens 命名空间（`<lens-namespace>`） | Gateway、ext_authz、IPP、镜像预拉取、HF Secret、模型缓存 home PVC 与 Job、dashboard、全新 LeaderWorkerSet controller 安装以及管理员验证记录。 |
+| Lens 命名空间（`<lens-namespace>`） | provider 控制面 release、节点 inotify DaemonSet、KEDA/LWS、加速器驱动与 exporter、存储 PV/PVC 与模型缓存 Job、HF Secret、镜像预拉取、dashboard、监控栈、全新 LeaderWorkerSet controller 安装、`lens-admin-verification` 管理员记录以及 handoff marker。 |
+| Gateway 命名空间（`<gateway-namespace>`，默认跟随 Lens 命名空间） | 共享 Gateway 自定义资源与 provider 配套对象、ext_authz Service/Endpoints 与策略、exposure 发现目标、IPP Helm release，以及 model-service HTTPRoute、model map 和 ConfigMap。 |
 | 部署池（`lens-deploy-01` … `lens-deploy-NN`） | 部署工作负载、声明 Lease 以及 Simulation/Evaluation Pod。旧版本遗留的 satellite PVC 可能仍作为被容忍的基线存在。 |
 | 复用的监控命名空间 | ClusterIP Prometheus 的 `services`/`pods` 读取和 `pods/portforward`。 |
 | kubeconfig 的 `namespace:` | 管理员交接与清理 marker。 |
 
-不需要 provider 系统命名空间（`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、NFD/DRA 驱动命名空间、`kube-system` 或 `default`。Lens 只在检测时读取它们，并回退到 API discovery、管理员验证记录或 `unknown`；在那里安装或修复属于管理员脚本工作。Lens 拥有的 LeaderWorkerSet controller 命名空间包括计划统一的 Lens 命名空间（`plan.lens_namespace`）和旧版固定命名空间 `lws-system`。已存在于其中任一命名空间的 controller 会在其自身命名空间中原位升级（不迁移，也不产生重复 release 或 controller）；位于其他真正外部命名空间的 controller 则保持 fail-closed **version-mismatch**，绝不自动升级。全新安装始终以计划 Lens 命名空间为目标。
+不需要 provider 系统命名空间（`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、NFD/DRA 驱动命名空间、`kube-system` 或 `default`。Lens 只在检测时读取它们，并回退到 API discovery、管理员验证记录或 `unknown`；在那里安装或修复属于管理员脚本工作。Lens 拥有的 LeaderWorkerSet controller 命名空间包括计划的 Lens 命名空间（`plan.lens_namespace`）和旧版固定命名空间 `lws-system`。已存在于其中任一命名空间的 controller 会在其自身命名空间中原位升级（不迁移，也不产生重复 release 或 controller）；位于其他真正外部命名空间的 controller 则保持 fail-closed **version-mismatch**，绝不自动升级。全新安装始终以计划 Lens 命名空间为目标。
 
 由于该身份通常无法执行集群级 Secret list，`GET /api/cluster/model-secrets` 只扫描 Lens 命名空间、HF Secret 命名空间和 kubeconfig 自身命名空间，并返回 `partial: true` 及警告；这只影响模型 Secret 选择器。
 
-Kubernetes `edit` 不包含 Gateway API、Gateway API Inference Extension、`llm-d.ai`、Istio/Envoy 策略、`monitoring.coreos.com` 或 RBAC。因此 Lens 通过管理员脚本生成这些命名空间 Role：Lens 命名空间中的 `lens-namespace-operator`、每个池命名空间中的 `lens-deployment-operator`，以及复用监控命名空间中的 `lens-monitoring-operator-<hash>`。
+Kubernetes `edit` 不包含 Gateway API、Gateway API Inference Extension、`llm-d.ai`、Istio/Envoy 策略、`monitoring.coreos.com` 或 RBAC。因此 Lens 通过管理员脚本生成这些命名空间 Role：Lens 命名空间中的 `lens-namespace-operator`、独立 Gateway 命名空间中的 `lens-gateway-operator-<cluster8>`（覆盖该命名空间中的路由写入/HTTPRoute/authz/IPP 读写；没有 marker 规则）、每个池命名空间中的 `lens-deployment-operator`，以及复用监控命名空间中的 `lens-monitoring-operator-<hash>`。
 
-**可选：只读发现 Role。** 在 Lens 命名空间中授予这个小 Role，可让向导发现并复用已有 Gateway、策略和 monitor。请删除集群未服务的 API group/资源规则（`kubectl api-resources --api-group=<group>`）；例如 `agentgateway.dev` 通常不存在。仅当该 group 被服务时，才添加 `agentgateway.dev` 的 `agentgatewaypolicies` 规则。
+**可选：只读发现 Role。** 在 Lens 命名空间中（配置了独立 Gateway 命名空间时，也在该命名空间中）授予这个小 Role，可让向导发现并复用已有 Gateway、策略和 monitor。请删除集群未服务的 API group/资源规则（`kubectl api-resources --api-group=<group>`）；例如 `agentgateway.dev` 通常不存在。仅当该 group 被服务时，才添加 `agentgateway.dev` 的 `agentgatewaypolicies` 规则。
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -125,7 +154,7 @@ roleRef:
   name: lens-discovery-reader
 ```
 
-没有该 Role 时向导会提示：*“No readable Gateway was found in the namespace; if one exists, the kubeconfig cannot list it. Choose the Gateway name and provider manually.”* 手动输入 Gateway 名称与 provider，运行一次生成的 `lens-namespace.rbac` 管理员脚本并点击 **Re-check**；随后 Lens 通过已授予的 Role 管理该 Gateway。
+没有该 Role 时向导会提示：*“No readable Gateway was found in the namespace; if one exists, the kubeconfig cannot list it. Choose the Gateway name and provider manually.”* 手动输入 Gateway 名称与 provider，运行一次生成的管理员脚本（`lens-namespace.rbac`；Gateway 命名空间独立时为 `gateway-namespace.rbac`）并点击 **Re-check**；随后 Lens 通过已授予的 Role 管理该 Gateway。
 
 **长期 token。** `kubernetes.io/service-account-token` Secret 不会自动过期；`kubectl create token <sa-name> -n <sa-namespace>` 则创建短期 token。若 ServiceAccount 或其命名空间被删除，token 会失效，Lens 会报告 kubeconfig 凭据无效或已过期。
 
@@ -171,7 +200,7 @@ EOF
 仅在列出的命名空间中绑定内置 `edit` ClusterRole。若 token 的 subject 与 Lens 检测到的 kubeconfig subject 不同，也把 Lens 自己的 Role 绑定给它。不需要 ClusterRoleBinding；新的池或 Lens 命名空间由 Lens 管理员脚本授权。
 
 ```bash
-for ns in <lens-namespace> lens-deploy-01 lens-deploy-02 <monitoring-namespace>; do
+for ns in <lens-namespace> <gateway-namespace> lens-deploy-01 lens-deploy-02 <monitoring-namespace>; do
   kubectl create rolebinding lens-edit \
     --clusterrole=edit \
     --serviceaccount=<sa-namespace>:<sa-name> \
@@ -183,6 +212,11 @@ kubectl create rolebinding lens-operator \
   --role=lens-namespace-operator \
   --serviceaccount=<sa-namespace>:<sa-name> \
   --namespace=<lens-namespace>
+# 仅当 Gateway 命名空间与 Lens 命名空间不同时：
+kubectl create rolebinding lens-gateway-operator \
+  --role=lens-gateway-operator-<cluster8> \
+  --serviceaccount=<sa-namespace>:<sa-name> \
+  --namespace=<gateway-namespace>
 kubectl create rolebinding lens-deployment-operator \
   --role=lens-deployment-operator \
   --serviceaccount=<sa-namespace>:<sa-name> \
@@ -207,8 +241,13 @@ kubectl create rolebinding lens-monitoring-operator \
 随后在 **Onboard cluster**（选择 provider ——
 目前提供 Kubernetes，OpenShift 即将推出 —— 并上传 kubeconfig 或通过 Kubespray 创建新集群）
 之后，Lens 会先检查所选 Lens 命名空间，再询问计划的其余部分。在 **Gateway** 步骤中，先通过
-**Select provider** 选择 provider；其余网关设置（现有 Gateway、名称、暴露端口、主机/IP 和 Lens
-地址）位于默认收起的 **Customize gateway** 子步骤中，展开即可编辑。在 **Accelerator** 步骤中，先在 **Select accelerator** 下选择集群拥有的加速器（默认选中第一个受支持的加速器），再在 **Select device plugin** 下为每个已选加速器选择访问模式（DRA 或 Device plugin，默认选中第一个受支持的模式）；已复用的加速器会以摘要显示。至少需要选择一个加速器。只有
+**Select provider** 选择 provider。**Gateway namespace** 字段用于设置 Gateway 命名空间：
+留空即跟随 Lens 命名空间（占位符为 `Same as Lens namespace (<lens namespace>)`），也可以输入
+另一个 DNS-1123 标签以拆分数据面。命名空间不可更改后该字段会被禁用；在 `create` 模式下，
+无效或受保护的命名空间会显示校验错误。修改命名空间会重新运行 gateway/authz 的复用检查
+（检查缓存键包含 Gateway 命名空间）；恢复 draft 会还原 Gateway 命名空间与模式，**Review**
+会显示实际生效的 Gateway 命名空间。其余网关设置（现有 Gateway、名称、暴露端口、主机/IP 和
+Lens 地址）位于默认收起的 **Customize gateway** 子步骤中，展开即可编辑。在 **Accelerator** 步骤中，先在 **Select accelerator** 下选择集群拥有的加速器（默认选中第一个受支持的加速器），再在 **Select device plugin** 下为每个已选加速器选择访问模式（DRA 或 Device plugin，默认选中第一个受支持的模式）；已复用的加速器会以摘要显示。至少需要选择一个加速器。只有
 已证明的值才会预填：Gateway、加速器、监控/Grafana、已有 HF Secret（仅名称和命名空间，
 绝不含值）、保留存储以及 authz/预拉取选择。每个组件会说明来自实时检测、管理员验证、
 较早的管理员交接，还是未知。后续复用的步骤显示为紧凑的 **Reused from** `<namespace>`
@@ -221,7 +260,11 @@ LeaderWorkerSet controller）只有在已安装版本与固定版本匹配时才
 情况下继续并执行计划。保留的存储卷会作为 adopted volume 提供；只有
 保留 PV 的源无法读取时 Lens 才询问 hostPath/NFS，并记录是否由你提供。
 
-管理员准备的普通 llm-d 命名空间默认复用，不会再次要求安装。Lens 接受 controller 匹配计划
+管理员准备的普通 llm-d 命名空间默认复用，不会再次要求安装。复用检查
+（`POST /clusters/{id}/inspect-lens-namespace`）接受可选的 `gatewayNamespace`；`exists`
+表示 Lens 命名空间是否存在，`gatewayExists` 表示 Gateway 命名空间是否存在（响应返回实际
+生效的 `gatewayNamespace`）。Gateway 候选、Gateway 组件和 authz 来自 Gateway 命名空间；
+加速器、监控、HF Secret、存储和 inotify 仍来自 Lens 命名空间。Lens 接受 controller 匹配计划
 provider 的任意 GatewayClass，记录其 `gatewayClassName`，绝不应用或重写外部 Gateway，只在
 其周围添加 Lens IPP、authz 和 route 资源。未标记的 Bound PVC 作为默认采用的管理员存储提供，
 `namespaceMode: existing` 且保留 `storageName`。可复用步骤隐藏在紧凑摘要后；只有候选歧义或
@@ -240,7 +283,11 @@ unknown 需要同一集群或同一 Gateway UID 的管理员证据，否则重�
 授予 policy 读取权限并记录 UID；UID 只为已 finalize 的集群持久化，draft 永不记录。
 管理员检测器在运行时应用同一规则。当共享 Gateway 位于 Lens
 命名空间时，`lens-namespace-operator` Role 还会授予 HTTPRoute 和 ConfigMap 写权限；复用缺少
-这些权限的命名空间会加入 `lens-namespace.rbac` 管理员步骤。
+这些权限的命名空间会加入 `lens-namespace.rbac` 管理员步骤。当 Gateway 命名空间独立时，
+Lens 命名空间的 `lens-namespace-operator` 与 Gateway 命名空间的按集群
+`lens-gateway-operator-<cluster8>` 共同分担授权：gateway Role 覆盖该命名空间的路由写入、
+HTTPRoute/authz/IPP 读写，且没有 marker 规则；复用缺少必要授权的命名空间会加入
+`lens-namespace.rbac` 和/或 `gateway-namespace.rbac`。管理员脚本在需要时会生成两个 Role 块。
 
 采用的管理员 PVC/PV 对 Lens 只读：绝不重标记、注解或替换；删除卷时保留 PVC/PV 和文件，只
 移除旧版本遗留的 Lens 标签 satellite 对象。对 Lens 未创建的命名空间选择**删除 Lens 命名空间**只会移除其中 Lens
@@ -401,9 +448,11 @@ operation 时（例如重新注册并复用已有命名空间，但新集群的 
 并要求重新生成并运行最新脚本。命名空间检查在 SSAR 前去重，因此 cluster-admin 通配符不会产生错误的 `lens-namespace.rbac` 步骤。
 
 当共享 Gateway 位于 Lens 命名空间时，同一步骤还覆盖 model-service 的 HTTPRoute 和
-ConfigMap 写权限。model-service 交接脚本使用 `kubectl auth reconcile` 增量扩展 Role，
-不会移除已有授权；由 Lens 在线应用到成员命名空间的 `ReferenceGrant` 和
-`InferenceModelRewrite` 不会列为待处理的管理员工作。
+ConfigMap 写权限。当 Gateway 命名空间独立时，合成的 **Grant Gateway namespace permissions**
+（`gateway-namespace.rbac`）步骤会在 Gateway 命名空间创建 `lens-gateway-operator-<cluster8>`
+以覆盖这些路由/authz/IPP 读写。model-service 交接脚本针对该 Gateway 命名空间的 Role 使用
+`kubectl auth reconcile` 增量扩展，不会移除已有授权；由 Lens 在线应用到成员命名空间的
+`ReferenceGrant` 和 `InferenceModelRewrite` 不会列为待处理的管理员工作。
 
 marker 由编辑身份读取。当 marker 位于 Lens 命名空间时，`lens-namespace-operator` 包含仅针对
 当前 `lens-admin-handoff-<plan hash>` ConfigMap 的 `get` 名称限定规则；否则 Lens 会在 marker
@@ -482,7 +531,7 @@ draft，运行 **Preflight**，然后再次执行 operation 列表。仅有完�
 ## 修改集群设置
 
 1. 选择集群，点击 **Edit cluster（编辑集群）**。
-2. 修改名称、描述、代理、**HF_TOKEN secret**、**vLLM image**（`vllmImage`，或重置为空以使用所选硬件配置文件的 `runtime_image` 默认值）、模型网关设置或监控设置。托管监控的端点与 NodePort 会自动发现并以只读方式展示；注册的 Lens 命名空间本身固定不变。
+2. 修改名称、描述、代理、**HF_TOKEN secret**、**vLLM image**（`vllmImage`，或重置为空以使用所选硬件配置文件的 `runtime_image` 默认值）、模型网关设置或监控设置。托管监控的端点与 NodePort 会自动发现并以只读方式展示。**Edit cluster** 不会修改 Lens 或 Gateway 命名空间：它们在创建向导中（或在不可更改前通过 `PATCH /clusters/{id}`）选择，集群 finalize 后即固定不变（finalize、执行开始或 operation ledger 非空后修改会返回 `409 lens_namespace_immutable` / `409 gateway_namespace_immutable`）。
 3. 点击 **Save changes（保存更改）**，确认新值已显示。
 
 组件版本由 Lens 发布版本提供，不能在此处修改。
@@ -591,7 +640,7 @@ LeaderWorkerSet controller（`lws.controller`）。它们会报告版本元数�
 （非降级）；已安装版本比固定版本新或无法解析时为阻塞性的 `version-mismatch` 错误，
 Lens 绝不降级。LWS controller 版本信号优先级为 Deployment 标签
 `app.kubernetes.io/version`，其次为检测到的 controller 命名空间中的 Helm release
-`appVersion`，最后为容器镜像 tag。Lens 拥有的 controller 命名空间包括计划统一的 Lens
+`appVersion`，最后为容器镜像 tag。Lens 拥有的 controller 命名空间包括计划的 Lens
 命名空间（`plan.lens_namespace`）和旧版固定命名空间 `lws-system`：已存在于其中任一
 命名空间的 controller 在健康且版本匹配固定版本时复用，较旧时在同一命名空间中原位升级
 （不迁移，也不产生重复 release 或 controller）。位于其他真正外部命名空间的
@@ -662,11 +711,16 @@ draft 可以丢弃；活动集群使用正常删除流程。
 ## 删除集群注册
 
 1. 打开集群的 **Actions → Delete cluster（操作 → 删除集群）**。
-2. 按需勾选三个相互独立的清理选项（默认全部不勾选）：清理池命名空间中的部署资源、
-   删除 Lens 命名空间及其组件、删除 Lens 能够证明由自己创建的集群级 CRD。保留部署
-   同时删除 Lens 命名空间或 CRD 时会收到警告，因为这些部署会停止工作。
+2. 按需勾选相互独立的清理选项（默认全部不勾选）：清理池命名空间中的部署资源、
+   删除 Lens 命名空间及其组件、删除 Gateway 命名空间资源（仅当 Gateway 命名空间与 Lens
+   命名空间不同时显示）、删除 Lens 能够证明由自己创建的集群级 CRD。**Delete Gateway
+   namespace resources** 选项默认不勾选，因此除非选中它，否则 Gateway 命名空间及其中的
+   Lens 拥有资源会被保留。保留部署同时删除 Lens 命名空间、Gateway 命名空间或 CRD 时会收到
+   警告，因为这些部署会停止工作。命名空间独立时，Lens 命名空间复选框的帮助文字会说明
+   Gateway 命名空间资源由 Gateway 命名空间选项控制。
 3. 查看预览：选项 1 会清理的部署与命名空间、选项 2 会删除的 Lens 命名空间、
-   Lens 会删除与保留的 CRD（附原因），以及会失去该集群 provider 的模型服务。
+   选项 4 会清理（且 Lens 创建时删除）的 Gateway 命名空间、Lens 会删除与保留的 CRD
+   （附原因），以及会失去该集群 provider 的模型服务。
    从未启动过的 draft 只会提示删除记录；已启动的 draft 走正常清理流程。
 4. 点击 **Delete（删除）**。
    - 如果当前 kubeconfig 有权限删除所有选中资源，Lens 会直接清理这些资源并移除注册记录。
@@ -677,9 +731,20 @@ draft 可以丢弃；活动集群使用正常删除流程。
    - 如果无法自动验证完成标记（`unconfirmed`）或集群不可达，勾选显式确认框并点击 **Confirm & Delete Record（确认并删除记录）** 以从 Lens 中移除注册记录。
    - `partial` marker 记录命名空间本身已删除时，仍可证明命名空间级清理：该命名空间中的所有命名空间级对象都视为已移除，即使 kubeconfig 已无法探测。
 
-`lens_namespace_preexisting` 警告表示 Lens 无法证明该 Lens 命名空间由自己创建；
-选择选项 2 仍会删除它。`lens_namespace_protected` 警告表示该命名空间受保护，
-选项 2 不会删除它。Lens 只删除自己安装的组件；检测时已存在的组件会保留。部署池
+`lens_namespace_preexisting` 警告表示 Lens 无法证明该 Lens 命名空间由自己创建，
+因此选项 2 只移除 Lens 拥有的资源并保留命名空间；`lens_namespace_protected` 警告表示该
+命名空间受保护，选项 2 不会删除它。`gateway_namespace_preexisting` 警告表示 Lens 无法证明
+该 Gateway 命名空间由自己创建，因此选项 4 只移除其中的 Lens 拥有资源并保留命名空间；
+`gateway_namespace_protected` 警告表示该 Gateway 命名空间受保护，即使选中选项 4 也会保留。
+命名空间不同且未选中选项 4 时，`gateway_namespace_kept` 会警告 Gateway 命名空间及其中的
+Lens 拥有资源会被保留，预览也会将该 Gateway 命名空间列入 `notDeleted`。两个命名空间相等时，
+`deleteGatewayNamespace` 是空操作并强制为 `false`。选中选项 4 会移除 Gateway 命名空间中
+Lens 拥有的资源：仅当共享 Gateway 由 Lens 管理时才删除它，仅当 authz 配套对象由 Lens 安装
+时才删除它们，并删除 IPP Helm release；只有当 Gateway 命名空间由 Lens 创建且不受保护时才
+删除该命名空间，复用或管理员拥有的命名空间会被保留。保留部署同时选中选项 4 会返回
+`deployments_kept_gateway_namespace`，因为这些部署的路由和 IPP 会停止。选项 2 控制 Lens
+命名空间组和 HF/监控，并在选项 4 未选中时排除以 Gateway 命名空间为目标的 operation。
+`POST /cleanup` 会同时选择这两个组。Lens 只删除自己安装的组件；检测时已存在的组件会保留。部署池
 命名空间永远不会删除，该集群的模型服务成员记录会被移除，Envoy AI Gateway 的
 filter-config Secret 仅在无归属时删除。对于仍在注册过程中的集群，向导期间创建的
 存储卷会连同其 PVC 和 PV 一起删除，而 NFS 或 hostPath 上的模型文件会保留。已完成
@@ -690,7 +755,9 @@ filter-config Secret 仅在无归属时删除。对于仍在注册过程中的�
 （它们带有 `lens.llm-d.ai/managed-by=lens`），并且只卸载能证明由 Lens 安装的
 release；没有该标签的复用 release 会保留。仅 CRD 的 chart 不会在此步骤卸载——CRD
 只由选项 3 删除。命名空间级 `lens-namespace-operator` 与 `lens-storage-operator`
-随 Lens 命名空间保留，并在删除该命名空间时一并消失。Lens 还会删除自己的按集群 RBAC 与
+随 Lens 命名空间保留，并在删除该命名空间时一并消失。`lens-gateway-operator-<cluster8>`
+随 Gateway 命名空间保留：选项 4 删除 Lens 创建的 Gateway 命名空间时会移除它，否则保留。
+Lens 还会删除自己的按集群 RBAC 与
 集群级残留：
 `lens-namespace-operator`、`lens-monitoring-operator-<sha256(lens namespace)[:8]>`、
 `lens-storage-operator`、`lens-marker-reader-<cluster8>`、

@@ -35,7 +35,7 @@ Gateway 永远不会为其分配地址。**解决方法：** 在云端集群上�
 使用目标集群的 kubeconfig 执行：
 
 ```bash
-# 使用集群的统一 Lens 命名空间；注册前已存在并被复用的 provider 可能仍在
+# 使用集群的 Lens 命名空间；注册前已存在并被复用的 provider 可能仍在
 # envoy-gateway-system。
 helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm \
   --version v1.8.1 -n <lens-namespace> --create-namespace \

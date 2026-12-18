@@ -70,7 +70,7 @@ class ClusterRecord(StrictModel):
     gateway_namespace: str | None = Field(
         default=None,
         alias="gatewayNamespace",
-        description="Effective Gateway namespace including the stable Lens cluster-registration short ID.",
+        description="Effective Gateway/data-plane namespace (defaults to the Lens namespace).",
     )
     gateway_name: str | None = Field(default=None, alias="gatewayName")
     gateway_public_url: str | None = Field(default=None, alias="gatewayPublicUrl")
@@ -191,13 +191,16 @@ class InspectLensNamespaceRequest(StrictModel):
     """Plan-agnostic inspection of a Lens namespace the operator wants to reuse."""
 
     lens_namespace: str = Field(alias="lensNamespace")
+    gateway_namespace: str | None = Field(default=None, alias="gatewayNamespace")
 
 
 class InspectLensNamespaceResponse(StrictModel):
     """Discovery results the wizard can turn into reuse defaults."""
 
     lens_namespace: str = Field(alias="lensNamespace")
+    gateway_namespace: str = Field(default="", alias="gatewayNamespace")
     exists: bool = False
+    gateway_exists: bool = Field(default=False, alias="gatewayExists")
     gateway: dict[str, Any] | None = None
     gateway_candidates: list[dict[str, Any]] = Field(default_factory=list, alias="gatewayCandidates")
     accelerators: list[dict[str, Any]] = Field(default_factory=list)
@@ -258,6 +261,7 @@ class ClusterDeletionCrdNotDeleted(StrictModel):
 class ClusterDeletionOptions(StrictModel):
     clean_deployments: bool = Field(default=False, alias="cleanDeployments")
     delete_lens_namespace: bool = Field(default=False, alias="deleteLensNamespace")
+    delete_gateway_namespace: bool = Field(default=False, alias="deleteGatewayNamespace")
     delete_crds: bool = Field(default=False, alias="deleteCrds")
 
 
@@ -289,6 +293,7 @@ class ClusterDeletionPreviewResponse(StrictModel):
     deployments: list[ClusterDeletionDeployment] = Field(default_factory=list)
     deployment_namespaces: list[str] = Field(default_factory=list, alias="deploymentNamespaces")
     lens_namespace: str | None = Field(default=None, alias="lensNamespace")
+    gateway_namespace: str | None = Field(default=None, alias="gatewayNamespace")
     crds: list[str] = Field(default_factory=list)
     crds_not_deleted: list[ClusterDeletionCrdNotDeleted] = Field(default_factory=list, alias="crdsNotDeleted")
     operations: list[ClusterDeletionOperation] = Field(default_factory=list)
@@ -350,8 +355,7 @@ class ClusterSettingsUpdateRequest(StrictModel):
         default=None,
         alias="gatewayNamespace",
         max_length=63,
-        description="Gateway namespace prefix; Lens appends this registration's stable short ID for isolation. "
-        "Passing the effective suffixed namespace preserves it.",
+        description="Effective Gateway/data-plane namespace (defaults to the Lens namespace).",
     )
     gateway_name: str | None = Field(default=None, alias="gatewayName")
     gateway_public_url: str | None = Field(default=None, alias="gatewayPublicUrl")

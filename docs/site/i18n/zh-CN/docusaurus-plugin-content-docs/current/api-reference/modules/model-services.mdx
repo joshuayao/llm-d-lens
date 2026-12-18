@@ -1033,7 +1033,7 @@ HTTP 处理函数会安排调谐，直接 Python 调用只持久化记录。
 
 获取跨集群的当前网关状态：已发布的成员、固定使用的提供方，以及共享 Gateway 的已编程状态。
 
-`gatewayNamespace` 和 `ippNamespace` 返回带集群注册稳定短 ID 的实际命名空间。
+`gatewayNamespace` 和 `ippNamespace` 返回实际生效的 Gateway 命名空间（两者相等；默认跟随集群的 Lens 命名空间）。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -1137,11 +1137,15 @@ HTTP 处理函数会安排调谐，直接 Python 调用只持久化记录。
 ```
 
 当共享 Gateway 位于 Lens 命名空间时，交接脚本会增量 reconcile `lens-namespace-operator`
-Role，使编辑身份可以写入 HTTPRoute 和 ConfigMap。由 Lens 在线应用到已允许命名空间的
+Role，使编辑身份可以写入 HTTPRoute 和 ConfigMap。当 Gateway 命名空间独立时，交接脚本改为
+在 Gateway 命名空间中 reconcile 按集群命名的 `lens-gateway-operator-<cluster8>` Role。由 Lens
+在线应用到已允许命名空间的
 `ReferenceGrant` 和 `InferenceModelRewrite` 仍参与 manifest 哈希，但不会出现在
 `pendingOperations` 中。stale 或 unknown ext_authz 策略返回 `gateway_repair`，而不会发布
 会导致 “no model service” 的路由；该交接还授予 provider policy 读取权限，使下一次状态检查
-无需管理员重跑即可证明 `matches`。
+无需管理员重跑即可证明 `matches`。固定的 `lens-admin-verification` 记录在 Lens 命名空间中
+读写；路由 RBAC 使用 Gateway 命名空间中的按集群 gateway Role 名称，NodePort 发现跟随 Gateway
+命名空间。
 
 渲染的 route/model 文档携带 `lens.llm-d.ai/content-hash` 注解，pending operation 以
 `contentHash` 暴露相同值。只有每个待处理 gateway 命名空间 apply 的 live 对象都带匹配哈希且
@@ -1279,12 +1283,16 @@ model-service 流量预检调用 traffic blocker，在 authz stale/unknown 时�
 
 安装（或复用）该集群的共享 llm-d Gateway。提供方可由用户选择（`istio`、`gke`、`agentgateway`、`envoy-ai-gateway`）；若省略，则使用集群记录中固定的提供方。
 
-命名空间为集群的统一 Lens 命名空间（`lens_namespace`，默认
-`lens-system-<short-id>`）。Gateway 与 IPP 操作始终使用一致的命名空间。Istio 使用
+命名空间为集群的 Gateway 命名空间（`gateway_namespace`，默认跟随 Lens 命名空间
+`lens_namespace`；未自定义 Lens 命名空间时默认 `lens-system-<short-id>`）。Gateway 与 IPP
+操作始终使用一致的命名空间。Istio 使用
 仅作用于该 Gateway Pod 的命名空间级 `EnvoyFilter`，HTTP 外部鉴权失败时拒绝访问，
-不注册全网格共享的鉴权提供方。HTTPRoute 和 IPP model-map ConfigMap 也位于统一 Lens
+不注册全网格共享的鉴权提供方。HTTPRoute 和 IPP model-map ConfigMap 也位于 Gateway
 命名空间；只有 InferencePool/EPP/model server（以及跨命名空间 ReferenceGrant）位于
-部署池命名空间。
+部署池命名空间。当 Gateway 命名空间与 Lens 命名空间不同时，Gateway 资源、provider 配套
+对象、ext_authz Service/Endpoints 与策略、exposure 发现目标和 IPP release 位于 Gateway
+命名空间，而 provider 控制面 release、监控、存储、HF token Secret、
+`lens-admin-verification` 管理员记录和 handoff marker 位于 Lens 命名空间。
 不接管或删除旧无后缀资源；旧 Gateway 占用 NodePort 时仍视为冲突，
 需要选择空闲端口或主动退役旧 Gateway。操作流中的卸载只删除本注册带标签的
 命名空间内资源，不删除其他命名空间、共享 GatewayClass 或部署所属的 InferencePool。

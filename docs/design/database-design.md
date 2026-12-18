@@ -262,8 +262,9 @@ Corresponds to `llm_d_lens.cluster.registry.Cluster` (actual implemented fields,
 | `llm_d_lensmark_ref` | String(128) | NULL |  |  | - | `llm_d_lensmark_ref` |
 | `llm_d_repo_path` | Text | NULL |  |  | - | `llm_d_repo_path` |
 | `llm_d_lensmark_repo_path` | Text | NULL |  |  | - | `llm_d_lensmark_repo_path` |
-| `lens_namespace` | String(63) | NULL |  |  | - | The unified namespace that holds every namespaced Lens component; defaults to `lens-system-<short id>` for new plans (migration `d4f9b2e6a8c1`) |
+| `lens_namespace` | String(63) | NULL |  |  | - | The Lens control-plane namespace; defaults to `lens-system-<short id>` for new plans (migration `d4f9b2e6a8c1`) |
 | `component_detections` | JSON/JSONB | NULL |  |  | - | Detection cache, durable component locations, `crdsCreated` ownership proof, namespace creation proof, and per-run install decisions (migration `d4f9b2e6a8c1`) |
+| `gateway_namespace` | String(253) | NULL |  |  | - | Effective Gateway/data-plane namespace; defaults to the Lens namespace (migration `c1f7a2b9d4e6`) |
 | `created_at` | DateTime(timezone=True) | NOT NULL |  |  | `func.now()` |  |
 | `updated_at` | DateTime(timezone=True) | NOT NULL |  |  | `func.now()` | `onupdate=func.now()` |
 | `version_id` | Integer | NOT NULL |  |  | `1` | Optimistic-lock version number (SQLAlchemy `version_id_col`); see §6.7 for the concurrent dirty-write prevention mechanism |

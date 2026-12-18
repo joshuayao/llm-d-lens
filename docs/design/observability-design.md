@@ -43,7 +43,7 @@ The design follows the current behavior of the script on the llm-d `main` branch
 
 - The standalone monitor service's default namespace is `llm-d-monitoring`.
   A cluster registered through the Lens create-cluster wizard chooses a
-  monitoring namespace (`monitoring.namespace`, defaulting to the unified Lens
+  monitoring namespace (`monitoring.namespace`, defaulting to the Lens
   namespace) and a Grafana namespace (`monitoring.grafanaNamespace`, defaulting
   to the monitoring namespace). Detection reuses a healthy existing
   Prometheus/Grafana there (`skipped-existing`) and labels Lens monitors and
@@ -836,8 +836,8 @@ class AcceleratorInstallRequest(StrictModel):
 Prometheus / Grafana are **always enabled** (Decision 4): xpumd does not deploy an
 independent monitoring stack; instead it reuses the existing Cluster infrastructure
 Prometheus and Grafana—`prometheus.release` uses the cluster stack release (`llmd`),
-and `grafana.namespace` uses the cluster stack namespace (the cluster's unified
-lens namespace for wizard-registered clusters, or the explicit standalone
+and `grafana.namespace` uses the cluster stack namespace (the cluster's Lens
+namespace for wizard-registered clusters, or the explicit standalone
 `llm-d-monitoring` namespace); see the install command in §6.2. Therefore the
 request body no longer exposes `enable_prometheus` / `enable_grafana` switches.
 
@@ -1048,7 +1048,7 @@ install when the release does not exist, reconcile by upgrade when it exists but
 
 Here, `<cluster-stack release>` / `<cluster-stack namespace>` are obtained from
 `cluster_stack.get_status()` detection (default `llmd` / `llm-d-monitoring` for
-the standalone service, or the cluster's unified lens namespace for a
+the standalone service, or the cluster's Lens namespace for a
 wizard-registered cluster), consistent with the deployment performed by
 `install-prometheus-grafana.sh`; both can be overridden by configuration, but
 default to following the cluster stack.

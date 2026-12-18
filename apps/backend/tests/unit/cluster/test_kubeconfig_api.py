@@ -40,7 +40,7 @@ def _kubeconfig(server: str, *, ca_data: str | None = None) -> str:
 
 def _plan_data() -> dict:
     return {
-        "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        "gateway": {"provider": "gke", "name": "lens-gateway"},
         "accelerators": [],
         "storage": {"kind": "none"},
         "hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway"},

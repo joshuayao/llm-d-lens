@@ -381,9 +381,10 @@ export function buildPlan(config = {}) {
         spec: specPlan(config),
         planVersion: firstDefined(config.planVersion, PLAN_VERSION),
     };
-    // One user-chosen Lens namespace holds every namespaced component. Emit it
-    // explicitly and make the component namespaces agree, so the backend cannot
-    // substitute the cluster-default namespace for this plan.
+    // The Lens namespace holds the Lens control-plane components, while the
+    // shared Gateway/data-plane namespace defaults to it and may be chosen
+    // separately. Emit both explicitly so the backend cannot substitute the
+    // cluster-default namespace for this plan.
     const lensNamespace = optionalString(firstDefined(config.lensNamespace, config.lens_namespace));
     if (lensNamespace) {
         plan.lensNamespace = lensNamespace;
@@ -394,11 +395,28 @@ export function buildPlan(config = {}) {
             config.gatewayNamespaceMode,
             'create',
         );
+        const gatewayNamespaceMode = requestedGatewayNamespaceMode === 'existing' ? 'existing' : 'create';
+        const gatewayNamespace = optionalString(config.gateway?.namespace)
+            || optionalString(config.gatewayNamespace)
+            || lensNamespace;
         plan.gateway = {
             ...plan.gateway,
-            namespace: lensNamespace,
-            namespaceMode: requestedGatewayNamespaceMode === 'existing' ? 'existing' : 'create',
+            namespace: gatewayNamespace,
+            namespaceMode: gatewayNamespaceMode,
         };
+        // When the Gateway shares the Lens namespace, the legacy Gateway mode
+        // stays authoritative; otherwise carry the explicit Lens namespace mode.
+        const requestedLensNamespaceMode = firstDefined(
+            config.lensNamespaceMode,
+            config.lensNamespaceReused === undefined || config.lensNamespaceReused === null
+                ? undefined
+                : (config.lensNamespaceReused ? 'existing' : 'create'),
+        );
+        if (requestedLensNamespaceMode !== undefined && requestedLensNamespaceMode !== null) {
+            plan.lensNamespaceMode = gatewayNamespace === lensNamespace
+                ? gatewayNamespaceMode
+                : (requestedLensNamespaceMode === 'existing' ? 'existing' : 'create');
+        }
         if (plan.storage.kind && plan.storage.kind !== 'none') {
             // An adopted PVC/PV already exists; keep its existing namespace and
             // the recorded claim instead of forcing a create.

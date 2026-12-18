@@ -51,7 +51,6 @@ def _plan(**overrides):
     data = {
         "gateway": {
             "provider": "istio",
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
         },
@@ -148,7 +147,6 @@ def test_explicit_existing_namespace_is_not_created_by_lens():
     plan = _plan(
         gateway={
             "provider": "istio",
-            "namespace": "lens-gateway",
             "namespaceMode": "existing",
             "name": "lens-gateway",
         }
@@ -156,10 +154,151 @@ def test_explicit_existing_namespace_is_not_created_by_lens():
 
     operations = _by_id(build_operations(plan))
     assert "gateway.namespace" not in operations
+    assert "lens.namespace" not in operations
     # The default plan still creates the namespace when namespaceMode is omitted.
     default_namespace = _by_id(build_operations(_plan()))["gateway.namespace"]
     assert default_namespace.apply.create_if_absent is True
     assert default_namespace.apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
+
+
+def test_equal_namespaces_add_no_lens_namespace_operation():
+    operations = _by_id(build_operations(_plan(), cluster_id=CLUSTER_ID))
+
+    assert "lens.namespace" not in operations
+    assert operations["gateway.namespace"].apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
+
+
+def test_separated_lens_namespace_operation_and_labels():
+    plan = _plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
+    lens_op = operations["lens.namespace"]
+
+    assert lens_op.step == "prepare"
+    assert lens_op.scope == "cluster"
+    assert lens_op.namespace is None
+    assert lens_op.apply.kind == "manifests"
+    assert lens_op.apply.create_if_absent is True
+    assert lens_op.component_key == "namespace:lens-ops"
+    assert lens_op.apply.manifests[0]["metadata"] == {
+        "name": "lens-ops",
+        "labels": {
+            "app.kubernetes.io/managed-by": "llm-d-lens",
+            "prism.ai/cluster-id": CLUSTER_ID,
+        },
+    }
+    assert _check_tuples(lens_op) == {
+        ("get", "", "namespaces", None, "cluster"),
+        ("create", "", "namespaces", None, "cluster"),
+        ("patch", "", "namespaces", None, "cluster"),
+    }
+    assert "gateway.namespace" not in operations
+
+    without_cluster = _by_id(build_operations(plan))["lens.namespace"]
+    assert without_cluster.apply.manifests[0]["metadata"]["labels"] == {
+        "app.kubernetes.io/managed-by": "llm-d-lens",
+    }
+
+
+def test_lens_namespace_operation_requires_separated_create_mode():
+    separated_existing_lens = _plan(
+        lensNamespace="lens-ops",
+        lensNamespaceMode="existing",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    operations = _by_id(build_operations(separated_existing_lens))
+    assert "lens.namespace" not in operations
+    assert "gateway.namespace" not in operations
+
+    separated_gateway_create = _plan(
+        lensNamespace="lens-ops",
+        lensNamespaceMode="existing",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+        },
+    )
+    operations = _by_id(build_operations(separated_gateway_create))
+    assert "lens.namespace" not in operations
+    assert operations["gateway.namespace"].apply.manifests[0]["metadata"]["name"] == "gw-ops"
+    assert operations["inotify.daemonset"].depends_on == ()
+
+
+def test_inotify_daemonset_dependency_matrix():
+    equal_create = _plan()
+    assert _by_id(build_operations(equal_create))["inotify.daemonset"].depends_on == ("gateway.namespace",)
+
+    equal_existing = _plan(gateway={"provider": "istio", "namespaceMode": "existing", "name": "lens-gateway"})
+    inotify = _by_id(build_operations(equal_existing))["inotify.daemonset"]
+    assert inotify.depends_on == ()
+    assert inotify.namespace == LENS_NAMESPACE
+
+    separated_create = _plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    inotify = _by_id(build_operations(separated_create))["inotify.daemonset"]
+    assert inotify.namespace == "lens-ops"
+    assert inotify.apply.namespace == "lens-ops"
+    assert inotify.apply.manifests[0]["metadata"]["namespace"] == "lens-ops"
+    assert inotify.depends_on == ("lens.namespace",)
+    assert inotify.apply.wait == (
+        OperationWait(kind="rollout", target=f"daemonset/{NODE_SYSCTL_NAME}", namespace="lens-ops"),
+    )
+
+    separated_lens_existing = _plan(
+        lensNamespace="lens-ops",
+        lensNamespaceMode="existing",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+        },
+    )
+    inotify = _by_id(build_operations(separated_lens_existing))["inotify.daemonset"]
+    assert inotify.depends_on == ()
+
+
+def test_separated_namespaces_keep_provider_ops_in_lens_and_gateway_ops_in_gateway():
+    plan = _plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+            "port": 30080,
+        },
+    )
+    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
+
+    assert operations["lens.namespace"].apply.manifests[0]["metadata"]["name"] == "lens-ops"
+    assert operations["gateway.namespace"].apply.manifests[0]["metadata"]["name"] == "gw-ops"
+    assert operations["gateway.manifests"].namespace == "gw-ops"
+    assert operations["gateway.manifests"].apply.namespace == "gw-ops"
+    assert operations["gateway.ipp"].namespace == "gw-ops"
+    assert operations["gateway.provider.0"].namespace == "lens-ops"
+    assert operations["inotify.daemonset"].namespace == "lens-ops"
 
 
 def test_inotify_daemonset_depends_on_the_created_gateway_namespace():
@@ -200,7 +339,6 @@ def test_inotify_daemonset_does_not_depend_on_a_prepared_namespace():
     plan = _plan(
         gateway={
             "provider": "istio",
-            "namespace": "lens-gateway",
             "namespaceMode": "existing",
             "name": "lens-gateway",
         }
@@ -269,7 +407,6 @@ def test_gke_does_not_apply_the_pinned_gateway_crds():
     plan = _plan(
         gateway={
             "provider": "gke",
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
         }
@@ -666,7 +803,6 @@ def test_operations_create_no_handoff_identity_or_kubeconfig(provider):
     plan = _plan(
         gateway={
             "provider": provider,
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
         },
@@ -1439,7 +1575,6 @@ def test_no_accelerators_means_no_accelerator_operations():
 def _gateway_plan(provider: str, **overrides):
     gateway = {
         "provider": provider,
-        "namespace": "lens-gateway",
         "namespaceMode": "create",
         "name": "lens-gateway",
         "port": 30080,
@@ -1886,7 +2021,7 @@ def test_port_only_falls_back_to_nodeport_and_env_wins(monkeypatch):
     assert load_balancer["spec"]["provider"]["kubernetes"]["envoyService"]["type"] == "LoadBalancer"
 
     monkeypatch.delenv("LENS_GATEWAY_SERVICE_TYPE", raising=False)
-    no_port = _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    no_port = _plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"})
     no_port_manifests = _by_id(build_operations(no_port, cluster_id=CLUSTER_ID))["gateway.manifests"]
     assert all(manifest["kind"] != "EnvoyProxy" for manifest in no_port_manifests.apply.manifests)
 
@@ -1895,7 +2030,7 @@ def test_gke_stack_crds_skips_the_gateway_api_bundle():
     operations = _by_id(
         build_operations(
             _plan(
-                gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+                gateway={"provider": "gke", "name": "lens-gateway"},
                 stack={"crdsEnabled": True},
             ),
             cluster_id=CLUSTER_ID,
@@ -1950,7 +2085,6 @@ def test_gateway_manifests_use_the_plan_service_type_and_env_wins(monkeypatch):
     plan_no_port = _plan(
         gateway={
             "provider": "envoy-ai-gateway",
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
             "serviceType": "LoadBalancer",
@@ -3329,7 +3463,6 @@ def test_every_planned_lens_operation_has_a_dispatch_entry(monkeypatch):
     plan = _plan(
         gateway={
             "provider": "istio",
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
             "authzHost": "10.0.0.9",

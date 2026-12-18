@@ -2669,6 +2669,7 @@ async def delete_cluster(
     confirm_admin_cleanup: bool = False,
     clean_deployments: bool = False,
     delete_lens_namespace: bool = False,
+    delete_gateway_namespace: bool = False,
     delete_crds: bool = False,
     discard: bool = False,
     actor_user_id: str | None = None,
@@ -2703,6 +2704,7 @@ async def delete_cluster(
             confirm_admin_cleanup=confirm_admin_cleanup,
             clean_deployments=clean_deployments,
             delete_lens_namespace=delete_lens_namespace,
+            delete_gateway_namespace=delete_gateway_namespace,
             delete_crds=delete_crds,
             discard=discard,
             actor_user_id=actor_user_id,
@@ -2744,6 +2746,7 @@ async def cleanup_cluster(
             kubeconfig_path=kubeconfig_path,
             allow_admin_handoff=False,
             delete_lens_namespace=True,
+            delete_gateway_namespace=True,
         )
         if runner is not None or kubeconfig_path is not None:
             await _write_cleanup_marker_best_effort(
@@ -2762,6 +2765,7 @@ async def _delete_cluster_locked(
     confirm_admin_cleanup: bool = False,
     clean_deployments: bool = False,
     delete_lens_namespace: bool = False,
+    delete_gateway_namespace: bool = False,
     delete_crds: bool = False,
     discard: bool = False,
     actor_user_id: str | None = None,
@@ -2802,6 +2806,7 @@ async def _delete_cluster_locked(
             allow_admin_handoff=True,
             clean_deployments=clean_deployments,
             delete_lens_namespace=delete_lens_namespace,
+            delete_gateway_namespace=delete_gateway_namespace,
             delete_crds=delete_crds,
             actor_user_id=actor_user_id,
             actor_username=actor_username,
@@ -2938,7 +2943,7 @@ def _validate_cleanup_egress(cluster_id: str, *, kubeconfig_path: str | Path | N
 
 
 def _other_cluster_lens_namespaces(cluster_id: str) -> set[str]:
-    """Lens namespaces another registered cluster on the same API server also uses."""
+    """Lens and Gateway namespaces another registered cluster on this API server also uses."""
     self_server = _kubeconfig_api_server(cluster_id)
     if self_server is None:
         return set()
@@ -2950,9 +2955,12 @@ def _other_cluster_lens_namespaces(cluster_id: str) -> set[str]:
     for other in other_clusters:
         if _kubeconfig_api_server(other.id) != self_server:
             continue
-        namespace = other.lens_namespace
-        if namespace:
-            shared.add(namespace)
+        for namespace in (
+            getattr(other, "lens_namespace", None),
+            getattr(other, "gateway_namespace", None) or getattr(other, "lens_namespace", None),
+        ):
+            if namespace:
+                shared.add(namespace)
     return shared
 
 
@@ -3039,9 +3047,52 @@ def _lens_namespace_plan_update(
             if grafana_ns and grafana_ns in {monitoring_ns, old_lens_namespace}:
                 monitoring_raw = {**monitoring_raw, "grafanaNamespace": lens_namespace}
             raw = {**raw, "monitoring": monitoring_raw}
+    gateway_raw = raw.get("gateway") if isinstance(raw.get("gateway"), Mapping) else None
+    if gateway_raw is not None:
+        gateway_ns = str(gateway_raw.get("namespace") or "").strip()
+        if not gateway_ns or gateway_ns == old_lens_namespace:
+            # The Gateway shared the defaulted Lens namespace; it follows the
+            # Lens namespace when the user changes it. A distinct Gateway
+            # namespace is preserved.
+            raw = {**raw, "gateway": {**gateway_raw, "namespace": lens_namespace}}
     try:
         return cluster_plan.normalize_plan(
             {**raw, "lensNamespace": lens_namespace},
+            cluster_id=cluster.id,
+            kubeconfig_namespace=registry.cluster_kubeconfig_namespace(cluster.id),
+        )
+    except cluster_plan.PlanValidationError as error:
+        raise ClusterOverviewError(
+            str(error),
+            status_code=422,
+            code="plan_invalid",
+            title="Provisioning plan is invalid",
+        ) from error
+
+
+def _gateway_namespace_plan_update(
+    cluster: registry.Cluster,
+    gateway_namespace: str,
+    *,
+    base_plan: cluster_plan.ProvisioningPlan | None = None,
+) -> cluster_plan.ProvisioningPlan | None:
+    """Return the stored plan renormalized to a new Gateway namespace, if any."""
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    if base_plan is not None:
+        raw: Any = base_plan.model_dump(mode="json", by_alias=True)
+    else:
+        loaded_plan, _plan_hash = _safe_load_plan(cluster.id)
+        if loaded_plan is not None:
+            raw = loaded_plan.model_dump(mode="json", by_alias=True)
+        else:
+            raw = ClusterDao().get_provisioning_plan(cluster.id)
+    if not isinstance(raw, Mapping) or _is_monitoring_only_plan(raw):
+        return None
+    gateway_raw = raw.get("gateway") if isinstance(raw.get("gateway"), Mapping) else {}
+    try:
+        return cluster_plan.normalize_plan(
+            {**raw, "gateway": {**gateway_raw, "namespace": gateway_namespace}},
             cluster_id=cluster.id,
             kubeconfig_namespace=registry.cluster_kubeconfig_namespace(cluster.id),
         )
@@ -3094,6 +3145,8 @@ class _CleanupInventory:
     expected_digest: str
     monitoring_ops: tuple[Any, ...] = ()
     handoff_ops: tuple[Any, ...] = ()
+    #: Lens-namespace release/namespace operations when the Gateway namespace is separate.
+    lens_namespace_ops: tuple[Any, ...] = ()
     #: Per-cluster Roles/RoleBindings granting the edit identity its Lens
     #: namespace/marker access. Removed best-effort after all other cleanup.
     identity_ops: tuple[Any, ...] = ()
@@ -3236,6 +3289,53 @@ def _shared_gateway_cleanup_ops(
             )
         )
     ops.extend(item for item in companions if item is not None)
+    return ops
+
+
+def _kept_gateway_namespace_cleanup_ops(
+    *,
+    gateway_namespace: str,
+    gateway_name: str,
+    provider: str,
+    authz_host: str | None,
+    gateway_installed: bool,
+    authz_installed: bool,
+) -> list[Any]:
+    """Lens-owned Gateway/authz objects removed from a reused Gateway namespace."""
+    from llm_d_lens.cluster.remediation import CleanupOperation  # noqa: PLC0415
+
+    if not gateway_installed and not (authz_host and authz_installed):
+        return []
+    shared = _shared_gateway_cleanup_ops(
+        gateway_namespace=gateway_namespace,
+        gateway_name=gateway_name,
+        provider=provider,
+        authz_host=authz_host if (authz_host and authz_installed) else None,
+        inotify_enabled=False,
+    )
+    authz_ids = {
+        "gateway.authz_policy",
+        "gateway.authz_tls_dr",
+        "gateway.authz_service",
+        "gateway.authz_endpoints",
+    }
+    ops: list[Any] = []
+    for op in shared:
+        if op.id == "gateway.resource":
+            if gateway_installed:
+                ops.append(
+                    CleanupOperation(
+                        id=op.id,
+                        title=f"Delete Gateway {gateway_namespace}/{gateway_name} (only when Lens-managed)",
+                        kind="gateway-if-owned",
+                        name=gateway_name,
+                        namespace=gateway_namespace,
+                        required=True,
+                    )
+                )
+            continue
+        if gateway_installed or op.id in authz_ids:
+            ops.append(op)
     return ops
 
 
@@ -4013,6 +4113,9 @@ def _deletion_warnings(
     delete_crds: bool,
     crds: Sequence[str],
     model_services: Sequence[Mapping[str, Any]] = (),
+    delete_gateway_namespace: bool = False,
+    gateway_namespace: str | None = None,
+    separated: bool = False,
 ) -> list[dict[str, str]]:
     """Risk combinations the confirmation dialog and the API must surface."""
     warnings: list[dict[str, str]] = []
@@ -4024,6 +4127,16 @@ def _deletion_warnings(
                 "message": (
                     f"Providers from this cluster will be removed from: {names}. The model services stay, "
                     "but they will have no providers left from this cluster."
+                ),
+            }
+        )
+    if separated and not delete_gateway_namespace and gateway_namespace:
+        warnings.append(
+            {
+                "code": "gateway_namespace_kept",
+                "message": (
+                    f"The Gateway namespace `{gateway_namespace}` and Lens-owned resources in it are kept. "
+                    "Select deleteGatewayNamespace to remove them."
                 ),
             }
         )
@@ -4046,6 +4159,16 @@ def _deletion_warnings(
                 "message": (
                     "Keeping deployments while deleting the Lens namespace removes their shared Gateway, "
                     "InferencePool and routing resources; those deployments stop serving."
+                ),
+            }
+        )
+    if delete_gateway_namespace:
+        warnings.append(
+            {
+                "code": "deployments_kept_gateway_namespace",
+                "message": (
+                    "Deleting the shared Gateway while keeping deployments removes routing and IPP for those "
+                    "deployments; they stop serving."
                 ),
             }
         )
@@ -4072,6 +4195,15 @@ def _deletion_lens_namespace(cluster: registry.Cluster) -> str | None:
     if raw_plan is not None:
         return _safe_dns1123_label(raw_plan.get("lensNamespace")) or None
     return None
+
+
+def _deletion_gateway_namespace(cluster: registry.Cluster) -> str | None:
+    if cluster.gateway_namespace:
+        return cluster.gateway_namespace
+    lens_namespace = _deletion_lens_namespace(cluster)
+    if lens_namespace:
+        return lens_namespace
+    return registry.gateway_namespace_for(cluster.id, None)
 
 
 async def _existing_monitoring_rbac_ids(cluster_id: str, operations: Sequence[Any]) -> set[str]:
@@ -4272,6 +4404,7 @@ async def deletion_preview(
     *,
     clean_deployments: bool = False,
     delete_lens_namespace: bool = False,
+    delete_gateway_namespace: bool = False,
     delete_crds: bool = False,
 ) -> dict[str, Any]:
     """Everything the delete-cluster confirmation needs.
@@ -4282,11 +4415,18 @@ async def deletion_preview(
     """
     if cluster.draft and not _draft_has_started(cluster.id):
         # A never-started draft is discarded record-only; preview only the record removal.
+        draft_lens_namespace = _deletion_lens_namespace(cluster)
+        draft_gateway_namespace = _deletion_gateway_namespace(cluster)
+        draft_separated = bool(
+            draft_lens_namespace and draft_gateway_namespace and draft_lens_namespace != draft_gateway_namespace
+        )
+        draft_delete_gateway = bool(delete_gateway_namespace) and draft_separated and bool(draft_gateway_namespace)
         return {
             "clusterId": cluster.id,
             "deployments": [],
             "deploymentNamespaces": [],
-            "lensNamespace": _deletion_lens_namespace(cluster),
+            "lensNamespace": draft_lens_namespace,
+            "gatewayNamespace": draft_gateway_namespace,
             "crds": [],
             "crdsNotDeleted": [],
             "operations": [],
@@ -4301,6 +4441,7 @@ async def deletion_preview(
             "options": {
                 "cleanDeployments": bool(clean_deployments),
                 "deleteLensNamespace": bool(delete_lens_namespace),
+                "deleteGatewayNamespace": draft_delete_gateway,
                 "deleteCrds": bool(delete_crds),
             },
         }
@@ -4321,14 +4462,49 @@ async def deletion_preview(
         )
         for name in sorted(crds)
     ]
+    preview_lens_namespace = _deletion_lens_namespace(cluster) or ""
+    separated = bool(preview_lens_namespace) and inventory.gateway_namespace != preview_lens_namespace
+    effective_delete_gateway = bool(delete_gateway_namespace) and separated and bool(inventory.gateway_namespace)
+
+    def _targets_kept_gateway_namespace(op: Any) -> bool:
+        if not separated or effective_delete_gateway:
+            return False
+        if getattr(op, "namespace", None) == inventory.gateway_namespace:
+            return True
+        return op.kind == "namespace" and op.name == inventory.gateway_namespace
+
     monitoring_ops, monitoring_unreadable = await _filter_uncreated_monitoring_ops(
         cluster.id, inventory.plan, inventory.monitoring_ops
     )
     selected_monitoring = _selected_monitoring_ops(inventory, delete_lens_namespace=delete_lens_namespace)
     selected_ids = {op.id for op in selected_monitoring}
-    selected_monitoring = [op for op in monitoring_ops if op.id in selected_ids]
+    selected_monitoring = [
+        op for op in monitoring_ops if op.id in selected_ids and not _targets_kept_gateway_namespace(op)
+    ]
+    selected_lens_namespace_ops = inventory.lens_namespace_ops if delete_lens_namespace else ()
+    gateway_selected = delete_lens_namespace if not separated else effective_delete_gateway
+    selected_gateway_ops = inventory.gateway_ops if gateway_selected else ()
+    selected_hf_ops = (
+        tuple(op for op in inventory.hf_ops if not _targets_kept_gateway_namespace(op)) if delete_lens_namespace else ()
+    )
+    selected_deleted_namespaces = {
+        op.name
+        for op in (
+            *selected_lens_namespace_ops,
+            *selected_gateway_ops,
+            *selected_hf_ops,
+            *selected_monitoring,
+        )
+        if op.kind == "namespace" and getattr(op, "name", None)
+    }
+    selected_gateway_ops = _without_envoy_filter_secret_ops_in_deleted_namespaces(
+        selected_gateway_ops,
+        selected_deleted_namespaces,
+    )
     operations = [
-        *((*inventory.gateway_ops, *inventory.hf_ops) if delete_lens_namespace else ()),
+        *selected_lens_namespace_ops,
+        *selected_gateway_ops,
+        *selected_hf_ops,
         *selected_monitoring,
         *inventory.handoff_ops,
         *deployment_ops,
@@ -4343,14 +4519,17 @@ async def deletion_preview(
         else op
         for op in operations
     ]
-    preview_lens_namespace = _deletion_lens_namespace(cluster) or ""
     preview_lens_namespace_deleted = bool(preview_lens_namespace) and any(
         op.kind == "namespace" and op.name == preview_lens_namespace for op in operations
+    )
+    preview_gateway_namespace_deleted = bool(inventory.gateway_namespace) and any(
+        op.kind == "namespace" and op.name == inventory.gateway_namespace for op in operations
     )
     preview_identity_ops = [
         op
         for op in inventory.identity_ops
-        if preview_lens_namespace_deleted or not op.id.startswith(("lens-namespace.rbac.", "lens-storage.rbac."))
+        if (preview_lens_namespace_deleted or not op.id.startswith(("lens-namespace.rbac.", "lens-storage.rbac.")))
+        and (preview_gateway_namespace_deleted or not op.id.startswith("gateway-namespace.rbac."))
     ]
     # CRD keep reasons stay in ``crdsNotDeleted``; the preview renders that
     # section separately from the general kept-component list.
@@ -4418,6 +4597,21 @@ async def deletion_preview(
                 }
             )
             continue
+        if identity_op.id.startswith("gateway-namespace.rbac."):
+            kept = not preview_gateway_namespace_deleted
+            not_deleted.append(
+                {
+                    "name": identity_op.id,
+                    "component": "Gateway namespace RBAC",
+                    "reason": (
+                        "Kept with the Gateway namespace for reuse by a later Lens cluster using the same "
+                        "kubeconfig identity; deleteGatewayNamespace removes it."
+                        if kept
+                        else "Removed with the Gateway namespace; kept only if your kubeconfig cannot delete it."
+                    ),
+                }
+            )
+            continue
         if identity_op.kind == "clusterrolebinding":
             not_deleted.append(
                 {
@@ -4459,6 +4653,14 @@ async def deletion_preview(
                         ),
                     }
                 )
+    if separated and not effective_delete_gateway and inventory.gateway_namespace:
+        not_deleted.append(
+            {
+                "name": inventory.gateway_namespace,
+                "component": "Gateway namespace",
+                "reason": "Kept because deleteGatewayNamespace was not selected.",
+            }
+        )
     not_deleted.append(
         {
             "name": "llm-d-prism-metrics-reader",
@@ -4476,11 +4678,20 @@ async def deletion_preview(
         delete_crds=delete_crds,
         crds=sorted(crds),
         model_services=model_services,
+        delete_gateway_namespace=effective_delete_gateway,
+        gateway_namespace=inventory.gateway_namespace,
+        separated=separated,
     )
     if delete_lens_namespace:
         ownership_warning = _namespace_ownership_warning(cluster, inventory)
         if ownership_warning is not None:
             warnings.append(ownership_warning)
+    if separated and effective_delete_gateway:
+        gateway_warning = _gateway_namespace_ownership_warning(
+            cluster, inventory, delete_gateway_namespace=effective_delete_gateway
+        )
+        if gateway_warning is not None:
+            warnings.append(gateway_warning)
     monitoring_mode_for_preview, monitoring_ns_for_preview, _, _ = _monitoring_plan_summary(
         inventory.plan, inventory.raw_plan
     )
@@ -4518,6 +4729,7 @@ async def deletion_preview(
         ],
         "deploymentNamespaces": sorted({str(item["namespace"]) for item in deployments}),
         "lensNamespace": _deletion_lens_namespace(cluster),
+        "gatewayNamespace": inventory.gateway_namespace,
         "crds": sorted(crds),
         "crdsNotDeleted": crds_not_deleted,
         "operations": [op.to_dict() for op in operations],
@@ -4529,6 +4741,7 @@ async def deletion_preview(
         "options": {
             "cleanDeployments": bool(clean_deployments),
             "deleteLensNamespace": bool(delete_lens_namespace),
+            "deleteGatewayNamespace": effective_delete_gateway,
             "deleteCrds": bool(delete_crds),
         },
     }
@@ -4570,14 +4783,39 @@ def _namespace_created_by_lens(cluster_id: str, namespace: str) -> bool | None:
     # never delete it. Without a plan, only the deterministic Lens-generated
     # name is assumed Lens-created.
     plan, _plan_hash = _safe_load_plan(cluster_id)
-    if plan is not None and getattr(plan, "gateway", None) is not None and plan.gateway.namespace == namespace:
-        return plan.gateway.namespace_mode != "existing"
+    if plan is not None:
+        lens_namespace = str(getattr(plan, "lens_namespace", "") or "")
+        if lens_namespace and namespace == lens_namespace:
+            lens_mode = getattr(plan, "lens_namespace_mode", None)
+            if lens_mode is None:
+                gateway = getattr(plan, "gateway", None)
+                lens_mode = getattr(gateway, "namespace_mode", None) if gateway is not None else None
+            return lens_mode != "existing"
+        if getattr(plan, "gateway", None) is not None and plan.gateway.namespace == namespace:
+            return plan.gateway.namespace_mode != "existing"
     raw_plan = _safe_load_raw_plan(cluster_id)
     if isinstance(raw_plan, Mapping):
+        raw_lens = str(raw_plan.get("lensNamespace") or raw_plan.get("lens_namespace") or "").strip()
+        if raw_lens and raw_lens == namespace:
+            lens_mode = str(raw_plan.get("lensNamespaceMode") or raw_plan.get("lens_namespace_mode") or "").strip()
+            gateway_raw = raw_plan.get("gateway")
+            gateway_ns = ""
+            if isinstance(gateway_raw, Mapping):
+                gateway_ns = str(gateway_raw.get("namespace") or "").strip()
+            if not lens_mode and gateway_ns == namespace and isinstance(gateway_raw, Mapping):
+                lens_mode = str(gateway_raw.get("namespaceMode") or gateway_raw.get("namespace_mode") or "")
+            if lens_mode == "existing":
+                return False
+            if lens_mode == "create":
+                return True
+            return None
         gateway_raw = raw_plan.get("gateway")
         if isinstance(gateway_raw, Mapping) and str(gateway_raw.get("namespace") or "") == namespace:
             mode = str(gateway_raw.get("namespaceMode") or gateway_raw.get("namespace_mode") or "create")
             return mode != "existing"
+        # An unparseable or legacy plan that names neither the Lens nor Gateway
+        # namespace is no proof of creation: fail closed and keep the namespace.
+        return None
     from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415
 
     if namespace == default_lens_namespace(cluster_id):
@@ -4588,7 +4826,7 @@ def _namespace_created_by_lens(cluster_id: str, namespace: str) -> bool | None:
 def _namespace_ownership_warning(cluster: registry.Cluster, inventory: _CleanupInventory) -> dict[str, str] | None:
     """Warn when deleteLensNamespace targets a pre-existing or protected namespace."""
     lens_namespace = _deletion_lens_namespace(cluster) or ""
-    if not lens_namespace or inventory.gateway_namespace != lens_namespace:
+    if not lens_namespace:
         return None
     if lens_namespace in inventory.non_deletable_namespaces:
         return {
@@ -4603,6 +4841,36 @@ def _namespace_ownership_warning(cluster: registry.Cluster, inventory: _CleanupI
             "code": "lens_namespace_preexisting",
             "message": (
                 f"The Lens namespace {lens_namespace} was not proven to be created by Lens; the Lens-owned "
+                "resources inside it are removed, but the namespace itself is kept."
+            ),
+        }
+    return None
+
+
+def _gateway_namespace_ownership_warning(
+    cluster: registry.Cluster,
+    inventory: _CleanupInventory,
+    *,
+    delete_gateway_namespace: bool,
+) -> dict[str, str] | None:
+    """Warn when deleteGatewayNamespace targets a protected or pre-existing namespace."""
+    lens_namespace = _deletion_lens_namespace(cluster) or ""
+    gateway_namespace = inventory.gateway_namespace
+    if not delete_gateway_namespace or not gateway_namespace or gateway_namespace == lens_namespace:
+        return None
+    if gateway_namespace in inventory.non_deletable_namespaces:
+        return {
+            "code": "gateway_namespace_protected",
+            "message": (
+                f"The Gateway namespace {gateway_namespace} is protected (kubeconfig, marker, shared, or system "
+                "namespace); it will not be deleted even though deleteGatewayNamespace was selected."
+            ),
+        }
+    if _namespace_created_by_lens(cluster.id, gateway_namespace) is not True:
+        return {
+            "code": "gateway_namespace_preexisting",
+            "message": (
+                f"The Gateway namespace {gateway_namespace} was not proven to be created by Lens; the Lens-owned "
                 "resources inside it are removed, but the namespace itself is kept."
             ),
         }
@@ -4732,6 +5000,19 @@ def _sanitize_cluster_label_value(cluster_id: str) -> str:
     return value or "cluster"
 
 
+def _without_envoy_filter_secret_ops_in_deleted_namespaces(
+    operations: Sequence[Any],
+    deleted_namespaces: Iterable[str],
+) -> tuple[Any, ...]:
+    """Drop the standalone Envoy filter-Secret op when a selected namespace delete covers it."""
+    deleted = set(deleted_namespaces)
+    return tuple(
+        op
+        for op in operations
+        if not (getattr(op, "id", "") == "gateway.envoy_ai_filter_secret" and getattr(op, "namespace", None) in deleted)
+    )
+
+
 def _dedupe_cleanup_ops(operations: Sequence[Any]) -> list[Any]:
     """Drop repeated cleanup operations, keeping the first occurrence by id."""
     seen: set[str] = set()
@@ -4757,6 +5038,8 @@ def _lens_namespace_release_cleanup_ops(
     ipp_installed: bool,
     gateway_installed: bool,
     exporter_specs: Sequence[Any],
+    include_ipp: bool = True,
+    include_provider_releases: bool = True,
 ) -> list[Any]:
     """Helm releases owned by Lens inside a deleted Lens namespace.
 
@@ -4809,19 +5092,21 @@ def _lens_namespace_release_cleanup_ops(
             lens_owned=grafana_installed,
         )
     if provider and provider != "gke":
-        add(
-            "ipp.release.lens-ipp",
-            "lens-ipp",
-            f"Uninstall Inference Payload Processor Helm release lens-ipp in {namespace}",
-            lens_owned=ipp_installed,
-        )
-        for release in _GATEWAY_PROVIDER_RELEASE_NAMES.get(provider, ()):
+        if include_ipp:
             add(
-                f"gateway.release.{release}",
-                release,
-                f"Uninstall gateway provider Helm release {release} in {namespace}",
-                lens_owned=gateway_installed,
+                "ipp.release.lens-ipp",
+                "lens-ipp",
+                f"Uninstall Inference Payload Processor Helm release lens-ipp in {namespace}",
+                lens_owned=ipp_installed,
             )
+        if include_provider_releases:
+            for release in _GATEWAY_PROVIDER_RELEASE_NAMES.get(provider, ()):
+                add(
+                    f"gateway.release.{release}",
+                    release,
+                    f"Uninstall gateway provider Helm release {release} in {namespace}",
+                    lens_owned=gateway_installed,
+                )
     for spec in exporter_specs:
         if spec.namespace != namespace:
             continue
@@ -4901,6 +5186,7 @@ def _identity_cleanup_ops(
     cluster_id: str,
     marker_namespace: str | None,
     plan: Any | None,
+    gateway_namespace: str | None = None,
 ) -> list[Any]:
     """Per-cluster Roles that granted the edit identity its cleanup permissions.
 
@@ -4912,6 +5198,7 @@ def _identity_cleanup_ops(
     from llm_d_lens.cluster.evaluator import storage_operator_role_name  # noqa: PLC0415
     from llm_d_lens.cluster.remediation import (  # noqa: PLC0415
         CleanupOperation,
+        gateway_operator_role_name,
         lens_namespace_operator_role_name,
         marker_reader_role_name,
     )
@@ -4953,6 +5240,28 @@ def _identity_cleanup_ops(
                     kind="rolebinding",
                     name=storage_role,
                     namespace=lens_namespace,
+                    required=False,
+                ),
+            ]
+        )
+    if gateway_namespace and lens_namespace and gateway_namespace != lens_namespace:
+        gateway_role = gateway_operator_role_name(cluster_id)
+        operations.extend(
+            [
+                CleanupOperation(
+                    id="gateway-namespace.rbac.role",
+                    title=f"Delete Gateway namespace operator Role {gateway_role} in {gateway_namespace}",
+                    kind="role",
+                    name=gateway_role,
+                    namespace=gateway_namespace,
+                    required=False,
+                ),
+                CleanupOperation(
+                    id="gateway-namespace.rbac.binding",
+                    title=f"Delete Gateway namespace operator RoleBinding {gateway_role} in {gateway_namespace}",
+                    kind="rolebinding",
+                    name=gateway_role,
+                    namespace=gateway_namespace,
                     required=False,
                 ),
             ]
@@ -5129,9 +5438,33 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
                 continue
             exporter_specs.append(dataclass_replace(spec, namespace=detected_ns))
 
+    lens_namespace = _deletion_lens_namespace(cluster) or ""
+    separated = bool(lens_namespace) and gateway_namespace != lens_namespace
+    if plan is not None:
+        lens_namespace_mode = plan.lens_namespace_mode or (
+            plan.gateway.namespace_mode if plan.gateway.namespace == lens_namespace else "create"
+        )
+    elif isinstance(raw_plan, Mapping):
+        raw_lens_mode = str(raw_plan.get("lensNamespaceMode") or raw_plan.get("lens_namespace_mode") or "").strip()
+        if raw_lens_mode in ("create", "existing"):
+            lens_namespace_mode = raw_lens_mode
+        else:
+            gw_raw = raw_plan.get("gateway") if isinstance(raw_plan.get("gateway"), Mapping) else {}
+            gw_ns = str(gw_raw.get("namespace") or "").strip()
+            if gw_ns == lens_namespace:
+                lens_namespace_mode = "create" if gw_raw.get("namespaceMode") == "create" else "existing"
+            else:
+                # Without an explicit lensNamespaceMode, a separated raw plan
+                # gives no creation proof; fail closed and keep the namespace.
+                lens_namespace_mode = "existing"
+    else:
+        lens_namespace_mode = "create"
+
     create_target_namespaces: set[str] = set()
     if gateway_ns_mode == "create":
         create_target_namespaces.add(gateway_namespace)
+    if separated and lens_namespace and lens_namespace_mode == "create":
+        create_target_namespaces.add(lens_namespace)
     if (
         (plan is not None or raw_plan is not None)
         and hf_token_source == "create-secret"  # noqa: S105 - plan enum literal
@@ -5166,7 +5499,6 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
         extra=(effective_handoff_ns, marker_namespace),
     )
 
-    lens_namespace = _deletion_lens_namespace(cluster) or ""
     isolated_gateway_ns = gateway_ns_mode == "create" and (gateway_namespace not in non_deletable_namespaces)
     gateway_is_lens_namespace = (
         bool(lens_namespace)
@@ -5176,8 +5508,100 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
     gateway_installed = (
         _cleanup_component_state(locations, f"gateway:{provider}") == COMPONENT_STATE_INSTALLED if provider else False
     )
+    gateway_manifests_installed = _cleanup_component_state(locations, "gateway.manifests") == COMPONENT_STATE_INSTALLED
     ipp_installed = _cleanup_component_state(locations, "ipp") == COMPONENT_STATE_INSTALLED
-    if gateway_is_lens_namespace:
+    lens_namespace_ops: list[Any] = []
+    if separated:
+        gateway_namespace_deletable = (
+            _namespace_created_by_lens(cluster.id, gateway_namespace) is True
+            and gateway_namespace not in non_deletable_namespaces
+        )
+        gateway_ops = [
+            *_lens_namespace_release_cleanup_ops(
+                namespace=gateway_namespace,
+                provider=provider,
+                monitoring_namespace="",
+                monitoring_installed=False,
+                grafana_namespace="",
+                grafana_installed=False,
+                ipp_installed=ipp_installed,
+                gateway_installed=gateway_installed,
+                exporter_specs=(),
+                include_ipp=True,
+                include_provider_releases=False,
+            ),
+        ]
+        if gateway_namespace_deletable:
+            # Deleting the Lens-created Gateway namespace also removes its
+            # Gateway, authz and companion objects.
+            gateway_ops.append(
+                CleanupOperation(
+                    id="gateway.namespace",
+                    title=f"Delete Lens-created Gateway namespace {gateway_namespace}",
+                    kind="namespace",
+                    name=gateway_namespace,
+                    namespace=None,
+                    required=True,
+                )
+            )
+        else:
+            gateway_ops.extend(
+                _kept_gateway_namespace_cleanup_ops(
+                    gateway_namespace=gateway_namespace,
+                    gateway_name=gateway_name,
+                    provider=provider,
+                    authz_host=authz_host,
+                    gateway_installed=gateway_manifests_installed,
+                    authz_installed=_cleanup_component_state(locations, "gateway.authz") == COMPONENT_STATE_INSTALLED,
+                )
+            )
+        lens_namespace_deletable = (
+            bool(lens_namespace)
+            and _namespace_created_by_lens(cluster.id, lens_namespace) is True
+            and lens_namespace not in non_deletable_namespaces
+        )
+        lens_namespace_ops = [
+            *_lens_namespace_release_cleanup_ops(
+                namespace=lens_namespace,
+                provider=provider,
+                monitoring_namespace=monitoring_namespace,
+                monitoring_installed=monitoring_installed,
+                grafana_namespace=grafana_namespace,
+                grafana_installed=grafana_installed,
+                ipp_installed=False,
+                gateway_installed=gateway_installed,
+                exporter_specs=exporter_specs,
+                include_ipp=False,
+                include_provider_releases=True,
+            ),
+        ]
+        if (
+            inotify_enabled
+            and not lens_namespace_deletable
+            and _cleanup_component_state(locations, "inotify") == COMPONENT_STATE_INSTALLED
+        ):
+            lens_namespace_ops.append(
+                CleanupOperation(
+                    id="inotify.daemonset",
+                    title=f"Delete node sysctl DaemonSet {lens_namespace}/lens-node-sysctl (best effort)",
+                    kind="daemonset.apps",
+                    name="lens-node-sysctl",
+                    namespace=lens_namespace,
+                    required=False,
+                )
+            )
+        if lens_namespace_deletable:
+            lens_namespace_ops.append(
+                CleanupOperation(
+                    id="lens.namespace",
+                    title=f"Delete Lens-created Lens namespace {lens_namespace}",
+                    kind="namespace",
+                    name=lens_namespace,
+                    namespace=None,
+                    required=True,
+                )
+            )
+    elif gateway_is_lens_namespace:
         # Only a namespace Lens provably created may be deleted. An
         # administrator-prepared namespace reused as the Lens namespace is
         # never removed, even when deleteLensNamespace is selected; only the
@@ -5219,6 +5643,10 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
         # pre-existing Gateway/EnvoyProxy/companion objects.
         gateway_ops = []
 
+    deleted_namespace_names = {
+        op.name for op in (*gateway_ops, *lens_namespace_ops) if op.kind == "namespace" and getattr(op, "name", None)
+    }
+
     if provider == "envoy-ai-gateway" and gateway_ops:
         # Envoy AI Gateway v0.7.0 names its per-Gateway filter-config Secret
         # ``<gatewayName>-<gatewayNamespace>`` in the Envoy Gateway (eg)
@@ -5238,9 +5666,8 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
             # from the Envoy Gateway controller namespace; detection records
             # the eg controller namespace when it can.
             target_ns = recorded_controller_ns or "envoy-gateway-system"
-        namespace_deleted = any(op.kind == "namespace" and op.name == target_ns for op in gateway_ops)
         filter_secret_name = _safe_dns1123_subdomain(f"{gateway_name}-{gateway_namespace}")
-        if filter_secret_name and target_ns and not namespace_deleted:
+        if filter_secret_name and target_ns:
             gateway_ops.append(
                 CleanupOperation(
                     id="gateway.envoy_ai_filter_secret",
@@ -5261,9 +5688,23 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
     if plan is not None or raw_plan is not None:
         delete_plan_secret_ns = False
         if hf_token_source == "create-secret":  # noqa: S105 - plan enum literal
-            if gateway_is_lens_namespace and plan_ns == gateway_namespace:
-                if plan_name:
+            if plan_ns and plan_ns in deleted_namespace_names:
+                if plan_name and plan_ns == gateway_namespace:
                     plan_secret_in_isolated_gateway = (plan_ns, plan_name)
+            elif plan_ns and plan_ns in {lens_namespace, gateway_namespace}:
+                # The plan namespace is a kept Lens/Gateway namespace; only
+                # remove the Secret object, never the reused namespace.
+                if plan_name:
+                    hf_ops.append(
+                        CleanupOperation(
+                            id="hf-secret.secret",
+                            title=f"Delete HF token Secret {plan_ns}/{plan_name}",
+                            kind="secret",
+                            name=plan_name,
+                            namespace=plan_ns,
+                            required=True,
+                        )
+                    )
             else:
                 delete_plan_secret_ns = (
                     plan_ns_mode == "create"  # noqa: S105 - plan enum literal
@@ -5300,9 +5741,9 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
         rotated_ns = cluster.hf_token_secret_namespace
         rotated_name = cluster.hf_token_secret_name
         if plan_ns and plan_name and rotated_ns and rotated_name and (rotated_ns, rotated_name) != (plan_ns, plan_name):
-            covered_by_gateway = gateway_is_lens_namespace and rotated_ns == gateway_namespace
+            covered_by_deleted_ns = rotated_ns in deleted_namespace_names
             covered_by_secret_ns = delete_plan_secret_ns and rotated_ns == plan_ns
-            if not covered_by_gateway and not covered_by_secret_ns:
+            if not covered_by_deleted_ns and not covered_by_secret_ns:
                 hf_ops.append(
                     CleanupOperation(
                         id="hf-secret.rotated",
@@ -5342,6 +5783,7 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
             cluster_id=cluster.id,
             marker_namespace=marker_namespace,
             plan=plan,
+            gateway_namespace=gateway_namespace,
         )
     )
     if plan is not None or raw_plan is not None:
@@ -5386,10 +5828,12 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
 
     # A lens-namespace deletion already planned these releases/RBAC above;
     # never list or run them twice.
-    gateway_op_ids = {op.id for op in gateway_ops}
+    gateway_op_ids = {op.id for op in (*gateway_ops, *lens_namespace_ops)}
     monitoring_ops = [op for op in monitoring_ops if op.id not in gateway_op_ids]
 
-    all_required_ops = tuple(op for op in [*gateway_ops, *hf_ops, *monitoring_ops, *handoff_ops] if op.required)
+    all_required_ops = tuple(
+        op for op in [*lens_namespace_ops, *gateway_ops, *hf_ops, *monitoring_ops, *handoff_ops] if op.required
+    )
     expected_digest = cleanup_digest(cluster.id, all_required_ops)
     return _CleanupInventory(
         plan=plan,
@@ -5408,6 +5852,7 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
         expected_digest=expected_digest,
         monitoring_ops=tuple(monitoring_ops),
         handoff_ops=handoff_ops,
+        lens_namespace_ops=tuple(lens_namespace_ops),
         identity_ops=identity_ops,
     )
 
@@ -5425,6 +5870,39 @@ async def _run_delete_operation(
     runner_kwargs = _optional_runner_kwargs(cluster_id, runner=runner, kubeconfig_path=kubeconfig_path)
     if op.kind == "namespace":
         return await delete_namespace(op.name, cluster_id=cluster_id, timeout=120, **runner_kwargs)
+    if op.kind == "gateway-if-owned":
+        from llm_d_lens.model_service.gateway_providers import MANAGED_LABEL, MANAGED_VALUE  # noqa: PLC0415
+
+        active = _cleanup_runner(cluster_id, runner=runner, kubeconfig_path=kubeconfig_path)
+        argv = (
+            "kubectl",
+            "get",
+            "gateway",
+            op.name,
+            "--namespace",
+            op.namespace,
+            "--ignore-not-found=true",
+            "-o",
+            "json",
+        )
+        result = await active.run(list(argv), timeout=15)
+        if result.returncode != 0:
+            return CommandResult(argv, result.returncode, result.stdout, result.stderr)
+        if not (result.stdout or "").strip():
+            return CommandResult(argv, 0, "gateway not found", "")
+        try:
+            payload = json.loads(result.stdout)
+        except ValueError:
+            return CommandResult(argv, 1, "", "gateway returned invalid JSON")
+        labels = (payload.get("metadata") or {}).get("labels") or {}
+        if labels.get(MANAGED_LABEL) != MANAGED_VALUE:
+            return CommandResult(argv, 0, "Gateway is not Lens-managed; left untouched", "")
+        kubectl_resource, _ = _CLEANUP_KIND_SPECS[op.kind]
+        delete_argv = ["kubectl", "delete", kubectl_resource, op.name]
+        if op.namespace:
+            delete_argv.extend(["--namespace", op.namespace])
+        delete_argv.append("--ignore-not-found")
+        return await active.run(delete_argv, timeout=30)
     if op.kind == "secret-if-unowned":
         active = _cleanup_runner(cluster_id, runner=runner, kubeconfig_path=kubeconfig_path)
         argv = (
@@ -5935,6 +6413,7 @@ async def _cleanup_cluster_resources(
     allow_admin_handoff: bool = True,
     clean_deployments: bool = False,
     delete_lens_namespace: bool = False,
+    delete_gateway_namespace: bool = False,
     delete_crds: bool = False,
     actor_user_id: str | None = None,
     actor_username: str = "",
@@ -5942,9 +6421,11 @@ async def _cleanup_cluster_resources(
     """Delete only the selected Kubernetes resources, retaining the Lens record.
 
     Deployment pool namespaces are never deleted. ``delete_lens_namespace``
-    controls the pre-Phase-3 component cleanup (Gateway, monitoring, HF token,
-    Storage namespace) because those live in the lens namespace. Returns the
-    list of required cleanup operation IDs confirmed deleted.
+    controls the Lens control-plane cleanup (Lens namespace, monitoring, HF
+    token, Storage namespace); when the Gateway has its own namespace,
+    ``delete_gateway_namespace`` independently controls its Lens-owned
+    resources and Lens-created namespace. Returns the list of required cleanup
+    operation IDs confirmed deleted.
     """
     from dataclasses import replace
 
@@ -5982,6 +6463,9 @@ async def _cleanup_cluster_resources(
         for name in crd_names
     ]
     model_services = _model_service_deletion_preview(cluster_id)
+    lens_namespace = _deletion_lens_namespace(cluster) or ""
+    separated = bool(lens_namespace) and base_inventory.gateway_namespace != lens_namespace
+    effective_delete_gateway = bool(delete_gateway_namespace) and separated and bool(base_inventory.gateway_namespace)
     warnings = _deletion_warnings(
         deployment_entries,
         clean_deployments=clean_deployments,
@@ -5989,11 +6473,20 @@ async def _cleanup_cluster_resources(
         delete_crds=delete_crds,
         crds=crd_names,
         model_services=model_services,
+        delete_gateway_namespace=effective_delete_gateway,
+        gateway_namespace=base_inventory.gateway_namespace,
+        separated=separated,
     )
     if delete_lens_namespace:
         ownership_warning = _namespace_ownership_warning(cluster, base_inventory)
         if ownership_warning is not None:
             warnings.append(ownership_warning)
+    if separated and effective_delete_gateway:
+        gateway_warning = _gateway_namespace_ownership_warning(
+            cluster, base_inventory, delete_gateway_namespace=effective_delete_gateway
+        )
+        if gateway_warning is not None:
+            warnings.append(gateway_warning)
     _, monitoring_ns_for_delete, _, _ = _monitoring_plan_summary(base_inventory.plan, base_inventory.raw_plan)
     locations_for_delete = _cleanup_component_locations(cluster_id)
     monitoring_state_for_delete = _cleanup_component_state(locations_for_delete, "monitoring")
@@ -6028,12 +6521,27 @@ async def _cleanup_cluster_resources(
         # Deployment pool namespaces are never deleted, even if a plan names one.
         return not (op.kind == "namespace" and is_pool_namespace(op.name))
 
-    gateway_ops = tuple(op for op in base_inventory.gateway_ops if _deletable(op)) if delete_lens_namespace else ()
-    hf_ops = tuple(op for op in base_inventory.hf_ops if _deletable(op)) if delete_lens_namespace else ()
+    def _targets_kept_gateway_namespace(op: Any) -> bool:
+        if not separated or effective_delete_gateway:
+            return False
+        if getattr(op, "namespace", None) == base_inventory.gateway_namespace:
+            return True
+        return op.kind == "namespace" and op.name == base_inventory.gateway_namespace
+
+    lens_ns_ops = (
+        tuple(op for op in base_inventory.lens_namespace_ops if _deletable(op)) if delete_lens_namespace else ()
+    )
+    gateway_selected = delete_lens_namespace if not separated else effective_delete_gateway
+    gateway_ops = tuple(op for op in base_inventory.gateway_ops if _deletable(op)) if gateway_selected else ()
+    hf_ops = (
+        tuple(op for op in base_inventory.hf_ops if _deletable(op) and not _targets_kept_gateway_namespace(op))
+        if delete_lens_namespace
+        else ()
+    )
     selected_monitoring = [
         op
         for op in _selected_monitoring_ops(base_inventory, delete_lens_namespace=delete_lens_namespace)
-        if _deletable(op)
+        if _deletable(op) and not _targets_kept_gateway_namespace(op)
     ]
     # Match the deletion preview: drop objects the admin record proves Lens
     # never created (for example a monitoring Role the edit identity never needed).
@@ -6047,16 +6555,27 @@ async def _cleanup_cluster_resources(
         for op in selected_monitoring
     ]
     monitoring_ops = tuple(selected_monitoring)
-    lens_ops = [*gateway_ops, *hf_ops, *monitoring_ops]
-    lens_namespace = _deletion_lens_namespace(cluster) or ""
-    lens_namespace_deleted = bool(lens_namespace) and any(
-        op.kind == "namespace" and op.name == lens_namespace for op in gateway_ops
+    deleted_namespace_names = {
+        op.name
+        for op in (*lens_ns_ops, *gateway_ops, *hf_ops, *monitoring_ops)
+        if op.kind == "namespace" and getattr(op, "name", None)
+    }
+    gateway_ops = _without_envoy_filter_secret_ops_in_deleted_namespaces(
+        gateway_ops,
+        deleted_namespace_names,
+    )
+    lens_ops = [*lens_ns_ops, *gateway_ops, *hf_ops, *monitoring_ops]
+    lens_namespace_deleted = bool(lens_namespace) and lens_namespace in deleted_namespace_names
+    gateway_namespace_deleted = (
+        bool(base_inventory.gateway_namespace) and base_inventory.gateway_namespace in deleted_namespace_names
     )
     lens_namespace_rbac_prefixes = ("lens-namespace.rbac.", "lens-storage.rbac.")
     identity_ops = tuple(
         op
         for op in base_inventory.identity_ops
-        if _deletable(op) and (lens_namespace_deleted or not op.id.startswith(lens_namespace_rbac_prefixes))
+        if _deletable(op)
+        and (lens_namespace_deleted or not op.id.startswith(lens_namespace_rbac_prefixes))
+        and (gateway_namespace_deleted or not op.id.startswith("gateway-namespace.rbac."))
     )
     all_ops = [*lens_ops, *deployment_ops, *crd_ops, *base_inventory.handoff_ops, *identity_ops]
     all_required_ops = tuple(op for op in all_ops if op.required)
@@ -6070,6 +6589,7 @@ async def _cleanup_cluster_resources(
         gateway_ops=gateway_ops,
         hf_ops=hf_ops,
         monitoring_ops=monitoring_ops,
+        lens_namespace_ops=lens_ns_ops,
         identity_ops=identity_ops,
         all_required_ops=all_required_ops,
         expected_digest=expected_digest,
@@ -6221,8 +6741,9 @@ async def _cleanup_cluster_resources(
             )
             best_effort_forbidden_ops.append(op)
 
-    # Step A (1): Gateway cleanup (preserves fast-fail on unreachable/non-403).
-    for op in inventory.gateway_ops:
+    # Step A (1): namespace-scoped cleanup (preserves fast-fail on unreachable/non-403).
+    for op in (*inventory.lens_namespace_ops, *inventory.gateway_ops):
+        cleanup_target = getattr(op, "namespace", None) or getattr(op, "name", None) or inventory.gateway_namespace
         try:
             result = await _run_delete_operation(
                 op,
@@ -6245,13 +6766,10 @@ async def _cleanup_cluster_resources(
                     actor_username=actor_username,
                 )
                 return [op.id for op in completed_ops if op.required]
-            logger.warning("Gateway namespace cleanup failed for cluster %s: %s", cluster_id, error)
+            logger.warning("Namespace cleanup failed for cluster %s: %s", cluster_id, error)
             _raise_gateway_cleanup_failed(
                 cluster_id=cluster_id,
-                message=(
-                    f"Could not delete Gateway namespace {inventory.gateway_namespace}; "
-                    "cluster record retained. Retry deletion."
-                ),
+                message=(f"Could not delete {cleanup_target}; cluster record retained. Retry deletion."),
                 inventory=inventory,
                 remaining_ops=list(inventory.all_required_ops),
                 completed_ops=completed_ops,
@@ -6263,10 +6781,9 @@ async def _cleanup_cluster_resources(
         elif _is_forbidden_output(result):
             if op.required:
                 if not allow_admin_handoff:
-                    logger.warning("Gateway namespace cleanup failed for cluster %s: %s", cluster_id, result.stderr)
+                    logger.warning("Namespace cleanup failed for cluster %s: %s", cluster_id, result.stderr)
                     raise ClusterOverviewError(
-                        f"Could not delete Gateway namespace {inventory.gateway_namespace}; "
-                        "cluster record retained. Retry deletion.",
+                        f"Could not delete {cleanup_target}; cluster record retained. Retry deletion.",
                         status_code=502,
                         code="cluster_gateway_cleanup_failed",
                     )
@@ -6274,7 +6791,7 @@ async def _cleanup_cluster_resources(
             else:
                 best_effort_forbidden_ops.append(op)
         elif not op.required:
-            logger.debug("Ignoring best-effort gateway cleanup failure for %s/%s: %s", cluster_id, op.id, result.stderr)
+            logger.debug("Ignoring best-effort cleanup failure for %s/%s: %s", cluster_id, op.id, result.stderr)
         else:
             if confirm_admin_cleanup:
                 _audit_confirm_admin_cleanup(
@@ -6286,13 +6803,10 @@ async def _cleanup_cluster_resources(
                     actor_username=actor_username,
                 )
                 return [op.id for op in completed_ops if op.required]
-            logger.warning("Gateway namespace cleanup failed for cluster %s: %s", cluster_id, result.stderr)
+            logger.warning("Namespace cleanup failed for cluster %s: %s", cluster_id, result.stderr)
             _raise_gateway_cleanup_failed(
                 cluster_id=cluster_id,
-                message=(
-                    f"Could not delete Gateway namespace {inventory.gateway_namespace}; "
-                    "cluster record retained. Retry deletion."
-                ),
+                message=(f"Could not delete {cleanup_target}; cluster record retained. Retry deletion."),
                 inventory=inventory,
                 remaining_ops=list(inventory.all_required_ops),
                 completed_ops=completed_ops,
@@ -6691,7 +7205,12 @@ def _cleanup_target_namespaces(cluster: registry.Cluster) -> list[str]:
     inventory = _build_cleanup_inventory(cluster)
     targets: list[str] = []
     if inventory.plan is not None or inventory.raw_plan is not None:
-        for op in (*inventory.gateway_ops, *inventory.hf_ops, *inventory.monitoring_ops):
+        for op in (
+            *inventory.lens_namespace_ops,
+            *inventory.gateway_ops,
+            *inventory.hf_ops,
+            *inventory.monitoring_ops,
+        ):
             if op.kind == "namespace":
                 targets.append(op.name)
     else:
@@ -7283,6 +7802,10 @@ def update_cluster_settings(
     updates["ipp_version"] = current.llm_d_inference_payload_processor
     if requested_provider is not None:
         updates["gateway_provider"] = requested_provider
+    current_lens_namespace = cluster.lens_namespace or ""
+    current_gateway_namespace = cluster.gateway_namespace or current_lens_namespace
+    target_lens_namespace = current_lens_namespace
+    lens_changed = False
     if lens_namespace is not None:
         try:
             cleaned_lens_namespace = cluster_plan.validate_lens_namespace(
@@ -7295,7 +7818,8 @@ def update_cluster_settings(
                 status_code=422,
                 code="invalid_lens_namespace",
             ) from error
-        if cleaned_lens_namespace != cluster.lens_namespace:
+        lens_changed = cleaned_lens_namespace != cluster.lens_namespace
+        if lens_changed:
             if lens_namespace_is_immutable(cluster):
                 raise ClusterOverviewError(
                     "The Lens namespace is fixed once the cluster is finalized or its plan starts executing",
@@ -7305,13 +7829,53 @@ def update_cluster_settings(
                 )
             plan_update = _lens_namespace_plan_update(cluster, cleaned_lens_namespace)
         updates["lens_namespace"] = cleaned_lens_namespace
-        # The shared Gateway lives in the same unified namespace.
-        updates["gateway_namespace"] = cleaned_lens_namespace
-        if plan_update is not None:
-            updates["hf_token_secret_namespace"] = plan_update.hf_token_secret.secret_namespace
-            updates["hf_token_secret_name"] = plan_update.hf_token_secret.secret_name
+        target_lens_namespace = cleaned_lens_namespace
+    if gateway_namespace is not None:
+        plan_for_mode = plan_update
+        if plan_for_mode is None:
+            plan_for_mode, _plan_hash = _safe_load_plan(cluster.id)
+        gateway_mode = "existing"
+        if plan_for_mode is not None and getattr(plan_for_mode, "gateway", None) is not None:
+            gateway_mode = plan_for_mode.gateway.namespace_mode or "existing"
+        try:
+            cleaned_gateway_namespace = cluster_plan.validate_gateway_namespace(
+                gateway_namespace,
+                mode=gateway_mode,
+                lens_namespace=target_lens_namespace,
+                kubeconfig_namespace=registry.cluster_kubeconfig_namespace(cluster.id),
+            )
+        except cluster_plan.PlanValidationError as error:
+            raise ClusterOverviewError(
+                str(error),
+                status_code=422,
+                code="invalid_gateway_namespace",
+                title="Gateway namespace is invalid",
+            ) from error
+        gateway_changed = cleaned_gateway_namespace != current_gateway_namespace
+        if gateway_changed and lens_namespace_is_immutable(cluster):
+            raise ClusterOverviewError(
+                "The Gateway namespace is fixed once the cluster is finalized or its plan starts executing",
+                status_code=409,
+                code="gateway_namespace_immutable",
+                title="Gateway namespace is immutable",
+            )
+        if gateway_changed or lens_changed:
+            updated_plan = _gateway_namespace_plan_update(
+                cluster,
+                cleaned_gateway_namespace,
+                base_plan=plan_update or plan_for_mode,
+            )
+            if updated_plan is not None:
+                plan_update = updated_plan
+        updates["gateway_namespace"] = cleaned_gateway_namespace
+    elif lens_changed and (not cluster.gateway_namespace or cluster.gateway_namespace == cluster.lens_namespace):
+        # The Gateway shared the defaulted Lens namespace; it follows the Lens
+        # namespace when the user changes it. A distinct Gateway is preserved.
+        updates["gateway_namespace"] = target_lens_namespace
+    if plan_update is not None:
+        updates["hf_token_secret_namespace"] = plan_update.hf_token_secret.secret_namespace
+        updates["hf_token_secret_name"] = plan_update.hf_token_secret.secret_name
     for key, value in (
-        ("gateway_namespace", None if lens_namespace is not None else gateway_namespace),
         ("gateway_name", gateway_name),
         ("gateway_public_url", gateway_public_url),
         ("gateway_port", gateway_port),

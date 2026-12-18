@@ -1043,8 +1043,8 @@ List recent usage records across users/models/clusters for the admin dashboard, 
 ### Get gateway status
 
 Get the current gateway status across clusters: published members, the pinned provider, and the shared Gateway's programmed state.
-`gatewayNamespace` and `ippNamespace` contain the effective namespace including
-the stable cluster-registration short ID.
+`gatewayNamespace` and `ippNamespace` contain the effective Gateway namespace
+(they are equal; it defaults to the cluster's Lens namespace).
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -1151,7 +1151,7 @@ On Non-Admin clusters (`accessMode: "non_admin"` or when Kubernetes RBAC returns
 }
 ```
 
-When the shared Gateway lives in the Lens namespace, the handoff script reconciles the `lens-namespace-operator` Role additively so the edit identity may write HTTPRoutes and ConfigMaps. Member-namespace `ReferenceGrant` and `InferenceModelRewrite` objects that Lens applies online to permitted namespaces stay in the manifest hash but are not returned in `pendingOperations`. A stale or unknown ext_authz policy returns `gateway_repair` instead of publishing routes that would fail with "no model service". That handoff also grants read on the provider policy resource, so the next status check can prove `matches` without an administrator rerun.
+When the shared Gateway lives in the Lens namespace, the handoff script reconciles the `lens-namespace-operator` Role additively so the edit identity may write HTTPRoutes and ConfigMaps. When the Gateway namespace is separate, it reconciles the per-cluster `lens-gateway-operator-<cluster8>` Role in the Gateway namespace instead. Member-namespace `ReferenceGrant` and `InferenceModelRewrite` objects that Lens applies online to permitted namespaces stay in the manifest hash but are not returned in `pendingOperations`. A stale or unknown ext_authz policy returns `gateway_repair` instead of publishing routes that would fail with "no model service". That handoff also grants read on the provider policy resource, so the next status check can prove `matches` without an administrator rerun. The fixed `lens-admin-verification` record is read and written in the Lens namespace; route RBAC uses the per-cluster gateway Role name in the Gateway namespace, and NodePort discovery follows the Gateway namespace.
 
 ### Get gateway remediation handoff
 
@@ -1276,14 +1276,20 @@ Schedule a full data-plane reconciliation for every cluster that currently has a
 ### Install or reuse the shared Gateway
 
 Install (or reuse) the cluster's shared llm-d Gateway. The provider is user-selectable (`istio`, `gke`, `agentgateway`, `envoy-ai-gateway`); when omitted, the cluster record's pinned provider is used.
-The namespace is the cluster's unified Lens namespace (`lens_namespace`, default
-`lens-system-<short-id>`). Gateway and IPP operations resolve that namespace
-consistently. Istio authentication uses a namespace-local `EnvoyFilter` scoped to
+The namespace is the cluster's Gateway namespace (`gateway_namespace`, defaulting
+to the Lens namespace `lens_namespace`; default `lens-system-<short-id>` before
+a custom Lens namespace is chosen). Gateway and IPP operations resolve that
+namespace consistently. Istio authentication uses a namespace-local `EnvoyFilter` scoped to
 this Gateway's pods, with fail-closed HTTP external authorization; installation
 does not register a shared mesh-wide auth provider. HTTPRoutes and the IPP
-model-map ConfigMaps also live in the unified Lens namespace; only
+model-map ConfigMaps also live in the Gateway namespace; only
 InferencePool/EPP/model servers (and cross-namespace ReferenceGrants) live in the
-deployment pool namespaces.
+deployment pool namespaces. When the Gateway namespace differs from the Lens
+namespace, the Gateway resource, provider companion objects, ext_authz
+Service/Endpoints and policies, exposure discovery targets, and IPP release stay
+in the Gateway namespace while provider control-plane releases, monitoring,
+storage, the HF token Secret, the `lens-admin-verification` administrator record
+and handoff markers stay in the Lens namespace.
 
 Existing unsuffixed resources are not adopted or removed. A NodePort owned by
 the old Gateway remains a conflict until an operator selects an available port

@@ -149,7 +149,7 @@ def test_start_image_prepull_and_status_use_cluster_and_plan_vllm_image(monkeypa
     images_module._LAST_IMAGES.pop(cluster_id, None)
     plan = normalize_plan(
         {
-            "gateway": {"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+            "gateway": {"provider": "istio", "name": "lens-gateway"},
             "accelerators": [{"vendor": "nvidia", "mode": "plugin", "profile": "nvidia"}],
             "storage": {"kind": "none"},
             "hfTokenSecret": {"tokenSource": "existing-secret:hf", "secretNamespace": "lens-gateway"},

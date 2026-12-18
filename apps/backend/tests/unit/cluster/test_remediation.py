@@ -29,6 +29,8 @@ from llm_d_lens.cluster.remediation import (
     cleanup_digest,
     cleanup_marker_name,
     cleanup_marker_reader_role_name,
+    gateway_operator_role_name,
+    operator_role_name_for_namespace,
     render_admin_cleanup_script,
     render_admin_operations_script,
     resolve_chart_crds,
@@ -42,7 +44,7 @@ LENS_NAMESPACE = f"lens-system-{CLUSTER_ID}"
 
 def _plan(**overrides):
     data = {
-        "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        "gateway": {"provider": "gke", "name": "lens-gateway"},
         "accelerators": [],
         "storage": {"kind": "none"},
         "hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway"},
@@ -890,7 +892,6 @@ def test_istio_gateway_wait_is_300s_and_falls_back_to_nodeport(tmp_path):
     plan = _plan(
         gateway={
             "provider": "istio",
-            "namespace": "lens-gateway",
             "name": "lens-gateway",
         }
     )
@@ -1312,7 +1313,6 @@ def test_render_admin_script_includes_gateway_authz_without_requiring_gateway_ma
     plan = _plan(
         gateway={
             "provider": "istio",
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
             "authzHost": "10.0.0.5",
@@ -2123,7 +2123,6 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
     plan = _plan(
         gateway={
             "provider": provider,
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
         }
@@ -2479,7 +2478,7 @@ def _render_gateway_manifests_only(plan):
 
 
 def test_render_admin_script_discovers_gateway_endpoint_when_gateway_is_reused():
-    plan = _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    plan = _plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"})
 
     generated = _render(plan, ["gateway.namespace"])
 
@@ -2492,7 +2491,7 @@ def test_render_admin_script_discovers_gateway_endpoint_when_gateway_is_reused()
 
 
 def test_render_admin_script_omits_gateway_discovery_for_non_nodeport_provider():
-    plan = _plan(gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"})
+    plan = _plan(gateway={"provider": "gke", "name": "lens-gateway"})
 
     generated = _render(plan, ["gateway.namespace"])
 
@@ -2504,7 +2503,7 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
 
     # Envoy AI Gateway (default + LoadBalancer with explicit port)
     envoy_default = _render_gateway_manifests_only(
-        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+        _plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"})
     )
     assert "kind: EnvoyProxy" in envoy_default.script
     assert "name: lens-gateway-proxy" in envoy_default.script
@@ -2523,7 +2522,6 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
         _plan(
             gateway={
                 "provider": "envoy-ai-gateway",
-                "namespace": "lens-gateway",
                 "name": "lens-gateway",
                 "serviceType": "LoadBalancer",
                 "port": 30080,
@@ -2534,9 +2532,7 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
     assert "type: NodePort" in envoy_lb.script
 
     # Agentgateway (default + LoadBalancer with explicit port)
-    agw_default = _render_gateway_manifests_only(
-        _plan(gateway={"provider": "agentgateway", "namespace": "lens-gateway", "name": "lens-gateway"})
-    )
+    agw_default = _render_gateway_manifests_only(_plan(gateway={"provider": "agentgateway", "name": "lens-gateway"}))
     assert "apiVersion: agentgateway.dev/v1alpha1" in agw_default.script
     assert "kind: AgentgatewayParameters" in agw_default.script
     assert "name: lens-gateway-params" in agw_default.script
@@ -2548,7 +2544,6 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
         _plan(
             gateway={
                 "provider": "agentgateway",
-                "namespace": "lens-gateway",
                 "name": "lens-gateway",
                 "serviceType": "LoadBalancer",
                 "port": 30081,
@@ -2559,9 +2554,7 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
     assert "type: NodePort" in agw_lb.script
 
     # GKE never gets NodePort fallback
-    gke_script = _render_gateway_manifests_only(
-        _plan(gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"})
-    ).script
+    gke_script = _render_gateway_manifests_only(_plan(gateway={"provider": "gke", "name": "lens-gateway"})).script
     assert "AddressNotAssigned" not in gke_script
     assert "LENS_GATEWAY_NODEPORT" not in gke_script
 
@@ -2572,7 +2565,6 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
                 _plan(
                     gateway={
                         "provider": provider,
-                        "namespace": "lens-gateway",
                         "name": "lens-gateway",
                         "serviceType": service_type,
                     }
@@ -2766,9 +2758,7 @@ sys.exit(0)
 
 
 def test_gateway_wait_bash_working_loadbalancer(tmp_path):
-    generated = _render_gateway_manifests_only(
-        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
-    )
+    generated = _render_gateway_manifests_only(_plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"}))
     res, state, marker = _run_gateway_wait_bash_scenario(tmp_path, generated.script, scenario="working_lb")
     assert res.returncode == 0, res.stderr
     assert not (state / "patched").exists()
@@ -2787,9 +2777,7 @@ def test_gateway_wait_bash_working_loadbalancer(tmp_path):
 def test_gateway_wait_bash_address_not_assigned_fallback(tmp_path, provider, expected_kind, expected_name):
     import yaml
 
-    generated = _render_gateway_manifests_only(
-        _plan(gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"})
-    )
+    generated = _render_gateway_manifests_only(_plan(gateway={"provider": provider, "name": "lens-gateway"}))
     res, state, marker = _run_gateway_wait_bash_scenario(
         tmp_path,
         generated.script,
@@ -2817,9 +2805,7 @@ def test_gateway_wait_bash_pending_loadbalancer_service_fallback(tmp_path, provi
 
     import yaml
 
-    generated = _render_gateway_manifests_only(
-        _plan(gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"})
-    )
+    generated = _render_gateway_manifests_only(_plan(gateway={"provider": provider, "name": "lens-gateway"}))
     res, state, marker = _run_gateway_wait_bash_scenario(
         tmp_path,
         generated.script,
@@ -2878,7 +2864,7 @@ def test_gateway_wait_bash_non_address_failure_writes_partial_marker(tmp_path):
     )
     generated = render_admin_operations_script(
         cluster_id=CLUSTER_ID,
-        plan=_plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"}),
+        plan=_plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"}),
         operations=[operation],
         admin_operation_ids=[operation.id],
     )
@@ -3123,7 +3109,6 @@ def test_ensure_istioctl_helper_emitted_once_only_when_used_and_preserves_stdin(
         _plan(
             gateway={
                 "provider": "istio",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             }
@@ -4441,6 +4426,190 @@ def test_admin_script_grants_the_lens_namespace_operator_role():
     assert syntax.returncode == 0, syntax.stderr
 
 
+def test_admin_script_grants_a_gateway_namespace_operator_role():
+    import base64
+    import re
+
+    import yaml
+
+    from llm_d_lens.cluster.capabilities import CheckRule
+
+    plan = _plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "envoy-ai-gateway",
+            "namespace": "gw-ops",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+        },
+    )
+    subject = {"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}
+    lens_checks = (CheckRule(verb="create", api_group="", resource="secrets", scope="namespace", namespace="lens-ops"),)
+    gateway_checks = (CheckRule(verb="get", api_group="", resource="services", scope="namespace", namespace="gw-ops"),)
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=[
+            "gateway.namespace",
+            "gateway.crds",
+            "gateway.provider.0",
+            "gateway.provider.1",
+            "gateway.provider.2",
+            "gateway.manifests",
+        ],
+        lens_rbac_namespace=plan.lens_namespace,
+        lens_rbac_subject=subject,
+        lens_rbac_checks=lens_checks,
+        gateway_rbac_namespace=plan.gateway.namespace,
+        gateway_rbac_subject=subject,
+        gateway_rbac_checks=gateway_checks,
+    )
+    expected_gateway_role = gateway_operator_role_name(CLUSTER_ID)
+    assert expected_gateway_role.startswith("lens-gateway-operator-")
+    assert expected_gateway_role != "lens-namespace-operator"
+    assert operator_role_name_for_namespace(CLUSTER_ID, "lens-ops", lens_namespace="lens-ops") == (
+        "lens-namespace-operator"
+    )
+    assert operator_role_name_for_namespace(CLUSTER_ID, "gw-ops", lens_namespace="lens-ops") == (expected_gateway_role)
+    assert f"# lens namespace RBAC: {expected_gateway_role} in gw-ops" in generated.script
+    assert 'kubectl get "namespace/gw-ops" >/dev/null 2>&1 || kubectl create namespace gw-ops' in generated.script
+
+    documents = []
+    for block in re.findall(r"LENS_BASE64_[A-Z0-9]+'\n(.+?)\nLENS_BASE64_", generated.script, re.S):
+        documents.extend(doc for doc in yaml.safe_load_all(base64.b64decode(block).decode()) if doc)
+    gateway_role = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "Role"
+        and doc["metadata"]["name"] == expected_gateway_role
+        and doc["metadata"]["namespace"] == "gw-ops"
+    )
+    gateway_binding = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "RoleBinding"
+        and doc["metadata"]["name"] == expected_gateway_role
+        and doc["metadata"]["namespace"] == "gw-ops"
+    )
+    assert gateway_role["rules"] == [
+        {"apiGroups": [""], "resources": ["services"], "verbs": ["get"]},
+    ]
+    assert not any(rule["resources"] == ["configmaps"] and rule.get("resourceNames") for rule in gateway_role["rules"])
+    assert gateway_binding["subjects"] == [subject]
+    lens_role = next(
+        doc for doc in documents if doc.get("kind") == "Role" and doc["metadata"]["name"] == "lens-namespace-operator"
+    )
+    assert lens_role["metadata"]["namespace"] == "lens-ops"
+    assert generated.script.index("lens-namespace-operator") < generated.script.index(expected_gateway_role)
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_admin_script_gateway_rbac_is_optional_and_unchanged_by_default():
+    plan = _plan(gateway={"provider": "istio", "name": "lens-gateway"})
+    operations = _operations(plan)
+    admin_ids = ("gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.manifests")
+    baseline = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+    )
+    explicit_defaults = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+        gateway_rbac_namespace=None,
+        gateway_rbac_subject=None,
+        gateway_rbac_checks=(),
+        gateway_rbac_role_name=None,
+    )
+
+    assert explicit_defaults.script == baseline.script
+    assert "lens-gateway-operator" not in baseline.script
+
+    from llm_d_lens.cluster.capabilities import CheckRule
+
+    custom_role = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+        gateway_rbac_namespace="gw-ops",
+        gateway_rbac_subject={"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"},
+        gateway_rbac_checks=(
+            CheckRule(verb="get", api_group="", resource="services", scope="namespace", namespace="gw-ops"),
+        ),
+        gateway_rbac_role_name="custom-gateway-operator",
+    )
+    assert "custom-gateway-operator" in custom_role.script
+
+
+def test_cleanup_script_gateway_if_owned_deletes_only_lens_managed_gateways(tmp_path):
+    operation = CleanupOperation(
+        id="gateway.resource",
+        title="Delete shared Gateway when Lens-managed",
+        kind="gateway-if-owned",
+        name="lens-inference-gateway",
+        namespace="shared-gw",
+        required=True,
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=(operation,),
+        marker_namespace=None,
+    )
+    script = rendered.script
+    assert (
+        "kubectl get gateway lens-inference-gateway --namespace shared-gw --ignore-not-found=true "
+        "-o jsonpath='{.metadata.labels.app\\.kubernetes\\.io/part-of}'"
+    ) in script
+    assert 'if [ "$GATEWAY_PART_OF" = lens-inference-gateway ]; then' in script
+    assert "kubectl delete gateway lens-inference-gateway --namespace shared-gw --ignore-not-found=true" in script
+    assert "Skipping gateway %s/%s: not labelled as Lens-managed." in script
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+    assert rendered.operations[0].kind == "gateway-if-owned"
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "kubectl.log"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "%s\\n" "$*" >> "$KUBECTL_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "gateway" ]]; then printf "%s" "${GATEWAY_PART_OF:-}"; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script_path = tmp_path / rendered.filename
+    script_path.write_text(script, encoding="utf-8")
+
+    owned_env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(log),
+        "GATEWAY_PART_OF": "lens-inference-gateway",
+    }
+    owned = subprocess.run(["bash", str(script_path)], env=owned_env, capture_output=True, text=True, timeout=15)
+    assert owned.returncode == 0, owned.stderr
+    assert "Skipping gateway" not in owned.stderr
+    calls = log.read_text().splitlines()
+    assert any(line.startswith("delete gateway lens-inference-gateway --namespace shared-gw") for line in calls)
+
+    log.write_text("", encoding="utf-8")
+    foreign_env = {**owned_env, "GATEWAY_PART_OF": "administrator-gateway"}
+    foreign = subprocess.run(["bash", str(script_path)], env=foreign_env, capture_output=True, text=True, timeout=15)
+    assert foreign.returncode == 0, foreign.stderr
+    assert "Skipping gateway shared-gw/lens-inference-gateway: not labelled as Lens-managed." in foreign.stderr
+    calls = log.read_text().splitlines()
+    assert not any(line.startswith("delete gateway") for line in calls)
+
+
 def test_cleanup_script_grants_read_on_the_cleanup_marker_when_needed():
     import base64
     import re
@@ -4488,9 +4657,7 @@ def test_cleanup_script_grants_read_on_the_cleanup_marker_when_needed():
 
 
 def test_gateway_manifests_dies_when_gatewayclass_read_fails_for_another_reason(tmp_path):
-    generated = _render_gateway_manifests_only(
-        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
-    )
+    generated = _render_gateway_manifests_only(_plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"}))
     res, state, _marker = _run_gateway_wait_bash_scenario(
         tmp_path,
         generated.script,
@@ -4545,9 +4712,7 @@ def test_cleanup_script_uninstalls_install_proven_release_without_label_check():
 
 
 def test_gateway_marker_prefers_endpoint_node_for_local_traffic_policy(tmp_path):
-    generated = _render_gateway_manifests_only(
-        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
-    )
+    generated = _render_gateway_manifests_only(_plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"}))
     script = generated.script
 
     assert (
@@ -5462,7 +5627,7 @@ def test_fresh_component_detection_persist_clears_record_shortcut_when_record_is
 
     cluster_router = importlib.import_module("llm_d_lens.cluster.router")
 
-    plan = _plan(gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"})
+    plan = _plan(gateway={"provider": "istio", "name": "lens-gateway"})
     hashes = plan_hashes(plan)
     state = SimpleNamespace(plan=plan, plan_hash=hashes.plan_hash)
 
@@ -5504,7 +5669,7 @@ def test_fresh_component_detection_persist_clears_record_shortcut_when_record_is
 
 def test_admin_script_accepts_advisory_only_operations_and_rejects_overlap():
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     operations = _operations(plan)
@@ -5537,7 +5702,7 @@ def test_lws_controller_script_records_verified_install_metadata_and_rejects_unv
     from llm_d_lens.cluster import component_detection
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     generated = render_admin_operations_script(
@@ -5619,7 +5784,7 @@ def test_lws_controller_admin_script_accepts_external_matching_version_proof(tmp
     from llm_d_lens.cluster import component_detection
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
@@ -5819,7 +5984,7 @@ def test_lws_controller_admin_script_upgrades_legacy_lws_system_in_place(tmp_pat
     from llm_d_lens.cluster import component_detection
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
@@ -5881,7 +6046,7 @@ def test_lws_controller_advisory_only_script_reuses_completed_ids_and_upgrades_l
     from llm_d_lens.cluster import component_detection
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
@@ -5910,7 +6075,7 @@ def test_lws_controller_advisory_only_script_reuses_completed_ids_and_upgrades_l
 
 def test_lws_controller_script_refuses_existing_controller_without_helm_release(tmp_path):
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
 
@@ -5935,7 +6100,7 @@ def test_lws_controller_script_refuses_existing_controller_without_helm_release(
 
 def test_lws_controller_script_rejects_external_older_lws_and_never_helm_upgrades(tmp_path):
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
 
@@ -5959,7 +6124,7 @@ def test_lws_controller_script_absent_installs_in_plan_namespace_without_release
     from llm_d_lens.cluster import component_detection
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
@@ -5992,7 +6157,7 @@ def test_lws_controller_script_skips_matching_verified_lws_without_helm(tmp_path
     from llm_d_lens.cluster import component_detection
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
@@ -6020,7 +6185,7 @@ def test_lws_controller_script_refuses_unhealthy_unready_webhook_service_before_
     from llm_d_lens.cluster import component_detection
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
@@ -6051,7 +6216,7 @@ def test_lws_controller_script_refuses_missing_api_group_before_upgrade(tmp_path
     from llm_d_lens.cluster import component_detection
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
@@ -6077,7 +6242,7 @@ def test_lws_controller_script_refuses_missing_api_group_before_upgrade(tmp_path
 def test_lws_controller_script_plan_namespace_lws_system_still_guards_helm_release(tmp_path):
     plan = _plan(
         lensNamespace="lws-system",
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     result, _kubectl_log, helm_log, marker, generated = _run_lws_legacy_admin_script(
@@ -6109,7 +6274,7 @@ def test_lws_controller_helm_apply_without_namespace_flag_appends_dynamic_namesp
     from llm_d_lens.cluster import remediation
 
     plan = _plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
     )
     assert remediation._helm_namespace_argv(["helm", "upgrade", "--install", "lws", "chart"], "__PLACEHOLDER__") == [
@@ -7277,7 +7442,7 @@ sys.exit(0)
 
 def _admin_chain_plan():
     return _plan(
-        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "istio", "name": "lens-gateway"},
         accelerators=[],
         storage={
             "kind": "local-disk",

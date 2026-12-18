@@ -37,8 +37,12 @@ import {
     defaultLensNamespace,
     defaultMonitoringNamespace,
     defaultStorageNamespace,
+    applyGatewayNamespaceReuseDefaults,
+    deletionKeepsGatewayNamespace,
     deletionKeepsLensNamespace,
     executeDisabledReason,
+    gatewayNamespaceNeedsReuseInspection,
+    gatewayNamespaceValidationError,
     executionCompletedForPlan,
     executionFailureAction,
     handoffFallbackFromVerifyError,
@@ -567,7 +571,7 @@ test('planFromWizardState keeps the unified lens namespace on later saves', () =
     assert.equal(planFromWizardState({ ...FULL_STATE, lensNamespace: '' }).gateway.namespace, 'lens-system-cluster-1');
 });
 
-test('one lens namespace drives every namespaced component and survives re-edits', () => {
+test('one lens namespace drives every namespaced component and a distinct gateway namespace survives re-edits', () => {
     const stale = {
         ...FULL_STATE,
         gatewayNamespace: 'old-gateway',
@@ -577,9 +581,8 @@ test('one lens namespace drives every namespaced component and survives re-edits
         storageNamespaceMode: 'existing',
         monitoringNamespace: 'lens-monitoring-cluster-1',
     };
-    const assertAllUse = (namespace) => (plan) => {
+    const assertLensScoped = (namespace) => (plan) => {
         assert.equal(plan.lensNamespace, namespace);
-        assert.equal(plan.gateway.namespace, namespace);
         assert.equal(plan.storage.namespace, namespace);
         assert.equal(plan.hfTokenSecret.secretNamespace, namespace);
         // The monitoring namespace is independent and keeps the user's value.
@@ -589,16 +592,33 @@ test('one lens namespace drives every namespaced component and survives re-edits
     };
 
     const first = planFromWizardState({ ...stale, lensNamespace: 'my-lens' });
-    assertAllUse('my-lens')(first);
+    assertLensScoped('my-lens')(first);
+    // A distinct explicit Gateway namespace is preserved across Lens edits.
+    assert.equal(first.gateway.namespace, 'old-gateway');
+    assert.equal(first.lensNamespaceMode, 'create');
 
-    // Editing the Step 1 field again must immediately move every component.
+    // Editing the Step 1 field again must immediately move every lens-scoped component.
     const second = planFromWizardState({ ...stale, lensNamespace: 'my-lens-2' });
-    assertAllUse('my-lens-2')(second);
+    assertLensScoped('my-lens-2')(second);
+    assert.equal(second.gateway.namespace, 'old-gateway');
+
+    // An empty Gateway namespace follows the Lens namespace.
+    const follow = planFromWizardState({ ...stale, gatewayNamespace: '', lensNamespace: 'my-lens' });
+    assert.equal(follow.gateway.namespace, 'my-lens');
+    assert.equal(follow.lensNamespaceMode, 'create');
 
     // The plan builder also carries the field so the backend cannot substitute
     // the cluster-id default for the plan.
     assert.equal(first.lensNamespace, 'my-lens');
     assert.equal(planConfigFromWizardState({ ...stale, lensNamespace: 'my-lens' }).lensNamespace, 'my-lens');
+    assert.equal(
+        planConfigFromWizardState({ ...stale, gatewayNamespace: '', lensNamespace: 'my-lens' }).gateway.namespace,
+        'my-lens',
+    );
+    assert.equal(
+        planConfigFromWizardState({ ...stale, lensNamespace: 'my-lens' }).gateway.namespace,
+        'old-gateway',
+    );
 });
 
 test('resolveLensNamespace keeps the draft record namespace across reloads', () => {
@@ -1602,6 +1622,9 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
         planHash: 'hash-2',
         planVersion: 3,
         lensNamespace: null,
+        gatewayNamespace: 'lens-gateway',
+        lensNamespaceMode: null,
+        lensNamespaceReused: null,
         grafanaNamespace: null,
         secretNamespace: 'lens-edit',
         secretNamespaceMode: 'existing',
@@ -1630,6 +1653,9 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
         planHash: null,
         planVersion: null,
         lensNamespace: null,
+        gatewayNamespace: null,
+        lensNamespaceMode: null,
+        lensNamespaceReused: null,
         secretNamespace: null,
         secretNamespaceMode: null,
         storageNamespace: null,
@@ -1690,6 +1716,9 @@ test('clusterDetailSyncForReport extracts ledger, draftHfTokenSaved, and safely 
         planHash: null,
         planVersion: null,
         lensNamespace: null,
+        gatewayNamespace: null,
+        lensNamespaceMode: null,
+        lensNamespaceReused: null,
         secretNamespace: null,
         secretNamespaceMode: null,
         storageNamespace: null,
@@ -1733,6 +1762,9 @@ test('clusterDetailSyncForReport extracts ledger, draftHfTokenSaved, and safely 
         planHash: 'hash-report',
         planVersion: 4,
         lensNamespace: null,
+        gatewayNamespace: 'lens-gateway',
+        lensNamespaceMode: null,
+        lensNamespaceReused: null,
         grafanaNamespace: null,
         secretNamespace: 'lens-edit',
         secretNamespaceMode: 'existing',
@@ -4412,7 +4444,7 @@ test('the wizard renders reuse summaries in place of inputs and resets them on a
     assert.match(source, /reuse\.monitoringCandidates\.length > 0/);
     assert.match(
         source,
-        /if \(namespaceChanged\) \{\s*resetReuseState\(\);\s*reuseInspectionKeyRef\.current = null;\s*\}/,
+        /if \(namespaceChanged\) \{\s*resetReuseState\(currentLensNamespace\);\s*reuseInspectionKeyRef\.current = null;\s*\}/,
     );
     assert.match(source, /const keepExistingNamespace = reuseInspection\?\.exists === true;/);
 });
@@ -4420,7 +4452,7 @@ test('the wizard renders reuse summaries in place of inputs and resets them on a
 test('resetting reuse state restores the default accelerator selection', () => {
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
     const match = source.match(
-        /const resetReuseState = useCallback\(\(\) => \{[\s\S]*?selectedAccelerators: defaultSelectedAccelerators\(acceleratorVendors, accessModesForVendor\)[\s\S]*?\}, \[acceleratorVendors, applyWizardFields, lensHosts\]\);/,
+        /const resetReuseState = useCallback\(\(previousLensNamespace = lensNamespace\) => \{[\s\S]*?selectedAccelerators: defaultSelectedAccelerators\(acceleratorVendors, accessModesForVendor\)[\s\S]*?\}, \[acceleratorVendors, applyWizardFields, gatewayNamespace, lensHosts, lensNamespace\]\);/,
     );
     assert.ok(match);
     // "Change" keeps the inspected key so Back -> Next does not re-inspect.
@@ -4573,7 +4605,7 @@ test('resuming an unconfigured draft backfills storage and HF secret from namesp
     assert.match(source, /const resumedLensNamespace = resolveLensNamespace\(\{ cluster: resumedCluster, plan: detail\?\.plan \}\);/);
     assert.match(
         source,
-        /await inspectLensNamespace\(resumedCluster\.id, resumedLensNamespace, \{\s*signal: controller\.signal,\s*\}\);/,
+        /await inspectLensNamespace\(resumedCluster\.id, resumedLensNamespace, \{\s*gatewayNamespace: inspectionGatewayNamespace,\s*signal: controller\.signal,\s*\}\);/,
     );
     assert.match(source, /if \(!isCurrent\(\)\) return;\s*const storageFields = missingStorageReuseFields\(resumedFields, inspection,/);
     assert.match(
@@ -4583,7 +4615,7 @@ test('resuming an unconfigured draft backfills storage and HF secret from namesp
     assert.match(source, /const resumedReuseFields = \{ \.\.\.storageFields, \.\.\.hfFields \};/);
     assert.match(
         source,
-        /if \(Object\.keys\(resumedReuseFields\)\.length\) \{\s*applyWizardFields\(resumedReuseFields\);\s*reuseInspectionKeyRef\.current = reuseInspectionKey\(resumedCluster\.id, resumedLensNamespace\);\s*\}/,
+        /if \(Object\.keys\(resumedReuseFields\)\.length\) \{\s*applyWizardFields\(resumedReuseFields\);\s*reuseInspectionKeyRef\.current = reuseInspectionKey\(\s*resumedCluster\.id,\s*resumedLensNamespace,\s*inspectionGatewayNamespace,\s*\);\s*\}/,
     );
 });
 
@@ -4638,7 +4670,7 @@ test('a fresh inspection without reuse evidence keeps operator inputs', () => {
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
     assert.match(
         source,
-        /else if \(shouldResetReuseForInspection\(reuseInspection, inspection\)\) \{[\s\S]*resetReuseState\(\);/,
+        /else if \(shouldResetReuseForInspection\(reuseInspection, inspection\)\) \{[\s\S]*resetReuseState\(target\);/,
     );
 });
 
@@ -5299,4 +5331,361 @@ test('the cluster wizard scopes its dark accent to sky-400', () => {
     assert.equal(source.match(/className="cluster-create-wizard"/g)?.length, 3);
     assert.match(css, /\.dark \.cluster-create-wizard \{/);
     assert.match(css, /--brand-accent: var\(--color-sky-400\);/);
+});
+
+test('gatewayNamespaceValidationError mirrors backend DNS, pool and protected rules', () => {
+    assert.equal(gatewayNamespaceValidationError({ gatewayNamespace: '' }), '');
+    assert.equal(gatewayNamespaceValidationError({ gatewayNamespace: 'gateway-shared' }), '');
+    assert.match(gatewayNamespaceValidationError({ gatewayNamespace: 'Bad_NS' }), /DNS-1123/);
+    assert.match(gatewayNamespaceValidationError({ gatewayNamespace: 'a'.repeat(64) }), /63/);
+    assert.match(gatewayNamespaceValidationError({ gatewayNamespace: 'lens-deploy-01' }), /reserved/);
+    assert.match(gatewayNamespaceValidationError({ gatewayNamespace: 'kube-system' }), /protected/);
+    // An equal Lens namespace defers to Lens validation.
+    assert.match(
+        gatewayNamespaceValidationError({ gatewayNamespace: 'kube-system', lensNamespace: 'kube-system' }),
+        /Lens namespace/,
+    );
+    // A protected namespace may be reused explicitly in existing mode or as the kubeconfig namespace.
+    assert.equal(
+        gatewayNamespaceValidationError({
+            gatewayNamespace: 'kube-system',
+            gatewayNamespaceMode: 'existing',
+        }),
+        '',
+    );
+    assert.equal(
+        gatewayNamespaceValidationError({
+            gatewayNamespace: 'kube-system',
+            kubeconfigNamespace: 'kube-system',
+        }),
+        '',
+    );
+    assert.equal(
+        wizardStepCanAdvance('gateway', {
+            gatewayProvider: 'istio',
+            gatewayAuthzHost: 'lens.example.com',
+            gatewayNamespace: 'Bad_NS',
+        }),
+        false,
+    );
+    assert.equal(
+        wizardStepCanAdvance('gateway', {
+            gatewayProvider: 'istio',
+            gatewayAuthzHost: 'lens.example.com',
+            gatewayNamespace: 'shared-gateway',
+        }),
+        true,
+    );
+});
+
+test('plan emits lensNamespaceMode and keeps legacy equal plans unchanged', () => {
+    const distinct = planFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'my-lens',
+        lensNamespaceReused: true,
+        gatewayNamespace: 'shared-gateway',
+        gatewayNamespaceMode: 'create',
+    });
+    assert.equal(distinct.lensNamespace, 'my-lens');
+    assert.equal(distinct.lensNamespaceMode, 'existing');
+    assert.equal(distinct.gateway.namespace, 'shared-gateway');
+
+    const follow = planFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'my-lens',
+        lensNamespaceReused: false,
+        gatewayNamespace: '',
+        gatewayNamespaceMode: 'existing',
+    });
+    assert.equal(follow.gateway.namespace, 'my-lens');
+    // Equal namespaces share one mode; the Lens mode follows the Gateway mode.
+    assert.equal(follow.lensNamespaceMode, 'existing');
+
+    const legacy = planFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'my-lens',
+        gatewayNamespace: '',
+        gatewayNamespaceMode: 'create',
+    });
+    assert.equal(legacy.gateway.namespace, 'my-lens');
+    assert.equal(legacy.lensNamespaceMode, 'create');
+});
+
+test('planToWizardFields derives lensNamespaceReused from explicit or legacy plan modes', () => {
+    const explicitDistinct = planToWizardFields({
+        lensNamespace: 'my-lens',
+        lensNamespaceMode: 'existing',
+        gateway: { namespace: 'shared-gateway', namespaceMode: 'create' },
+    });
+    assert.equal(explicitDistinct.gatewayNamespace, 'shared-gateway');
+    assert.equal(explicitDistinct.lensNamespaceReused, true);
+
+    const legacyEqualExisting = planToWizardFields({
+        lensNamespace: 'my-lens',
+        gateway: { namespace: 'my-lens', namespaceMode: 'existing' },
+    });
+    assert.equal(legacyEqualExisting.gatewayNamespace, 'my-lens');
+    assert.equal(legacyEqualExisting.lensNamespaceReused, true);
+
+    const legacyEqualCreate = planToWizardFields({
+        lensNamespace: 'my-lens',
+        gateway: { namespace: 'my-lens', namespaceMode: 'create' },
+    });
+    assert.equal(legacyEqualCreate.lensNamespaceReused, false);
+
+    const legacyDistinct = planToWizardFields({
+        lensNamespace: 'my-lens',
+        gateway: { namespace: 'shared-gateway', namespaceMode: 'existing' },
+    });
+    assert.equal(legacyDistinct.lensNamespaceReused, false);
+    assert.equal(legacyDistinct.gatewayNamespaceMode, 'existing');
+});
+
+test('reuse defaults scope Gateway fields to gatewayExists and lens fields to exists', () => {
+    const gatewayOnlyInspection = {
+        ...REUSE_INSPECTION,
+        exists: false,
+        gatewayNamespace: 'shared-gateway',
+        gatewayExists: true,
+        gateway: {
+            provider: 'istio',
+            name: 'shared-gateway',
+            namespace: 'shared-gateway',
+            authzPresent: true,
+            authzHost: 'authz.example.com',
+        },
+        components: [
+            ...REUSE_INSPECTION.components,
+            { key: 'gateway.authz', state: 'skipped-existing' },
+        ],
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            gateway: {
+                provider: 'istio',
+                name: 'shared-gateway',
+                gatewayClassName: 'istio-class',
+                authzPresent: true,
+                authzHost: 'authz.example.com',
+            },
+        },
+    };
+
+    const gatewayFields = applyGatewayNamespaceReuseDefaults(gatewayOnlyInspection);
+    assert.deepEqual(gatewayFields, {
+        gatewayNamespaceMode: 'existing',
+        gatewayProvider: 'istio',
+        gatewayName: 'shared-gateway',
+        gatewayClassName: 'istio-class',
+        gatewayAuthzHost: 'authz.example.com',
+    });
+
+    const combined = applyReuseDefaults({ lensNamespace: 'my-lens' }, gatewayOnlyInspection);
+    assert.deepEqual(combined, gatewayFields);
+    assert.equal(combined.lensNamespaceReused, undefined);
+    assert.equal(combined.monitoringMode, undefined);
+    assert.equal(combined.selectedAccelerators, undefined);
+    assert.equal(combined.storageAdoptExisting, undefined);
+    assert.equal(combined.hfTokenExternal, undefined);
+
+    const summaries = reuseSummaries(gatewayOnlyInspection);
+    assert.equal(summaries.gateway?.namespace, 'shared-gateway');
+    assert.equal(summaries.authz?.namespace, 'shared-gateway');
+    assert.equal(summaries.authz?.host, 'authz.example.com');
+    assert.equal(summaries.inotify, null);
+    assert.equal(summaries.accelerators, null);
+    assert.equal(summaries.monitoring, null);
+    assert.equal(summaries.hfSecret, null);
+    assert.equal(summaries.storage, null);
+    assert.equal(summaries.storageCandidates.length, 0);
+
+    const lensOnlyInspection = {
+        ...REUSE_INSPECTION,
+        gatewayNamespace: 'shared-gateway',
+        gatewayExists: false,
+        components: [
+            ...REUSE_INSPECTION.components,
+            { key: 'monitoring', state: 'skipped-existing' },
+        ],
+    };
+    const lensFields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, lensOnlyInspection);
+    assert.equal(lensFields.lensNamespaceReused, true);
+    assert.equal(lensFields.gatewayNamespaceMode, 'create');
+    assert.equal(lensFields.gatewayProvider, undefined);
+    assert.equal(lensFields.gatewayAuthzHost, undefined);
+    const lensSummaries = reuseSummaries(lensOnlyInspection);
+    assert.equal(lensSummaries.gateway, null);
+    assert.equal(lensSummaries.authz, null);
+    assert.equal(lensSummaries.monitoring?.namespace, 'monitoring');
+    assert.equal(lensSummaries.storage?.namespace, 'lens-system-josh-1');
+});
+
+test('reuseResetFields preserves a distinct gateway namespace and clears a follow value', () => {
+    const distinct = reuseResetFields({
+        lensHosts: ['lens.example.com'],
+        lensNamespace: 'old-lens',
+        gatewayNamespace: 'shared-gateway',
+    });
+    assert.equal(distinct.gatewayNamespace, 'shared-gateway');
+    assert.equal(distinct.gatewayNamespaceMode, 'create');
+    assert.equal(distinct.gatewayProvider, 'istio');
+    assert.equal(distinct.gatewayAuthzHost, 'lens.example.com');
+    assert.equal(distinct.lensNamespaceReused, false);
+    assert.equal(distinct.hfTokenExternal, false);
+    assert.equal(
+        reuseResetFields({ lensHosts: ['lens.example.com'], lensNamespace: 'old-lens', gatewayNamespace: '' })
+            .gatewayNamespace,
+        '',
+    );
+    assert.equal(
+        reuseResetFields({ lensHosts: ['lens.example.com'], lensNamespace: 'old-lens', gatewayNamespace: 'old-lens' })
+            .gatewayNamespace,
+        '',
+    );
+});
+
+test('reuseInspectionKey, deletion warnings and sync fields account for the gateway namespace', () => {
+    const base = reuseInspectionKey('cluster-1', 'lens-system');
+    assert.equal(reuseInspectionKey('cluster-1', 'lens-system', 'lens-system'), base);
+    assert.equal(reuseInspectionKey('cluster-1', 'lens-system', ''), base);
+    assert.notEqual(reuseInspectionKey('cluster-1', 'lens-system', 'shared-gateway'), base);
+
+    assert.equal(deletionKeepsGatewayNamespace({ warnings: [{ code: 'gateway_namespace_preexisting' }] }), true);
+    assert.equal(deletionKeepsGatewayNamespace({ warnings: [{ code: 'gateway_namespace_protected' }] }), true);
+    assert.equal(deletionKeepsGatewayNamespace({ warnings: [{ code: 'lens_namespace_preexisting' }] }), false);
+    assert.equal(deletionKeepsGatewayNamespace(null), false);
+
+    const sync = planSyncFromPermissionReport({
+        plan: {
+            lensNamespace: 'my-lens',
+            lensNamespaceMode: 'existing',
+            gateway: { namespace: 'shared-gateway', namespaceMode: 'create' },
+        },
+        planHash: 'hash-2',
+        planVersion: 3,
+    }, { currentPlanHash: 'hash-1' });
+    assert.equal(sync.lensNamespace, 'my-lens');
+    assert.equal(sync.gatewayNamespace, 'shared-gateway');
+    assert.equal(sync.lensNamespaceMode, 'existing');
+    assert.equal(sync.lensNamespaceReused, true);
+
+    const detail = clusterDetailSyncForReport({
+        plan: {
+            lensNamespace: 'my-lens',
+            lensNamespaceMode: 'existing',
+            gateway: { namespace: 'my-lens', namespaceMode: 'existing' },
+        },
+        planHash: 'hash-1',
+        cluster: { gatewayNamespace: 'my-lens' },
+    }, { reportPlanHash: 'hash-1', currentPlanHash: 'hash-0' });
+    assert.equal(detail.gatewayNamespace, 'my-lens');
+    assert.equal(detail.lensNamespaceMode, 'existing');
+    assert.equal(detail.lensNamespaceReused, true);
+});
+
+test('the wizard exposes a Gateway namespace input with follow default and validation', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /const \[gatewayNamespace, setGatewayNamespace\] = useState\(''\);/);
+    assert.match(source, /const effectiveGatewayNamespace = gatewayNamespace\.trim\(\) \|\| lensNamespace;/);
+    assert.match(source, /id="wizard-gateway-namespace"/);
+    assert.match(source, /placeholder=\{`Same as Lens namespace \(\$\{lensNamespace\}\)`\}/);
+    assert.match(source, /const gatewayNamespaceError = gatewayNamespaceValidationError\(wizardState\);/);
+    assert.match(source, /const handleGatewayNamespaceChange = \(event\) => \{/);
+    assert.match(source, /const resetReuseState = useCallback\(\(previousLensNamespace = lensNamespace\) => \{/);
+    assert.match(source, /runReuseInspection\([\s\S]*?\{ gatewayOnly: true \}/);
+    assert.match(source, /gateway_namespace_immutable/);
+    assert.match(source, /gateway_namespace_in_use/);
+});
+
+test('the deletion dialog offers a separate Gateway namespace cleanup option', () => {
+    const source = readFileSync(new URL('./OptimizationClusterOverview.jsx', import.meta.url), 'utf8');
+    assert.match(source, /deleteGatewayNamespace: false/);
+    assert.match(source, /deleteOptions\.deleteGatewayNamespace/);
+    assert.match(source, /Delete Gateway namespace resources/);
+    assert.match(source, /deletionKeepsGatewayNamespace\(deletePreview\)/);
+    assert.match(source, /deleteGatewayNamespaceName !== deleteLensNamespaceName/);
+});
+
+test('protected Gateway namespaces can await reuse inspection and are rejected only in create mode', () => {
+    const protectedPending = {
+        lensNamespace: 'my-lens',
+        gatewayNamespace: 'envoy-gateway-system',
+    };
+    assert.match(gatewayNamespaceValidationError(protectedPending), /protected/);
+    assert.equal(gatewayNamespaceValidationError(protectedPending, { allowProtectedReuse: true }), '');
+    assert.equal(gatewayNamespaceNeedsReuseInspection(protectedPending), true);
+    // Existing mode, the kubeconfig namespace, and non-protected values never wait for inspection.
+    assert.equal(gatewayNamespaceNeedsReuseInspection({ ...protectedPending, gatewayNamespaceMode: 'existing' }), false);
+    assert.equal(gatewayNamespaceNeedsReuseInspection({ ...protectedPending, kubeconfigNamespace: 'envoy-gateway-system' }), false);
+    assert.equal(gatewayNamespaceNeedsReuseInspection({ lensNamespace: 'my-lens', gatewayNamespace: 'shared-gateway' }), false);
+    // An equal protected Lens namespace is already invalid Lens validation and must not be reusable.
+    assert.equal(
+        gatewayNamespaceNeedsReuseInspection({
+            lensNamespace: 'envoy-gateway-system',
+            gatewayNamespace: 'envoy-gateway-system',
+        }),
+        false,
+    );
+    assert.equal(gatewayNamespaceNeedsReuseInspection({ lensNamespace: 'my-lens', gatewayNamespace: 'Bad_NS' }), false);
+
+    // Reuse inspection turns an existing protected namespace into existing mode;
+    // an absent one stays a create-mode validation error.
+    const existingState = {
+        ...protectedPending,
+        ...applyGatewayNamespaceReuseDefaults({ exists: false, gatewayExists: true }),
+    };
+    assert.equal(gatewayNamespaceValidationError(existingState), '');
+    const absentState = {
+        ...protectedPending,
+        ...applyGatewayNamespaceReuseDefaults({ exists: false, gatewayExists: false }),
+    };
+    assert.match(gatewayNamespaceValidationError(absentState), /protected/);
+    assert.equal(absentState.gatewayNamespaceMode, 'create');
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /const gatewayInspectionPending = gatewayNamespaceNeedsReuseInspection\(wizardState\)/);
+    assert.match(source, /gatewayReuseCheck\s*&& gatewayReuseCheck\.namespace === effectiveGatewayNamespace\s*&& gatewayReuseCheck\.inspected === true/);
+    assert.match(source, /const canGoNext = wizardStepCanAdvance\(WIZARD_STEP_IDS\[stepIndex\], wizardState\)\s*\|\| \(stepIndex === GATEWAY_STEP_INDEX && gatewayInspectionPending\)/);
+    assert.match(source, /setGatewayReuseCheck\(\{ namespace: gatewayTarget, inspected: true, exists: gatewayExists \}\);/);
+    assert.match(
+        source,
+        /gatewayNamespaceValidationError\(nextStateForPlan\)\s*\|\|\s*!wizardStepCanAdvance\('gateway', nextStateForPlan\)/,
+    );
+    assert.match(source, /const gatewayNamespaceDisplayError = gatewayInspectionPending \? '' : gatewayNamespaceError;/);
+    assert.match(source, /error=\{Boolean\(gatewayNamespaceDisplayError\)/);
+});
+
+test('the reuse banner covers gateway-only reuse and Change keeps existing facts', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(
+        source,
+        /\(reuseInspection\?\.exists \|\| reuseInspection\?\.gatewayExists\) && stepIndex >= ONBOARD_STEP_INDEX/,
+    );
+    assert.match(source, /reusedNamespaceDescriptions\.push\(`Lens namespace \$\{reuseInspection\.lensNamespace\}`\)/);
+    assert.match(source, /reusedNamespaceDescriptions\.push\(`Gateway namespace \$\{reuseGatewayNamespace\}`\)/);
+    assert.match(source, /Reused from \{reusedNamespaceDescriptions\.join\(' and '\)\}/);
+    assert.match(source, /if \(keepExistingGatewayNamespace\) setGatewayNamespaceMode\('existing'\);/);
+    assert.match(source, /gatewayReuseCheck\.inspected === true/);
+});
+
+test('gateway namespace conflicts populate the conflict banner with the right label', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /nextError\?\.code === 'gateway_namespace_in_use'\s*\?\s*'gateway'/);
+    assert.match(source, /namespaceConflictFromError\(nextError, conflictKind\)/);
+    assert.match(source, /setNamespaceConflict\(namespaceConflictFromError\(nextError, 'gateway'\)\)/);
+    assert.match(source, /conflictNamespaceLabel = namespaceConflict\?\.kind === 'gateway' \? 'Gateway namespace' : 'Lens namespace'/);
+    assert.match(source, /Its \$\{conflictNamespaceLabel\} stays in the cluster and becomes free/);
+    assert.match(source, /The \$\{conflictNamespaceLabel\} is held by the unfinished draft/);
+    assert.match(source, /Its \$\{conflictNamespaceLabel\} is free; click Next to continue/);
+});
+
+test('changing the Gateway namespace clears inspection-derived gateway fields even without a summary', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /const hadGatewayInspection = Boolean\(/);
+    assert.match(source, /reuseInspection\.gatewayExists === true/);
+    assert.match(source, /reuseInspection\.gateway/);
+    assert.match(source, /reuseInspection\.suggestions\?\.gateway/);
+    assert.match(
+        source,
+        /const resetFields = hadGatewayInspection\s*\?\s*\{\s*gatewayProvider: 'istio',\s*gatewayName: '',\s*gatewayClassName: '',\s*gatewayAuthzHost: lensHosts\[0\] \|\| '',\s*\}\s*:\s*\{\};/,
+    );
 });

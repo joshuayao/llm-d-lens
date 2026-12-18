@@ -55,7 +55,7 @@ compatibility. The Backend skill owns the complete current boundary.
 Every cluster registration, permission check, deploy, model-service and
 benchmark flow must work with both a cluster-admin kubeconfig and a
 namespace-scoped (Kubernetes `edit`) identity. See
-[cluster design](../../../docs/design/cluster-design.md#unified-lens-namespace-and-deployment-namespace-pool).
+[cluster design](../../../docs/design/cluster-design.md#lens-namespace-gateway-namespace-and-deployment-namespace-pool).
 
 - Resolve what the identity may do from SelfSubjectAccessReview in
   `apps/backend/src/llm_d_lens/cluster/evaluator.py` and

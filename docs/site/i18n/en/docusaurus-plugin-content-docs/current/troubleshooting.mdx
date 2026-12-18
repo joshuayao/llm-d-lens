@@ -37,7 +37,7 @@ its inference-pool addon. Without it, routes to `InferencePool` return 500.
 Using the target cluster's kubeconfig, run:
 
 ```bash
-# Use the cluster's unified lens namespace; a reused pre-existing provider may
+# Use the cluster's lens namespace; a reused pre-existing provider may
 # instead live in envoy-gateway-system.
 helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm \
   --version v1.8.1 -n <lens-namespace> --create-namespace \

@@ -87,7 +87,7 @@ def _cluster(name: str = "plan-api-cluster") -> registry.Cluster:
 
 def _plan_data(**overrides) -> dict:
     data = {
-        "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        "gateway": {"provider": "gke", "name": "lens-gateway"},
         "accelerators": [],
         "storage": {"kind": "none"},
         "hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway"},
@@ -256,7 +256,6 @@ def test_put_plan_mirrors_legacy_columns():
     cluster = _cluster()
     gateway = {
         "provider": "gke",
-        "namespace": "lens-gateway",
         "name": "lens-gateway",
         "publicUrl": "https://gateway.example.test",
         "port": 30080,
@@ -303,12 +302,12 @@ def test_put_plan_stores_the_effective_gateway_namespace(monkeypatch):
         stored = _store_plan(
             client,
             cluster,
-            gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": "gke", "name": "lens-gateway"},
         )
         _mock_operation_report(monkeypatch, _operation_report(stored))
         remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
 
-    effective = registry.gateway_namespace_for(cluster.id, "lens-gateway")
+    effective = registry.gateway_namespace_for(cluster.id)
     assert effective == registry.get_cluster(cluster.id).lens_namespace
     assert stored["plan"]["gateway"]["namespace"] == effective
     state = guard.load_plan(cluster.id)
@@ -855,7 +854,6 @@ def test_put_plan_backfills_the_existing_gateway_service_type(monkeypatch):
             cluster,
             gateway={
                 "provider": "envoy-ai-gateway",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             },
@@ -994,7 +992,6 @@ def test_put_plan_rejects_an_unknown_gateway_service_type():
             json=_plan_data(
                 gateway={
                     "provider": "envoy-ai-gateway",
-                    "namespace": "lens-gateway",
                     "name": "lens-gateway",
                     "serviceType": "ExternalName",
                 }
@@ -2465,7 +2462,7 @@ def test_admin_handoff_status_preview_filters_colliding_ports(monkeypatch):
         stored = _store_plan(
             client,
             cluster,
-            gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30900},
+            gateway={"provider": "gke", "name": "lens-gateway", "port": 30900},
             monitoring={"mode": "managed", "namespace": "obs-mon"},
         )
         marker = {
@@ -2956,7 +2953,7 @@ def test_post_and_put_plan_keep_the_user_chosen_lens_namespace(monkeypatch):
             f"/api/cluster/clusters/{cluster_id}/plan",
             json=_plan_data(
                 lensNamespace="my-lens",
-                gateway={"provider": "gke", "namespace": "old-gateway", "name": "lens-gateway"},
+                gateway={"provider": "gke", "name": "lens-gateway"},
                 storage={
                     "kind": "local-disk",
                     "namespace": "old-storage",
@@ -2996,7 +2993,7 @@ def test_post_and_put_plan_keep_the_user_chosen_lens_namespace(monkeypatch):
         omitted = client.put(
             f"/api/cluster/clusters/{cluster_id}/plan",
             json=_plan_data(
-                gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+                gateway={"provider": "gke", "name": "lens-gateway"},
                 storage={
                     "kind": "local-disk",
                     "hostPath": "/data/models",
@@ -3373,7 +3370,7 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         _store_plan(
             client,
             admin_cluster,
-            gateway={"provider": "gke", "namespace": "team-inference", "namespaceMode": "existing", "name": "gw"},
+            gateway={"provider": "gke", "namespace": "team-gateway", "namespaceMode": "existing", "name": "gw"},
             storage={
                 "kind": "local-disk",
                 "hostPath": "/data/models",
@@ -3462,7 +3459,6 @@ def test_runtime_403_promotes_unfinished_upstream_dependencies_across_all_handof
             cluster,
             gateway={
                 "provider": "gke",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             },
@@ -3621,7 +3617,6 @@ def test_runtime_403_preserves_completed_upstream_user_done_and_passes_completed
             cluster,
             gateway={
                 "provider": "gke",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             },
@@ -4060,7 +4055,7 @@ async def test_lens_namespace_rbac_skips_revalidation_for_detection_only_reads(m
 
     plan = SimpleNamespace(
         lens_namespace="lens-system-a",
-        gateway=SimpleNamespace(namespace="other-gateway-ns"),
+        gateway=SimpleNamespace(namespace=""),
     )
     report = OperationReport(
         plan_hash="hash",
@@ -4309,7 +4304,7 @@ def test_permission_remediation_grants_read_on_the_handoff_marker_in_the_lens_na
         stored = _store_plan(client, cluster)
         lens_namespace = stored["plan"]["lensNamespace"]
         marker_name = f"lens-admin-handoff-{stored['planHash'][:16]}"
-        _mock_operation_report(monkeypatch, _operation_report(stored))
+        _mock_operation_report(monkeypatch, _operation_report(stored, admin_ids=("gateway.manifests",)))
 
         async def denied(*_args, **_kwargs):
             return False
@@ -4920,7 +4915,7 @@ def test_component_detection_reports_outdated_upgrade_and_unverified_skip(monkey
         _store_plan(
             client,
             cluster,
-            gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": "istio", "name": "lens-gateway"},
             stack={"lwsEnabled": False, "crdsEnabled": True, "imagePrepullEnabled": False},
         )
         response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
@@ -5761,7 +5756,7 @@ def test_outdated_component_is_not_satisfied_by_an_old_admin_record():
 
     cluster_router = importlib.import_module("llm_d_lens.cluster.router")
     plan = normalize_plan(
-        _plan_data(gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"}),
+        _plan_data(gateway={"provider": "istio", "name": "lens-gateway"}),
         cluster_id=CLUSTER_ID,
     )
     requirement = component_detection.versioned_component_requirements(plan)["gateway.crds"]
@@ -5989,7 +5984,6 @@ def test_permission_check_allows_admin_downstream_of_a_version_mismatched_compon
             cluster,
             gateway={
                 "provider": "istio",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             },
@@ -6029,7 +6023,6 @@ def test_permission_check_allows_outdated_crds_upgrade_instead_of_blocking(monke
             cluster,
             gateway={
                 "provider": "istio",
-                "namespace": "lens-gateway",
                 "namespaceMode": "existing",
                 "name": "lens-gateway",
             },
@@ -6067,7 +6060,7 @@ def test_permission_check_allows_admin_downstream_of_unhealthy_monitoring(monkey
         _store_plan(
             client,
             cluster,
-            gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": "gke", "name": "lens-gateway"},
             monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
         )
         response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
@@ -6086,7 +6079,7 @@ def _versioned_plan(provider: str = "istio", *, lws_enabled: bool = False, crds_
 
     return normalize_plan(
         _plan_data(
-            gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": provider, "name": "lens-gateway"},
             stack={"lwsEnabled": lws_enabled, "crdsEnabled": crds_enabled, "imagePrepullEnabled": False},
         ),
         cluster_id=CLUSTER_ID,
@@ -6412,7 +6405,6 @@ def test_permission_check_reports_unverified_versioned_component_as_advisory(mon
             cluster,
             gateway={
                 "provider": "istio",
-                "namespace": "lens-gateway",
                 "namespaceMode": "existing",
                 "name": "lens-gateway",
             },
@@ -6916,3 +6908,554 @@ def test_old_lws_in_lws_system_admin_remediation_uses_dynamic_lws_target(monkeyp
     lws_upgrade = next(line for line in script.splitlines() if line.startswith("helm upgrade --install lws "))
     assert re.search(r'--namespace "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}"', lws_upgrade)
     assert f"--namespace {stored['plan']['lensNamespace']}" not in lws_upgrade
+
+
+def test_put_plan_and_patch_round_trip_a_distinct_gateway_namespace_and_validate_it():
+    cluster = registry.create_cluster(
+        "distinct-gateway-plan",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            lensNamespace="lens-control",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-data",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        assert stored["plan"]["lensNamespace"] == "lens-control"
+        assert stored["plan"]["gateway"]["namespace"] == "gateway-data"
+        detail = client.get(f"/api/cluster/clusters/{cluster.id}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["cluster"]["lensNamespace"] == "lens-control"
+        assert detail.json()["cluster"]["gatewayNamespace"] == "gateway-data"
+
+        patched = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "gateway-data-2"},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["cluster"]["lensNamespace"] == "lens-control"
+        assert patched.json()["cluster"]["gatewayNamespace"] == "gateway-data-2"
+        assert patched.json()["plan"]["gateway"]["namespace"] == "gateway-data-2"
+
+        invalid = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "Bad_NS"},
+        )
+        assert invalid.status_code == 422, invalid.text
+        assert invalid.json()["code"] == "invalid_gateway_namespace"
+
+        reserved = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "lens-deploy-01"},
+        )
+        assert reserved.status_code == 422, reserved.text
+        assert reserved.json()["code"] == "invalid_gateway_namespace"
+
+
+def test_gateway_namespace_is_unique_per_live_cluster_on_the_same_api_server():
+    kubeconfig = _kubeconfig_with_namespace("lens-edit")
+    with TestClient(app) as client:
+        owner = registry.create_cluster("gateway-owner", "", kubeconfig, draft=True)
+        _store_plan(
+            client,
+            owner,
+            lensNamespace="lens-owner",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-shared",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        claimant = registry.create_cluster("gateway-claimant", "", kubeconfig, draft=True)
+        _store_plan(client, claimant, lensNamespace="lens-claimant")
+
+        patch_conflict = client.patch(
+            f"/api/cluster/clusters/{claimant.id}",
+            json={"gatewayNamespace": "gateway-shared"},
+        )
+        assert patch_conflict.status_code == 409, patch_conflict.text
+        assert patch_conflict.json()["code"] == "gateway_namespace_in_use"
+
+        plan_conflict = client.put(
+            f"/api/cluster/clusters/{claimant.id}/plan",
+            json=_plan_data(
+                lensNamespace="lens-claimant",
+                gateway={
+                    "provider": "gke",
+                    "namespace": "gateway-shared",
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            ),
+        )
+        assert plan_conflict.status_code == 409, plan_conflict.text
+        assert plan_conflict.json()["code"] == "gateway_namespace_in_use"
+
+
+def test_gateway_namespace_is_immutable_after_execution_starts():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster(
+        "immutable-gateway-ns",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            lensNamespace="lens-control",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-one",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        ClusterDao().set_execution_operations(cluster.id, {"gateway.namespace": "admin_done"})
+
+        patch = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "gateway-two"},
+        )
+        assert patch.status_code == 409, patch.text
+        assert patch.json()["code"] == "gateway_namespace_immutable"
+
+        put = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(
+                lensNamespace="lens-control",
+                gateway={
+                    "provider": "gke",
+                    "namespace": "gateway-two",
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            ),
+            headers={"If-Match": stored["planHash"]},
+        )
+        assert put.status_code == 409, put.text
+        assert put.json()["code"] == "gateway_namespace_immutable"
+
+        same = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "gateway-one"},
+        )
+        assert same.status_code == 200, same.text
+
+
+@pytest.mark.asyncio
+async def test_inspect_lens_namespace_uses_separate_gateway_namespace(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    cluster = registry.create_cluster(
+        "inspect-separated-gateway",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    existing = {"lens-control", "gateway-data"}
+    commands: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = [str(item) for item in argv]
+            commands.append(command)
+            if command[:3] == ["kubectl", "get", "namespace"]:
+                name = command[3]
+                if name in existing:
+                    return CommandResult(tuple(command), 0, json.dumps({"metadata": {"name": name}}), "")
+                return CommandResult(tuple(command), 1, "", "Error from server (NotFound): namespaces not found")
+            if command[:3] == ["kubectl", "get", "gateways.gateway.networking.k8s.io"]:
+                namespace = command[command.index("-n") + 1]
+                if namespace == "gateway-data":
+                    return CommandResult(
+                        tuple(command),
+                        0,
+                        json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "metadata": {
+                                            "name": "lens-inference-gateway",
+                                            "namespace": namespace,
+                                            "uid": "uid-1",
+                                        },
+                                        "spec": {"gatewayClassName": "istio"},
+                                        "status": {"conditions": [{"type": "Programmed", "status": "True"}]},
+                                    }
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                return CommandResult(tuple(command), 0, json.dumps({"items": []}), "")
+            if command[:3] == ["kubectl", "get", "gatewayclass"]:
+                return CommandResult(
+                    tuple(command),
+                    0,
+                    json.dumps({"spec": {"controllerName": "istio.io/gateway-controller"}}),
+                    "",
+                )
+            if command[:3] == ["kubectl", "get", "service"] and command[3] == "lens-authz":
+                namespace = command[command.index("-n") + 1]
+                if namespace == "gateway-data":
+                    return CommandResult(tuple(command), 0, json.dumps({"metadata": {"name": "lens-authz"}}), "")
+                return CommandResult(tuple(command), 1, "", "Error from server (NotFound): services not found")
+            return CommandResult(tuple(command), 1, "", "Error from server (NotFound): not found")
+
+    runner = _Runner()
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: runner)
+
+    async def read_admin_evidence(*_args, **_kwargs):
+        return None, component_detection.LIVE_SOURCE
+
+    monkeypatch.setattr(component_detection, "read_admin_evidence", read_admin_evidence)
+
+    captured_plan = {}
+
+    async def fake_detect(_runner, plan, **_kwargs):
+        captured_plan["plan"] = plan
+        return {}, None
+
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    scoped_calls: list[tuple[str, str]] = []
+
+    async def fake_storage(_runner, namespace, **_kwargs):
+        scoped_calls.append(("storage", namespace))
+        return []
+
+    async def fake_hf(_runner, namespace, *_args, **_kwargs):
+        scoped_calls.append(("hf", namespace))
+
+    async def fake_image_prepull(_runner, namespace):
+        scoped_calls.append(("image_prepull", namespace))
+        return False
+
+    async def fake_monitoring_candidates(_runner):
+        return []
+
+    async def fake_live_components(_runner):
+        return {}
+
+    monkeypatch.setattr(cluster_router, "_inspect_storage", fake_storage)
+    monkeypatch.setattr(cluster_router, "_inspect_hf_secret", fake_hf)
+    monkeypatch.setattr(cluster_router, "_inspect_image_prepull", fake_image_prepull)
+    monkeypatch.setattr(cluster_router, "_inspect_monitoring_candidates", fake_monitoring_candidates)
+    monkeypatch.setattr(cluster_router, "_inspect_live_components", fake_live_components)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": "lens-control", "gatewayNamespace": "gateway-data"},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["lensNamespace"] == "lens-control"
+    assert body["gatewayNamespace"] == "gateway-data"
+    assert body["exists"] is True
+    assert body["gatewayExists"] is True
+    assert body["gateway"]["namespace"] == "gateway-data"
+    assert body["suggestions"]["gateway"]["namespace"] == "gateway-data"
+    assert body["suggestions"]["gateway"]["authzPresent"] is True
+    assert ("storage", "lens-control") in scoped_calls
+    assert ("hf", "lens-control") in scoped_calls
+    assert ("image_prepull", "lens-control") in scoped_calls
+    plan = captured_plan["plan"]
+    assert plan.lens_namespace == "lens-control"
+    assert plan.gateway.namespace == "gateway-data"
+    assert "gateway-data" in [command[command.index("-n") + 1] for command in commands if "-n" in command]
+
+
+@pytest.mark.asyncio
+async def test_inspect_lens_namespace_keeps_authz_null_when_gateway_namespace_is_absent(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    cluster = registry.create_cluster(
+        "inspect-absent-gateway",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = [str(item) for item in argv]
+            return CommandResult(tuple(command), 1, "", "Error from server (NotFound): not found")
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: _Runner())
+
+    async def read_admin_evidence(*_args, **_kwargs):
+        return None, component_detection.LIVE_SOURCE
+
+    monkeypatch.setattr(component_detection, "read_admin_evidence", read_admin_evidence)
+
+    async def fake_detect(_runner, plan, **_kwargs):
+        return {}, None
+
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": "lens-absent"},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["gatewayNamespace"] == "lens-absent"
+    assert body["exists"] is False
+    assert body["gatewayExists"] is False
+    assert body["suggestions"]["gateway"]["authzPresent"] is None
+
+
+def test_permission_remediation_renders_a_separate_gateway_operator_role(monkeypatch):
+    cluster = registry.create_cluster(
+        "separated-remediation",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            lensNamespace="lens-control",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-data",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        _mock_operation_report(monkeypatch, _operation_report(stored, admin_ids=("gateway.manifests",)))
+
+        async def denied(*_args, **_kwargs):
+            return False
+
+        async def subject(_cluster_id):
+            return {
+                "kind": "ServiceAccount",
+                "name": "lens-edit",
+                "namespace": "lens-edit",
+                "subject": "system:serviceaccount:lens-edit:lens-edit",
+                "source": "self_subject_review",
+                "overrideRequired": False,
+            }
+
+        monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+        monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+    assert response.status_code == 200, response.text
+    script = response.json()["script"]
+    documents = _decoded_script_documents(script)
+    gateway_role = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "Role"
+        and doc["metadata"]["name"].startswith("lens-gateway-operator-")
+        and doc["metadata"]["namespace"] == "gateway-data"
+    )
+    assert gateway_role["metadata"]["name"] == f"lens-gateway-operator-{cluster.id[:8]}"
+    assert not any("lens-admin-verification" in (rule.get("resourceNames") or []) for rule in gateway_role["rules"])
+    assert "append_done gateway-namespace.rbac" in script
+    assert "lens-gateway-operator" in script
+
+    # The equal-namespace layout keeps a single Lens operator Role.
+    equal_cluster = registry.create_cluster(
+        "equal-remediation",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        equal_stored = _store_plan(client, equal_cluster, lensNamespace="lens-same")
+        _mock_operation_report(monkeypatch, _operation_report(equal_stored, admin_ids=("gateway.manifests",)))
+        equal_response = client.post(f"/api/cluster/clusters/{equal_cluster.id}/permission-remediation")
+    assert equal_response.status_code == 200, equal_response.text
+    equal_script = equal_response.json()["script"]
+    equal_documents = _decoded_script_documents(equal_script)
+    assert any(
+        doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-namespace-operator")
+        for doc in equal_documents
+    )
+    assert not any(
+        doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-gateway-operator-")
+        for doc in equal_documents
+    )
+    assert "gateway-namespace.rbac" not in equal_script
+
+
+def test_changing_lens_namespace_preserves_a_distinct_gateway_namespace_and_moves_a_shared_one():
+    distinct = registry.create_cluster(
+        "lens-change-distinct-gateway",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    shared = registry.create_cluster(
+        "lens-change-shared-gateway",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            distinct,
+            lensNamespace="lens-distinct-old",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-distinct",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        patched = client.patch(
+            f"/api/cluster/clusters/{distinct.id}",
+            json={"lensNamespace": "lens-distinct-new"},
+        )
+        assert patched.status_code == 200, patched.text
+        body = patched.json()
+        assert body["cluster"]["lensNamespace"] == "lens-distinct-new"
+        assert body["cluster"]["gatewayNamespace"] == "gateway-distinct"
+        assert body["plan"]["lensNamespace"] == "lens-distinct-new"
+        assert body["plan"]["gateway"]["namespace"] == "gateway-distinct"
+
+        _store_plan(client, shared, lensNamespace="lens-shared-old")
+        moved = client.patch(
+            f"/api/cluster/clusters/{shared.id}",
+            json={"lensNamespace": "lens-shared-new"},
+        )
+        assert moved.status_code == 200, moved.text
+        moved_body = moved.json()
+        assert moved_body["cluster"]["lensNamespace"] == "lens-shared-new"
+        assert moved_body["cluster"]["gatewayNamespace"] == "lens-shared-new"
+        assert moved_body["plan"]["gateway"]["namespace"] == "lens-shared-new"
+
+
+def test_patch_gateway_namespace_from_legacy_equal_existing_plan_preserves_lens_namespace_ownership():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster(
+        "legacy-equal-gateway-patch",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+        lens_namespace="lens-control",
+        gateway_namespace="lens-control",
+    )
+    raw = _plan_data(
+        lensNamespace="lens-control",
+        gateway={
+            "provider": "gke",
+            "namespace": "lens-control",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    assert "lensNamespaceMode" not in raw
+    assert ClusterDao().set_provisioning_plan(cluster.id, raw) is True
+
+    with TestClient(app) as client:
+        patched = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "gateway-data"},
+        )
+        assert patched.status_code == 200, patched.text
+        body = patched.json()
+        assert body["cluster"]["lensNamespace"] == "lens-control"
+        assert body["cluster"]["gatewayNamespace"] == "gateway-data"
+        assert body["plan"]["gateway"]["namespace"] == "gateway-data"
+        assert service._namespace_created_by_lens(cluster.id, "lens-control") is False
+
+
+def test_put_plan_splitting_legacy_equal_existing_plan_preserves_lens_namespace_ownership():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster(
+        "legacy-equal-gateway-put",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+        lens_namespace="lens-control",
+        gateway_namespace="lens-control",
+    )
+    raw = _plan_data(
+        lensNamespace="lens-control",
+        gateway={
+            "provider": "gke",
+            "namespace": "lens-control",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    assert "lensNamespaceMode" not in raw
+    assert ClusterDao().set_provisioning_plan(cluster.id, raw) is True
+
+    with TestClient(app) as client:
+        saved = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(
+                lensNamespace="lens-control",
+                gateway={
+                    "provider": "gke",
+                    "namespace": "gateway-data",
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            ),
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["plan"]["gateway"]["namespace"] == "gateway-data"
+        assert service._namespace_created_by_lens(cluster.id, "lens-control") is False
+
+
+def test_put_plan_rejects_gateway_namespace_change_with_malformed_stored_plan_after_execution_started():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster(
+        "malformed-gateway-immutable",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-one",
+    )
+    assert (
+        ClusterDao().set_provisioning_plan(
+            cluster.id,
+            {"gateway": {"provider": "istio", "namespace": "g", "name": "g"}, "unexpected": True},
+        )
+        is True
+    )
+    ClusterDao().set_execution_operations(cluster.id, {"gateway.namespace": "admin_done"})
+
+    with TestClient(app) as client:
+        put = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(
+                lensNamespace="lens-control",
+                gateway={
+                    "provider": "gke",
+                    "namespace": "gateway-two",
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            ),
+        )
+        assert put.status_code == 409, put.text
+        assert put.json()["code"] == "gateway_namespace_immutable"

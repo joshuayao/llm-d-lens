@@ -377,10 +377,45 @@ def _gateway_namespace_operation(plan: ProvisioningPlan) -> Operation:
     )
 
 
+def _lens_namespace_operation(plan: ProvisioningPlan, *, cluster_id: str | None) -> Operation:
+    labels = dict(LENS_NAMESPACE_LABELS)
+    if cluster_id:
+        labels[CLUSTER_ID_LABEL] = cluster_id
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {"name": plan.lens_namespace, "labels": labels},
+    }
+    return Operation(
+        id="lens.namespace",
+        step="prepare",
+        title="Check the Lens namespace; create only if missing",
+        scope="cluster",
+        namespace=None,
+        apply=OperationApply(kind="manifests", manifests=(manifest,), create_if_absent=True),
+        requirement=OperationRequirement(
+            checks=_checks_from_step(
+                plan,
+                "prepare",
+                ("core.namespaces",),
+                resources=("namespaces",),
+            )
+        ),
+        component_key=f"namespace:{plan.lens_namespace}",
+    )
+
+
 def _inotify_operation(plan: ProvisioningPlan, *, gateway_namespace_planned: bool) -> Operation:
-    namespace = plan.gateway.namespace
+    namespace = plan.lens_namespace
     image = os.environ.get("LENS_NODE_SYSCTL_IMAGE")
     manifest = yaml.safe_load(render_node_inotify_daemonset(plan.runtime.inotify_limit, namespace, image=image))
+    lens_namespace_planned = plan.gateway.namespace != plan.lens_namespace and plan.lens_namespace_mode == "create"
+    if lens_namespace_planned:
+        depends_on: tuple[str, ...] = ("lens.namespace",)
+    elif plan.gateway.namespace == plan.lens_namespace and gateway_namespace_planned:
+        depends_on = ("gateway.namespace",)
+    else:
+        depends_on = ()
     return Operation(
         id="inotify.daemonset",
         step="prepare",
@@ -412,7 +447,7 @@ def _inotify_operation(plan: ProvisioningPlan, *, gateway_namespace_planned: boo
         ),
         # A create-mode namespace operation owns the Namespace; the DaemonSet
         # must wait for it. An existing namespace needs no such edge.
-        depends_on=("gateway.namespace",) if gateway_namespace_planned else (),
+        depends_on=depends_on,
         component_key="inotify",
     )
 
@@ -3042,12 +3077,15 @@ def build_operations(
     """
 
     namespace_planned = plan.gateway.namespace_mode == "create"
+    lens_namespace_planned = plan.gateway.namespace != plan.lens_namespace and plan.lens_namespace_mode == "create"
     operations: list[Operation] = []
     pool = _pool_operation(plan, cluster_id=cluster_id)
     if pool is not None:
         operations.append(pool)
     if namespace_planned:
         operations.append(_gateway_namespace_operation(plan))
+    if lens_namespace_planned:
+        operations.append(_lens_namespace_operation(plan, cluster_id=cluster_id))
     if plan.runtime.inotify_enabled:
         operations.append(_inotify_operation(plan, gateway_namespace_planned=namespace_planned))
     # GKE provides the Gateway API through its managed control plane and the

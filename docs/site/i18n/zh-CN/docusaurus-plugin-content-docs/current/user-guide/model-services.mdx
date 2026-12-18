@@ -219,14 +219,16 @@ Gateway、IPP、EPP 的 **View logs** 打开实时日志抽屉，默认采用 **
 集群 **Gateway** 连接模型框，HTTPRoute 分支连接各部署框，组件保留各自的状态、
 帮助提示和操作。
 
-每个 Lens 集群注册使用其统一 Lens 命名空间，例如 `lens-system-dcea6ee0`。
-Gateway provider、共享 Gateway、鉴权资源、IPP 和监控栈位于其中，HTTPRoute 和
-IPP model-map ConfigMap 也位于其中。部署提供方资源（InferencePool、EPP、model server）
-以及跨命名空间 ReferenceGrant 位于部署池命名空间（`lens-deploy-NN`）。
+每个 Lens 集群注册都有 Lens 命名空间（例如 `lens-system-dcea6ee0`）以及默认跟随 Lens
+命名空间、可在集群向导中单独设置的 Gateway 命名空间。共享 Gateway、ext_authz 资源、IPP、
+HTTPRoute 和 IPP model-map ConfigMap 位于 Gateway 命名空间。provider 控制面 release、监控、
+`lens-admin-verification` 记录、存储和 HF token Secret 留在 Lens 命名空间。部署提供方资源
+（InferencePool、EPP、model server）以及跨命名空间 ReferenceGrant 位于部署池命名空间
+（`lens-deploy-NN`）。
 
-旧的按组件命名空间中的资源不会自动迁移或删除。请使用统一 Lens 命名空间重新注册集群，
-并使用新发布的地址；旧 Gateway 占用 NodePort 时应选择空闲端口，不要抢占另一套安装的
-端口。命名空间不能隔离共享 Lens 数据库和集群记录的后端，这些后端不能运行相互竞争的
+旧的按组件命名空间中的资源不会自动迁移或删除。请使用选定的 Lens 和 Gateway 命名空间重新
+注册集群，并使用新发布的地址；旧 Gateway 占用 NodePort 时应选择空闲端口，不要抢占另一套
+安装的端口。命名空间不能隔离共享 Lens 数据库和集群记录的后端，这些后端不能运行相互竞争的
 控制循环。
 
 多个提供方从同一个 HTTPRoute 分支，百分比表示保存的配置比例而非实测流量。

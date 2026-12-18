@@ -351,15 +351,32 @@ def gateway_lock(cluster_id: str) -> asyncio.Lock:
 
 
 def gateway_namespace_for(cluster_id: str, namespace: str | None = None) -> str:
-    """Return the unified lens namespace used by the shared Gateway and data plane."""
+    """Return the Gateway/data-plane namespace, defaulting to the Lens namespace."""
     if not cluster_id:
         raise ValueError("cluster id is required for Gateway namespace isolation")
+    if namespace:
+        return namespace
     cluster = get_cluster(cluster_id)
+    if cluster is not None:
+        gateway_namespace = getattr(cluster, "gateway_namespace", None)
+        if gateway_namespace:
+            return gateway_namespace
+        lens_namespace = getattr(cluster, "lens_namespace", None)
+        if lens_namespace:
+            return lens_namespace
+    from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415 - avoid an import cycle
+
+    return default_lens_namespace(cluster_id)
+
+
+def lens_namespace_for(cluster_id: str, namespace: str | None = None) -> str:
+    """Return the Lens control-plane namespace for this cluster."""
+    if namespace:
+        return namespace
+    cluster = get_cluster(cluster_id) if cluster_id else None
     lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
     if lens_namespace:
         return lens_namespace
-    if namespace:
-        return namespace
     from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415 - avoid an import cycle
 
     return default_lens_namespace(cluster_id)
@@ -442,7 +459,7 @@ class Cluster:
             from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415 - avoid an import cycle
 
             object.__setattr__(self, "lens_namespace", default_lens_namespace(self.id))
-        object.__setattr__(self, "gateway_namespace", self.lens_namespace)
+        object.__setattr__(self, "gateway_namespace", self.gateway_namespace or self.lens_namespace)
 
     def to_dict(self) -> dict[str, Any]:
         return {

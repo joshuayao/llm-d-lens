@@ -13,7 +13,7 @@ import { CreateClusterWizard } from './CreateClusterWizard';
 import { EditClusterModal } from './EditClusterModal';
 import { deleteCluster, parseDeleteCleanupHandoff, previewClusterDeletion } from './clusterPermissionBackend';
 import { clusterOverviewRequestKey, isClusterStatusLoading } from './clusterPlan';
-import { deletionKeepsLensNamespace } from './clusterWizardState';
+import { deletionKeepsGatewayNamespace, deletionKeepsLensNamespace } from './clusterWizardState';
 import { CleanupHandoffPanel } from './PermissionHandoffPanel';
 import { storePendingModelMarketCluster } from '../../model-market';
 import { PermissionGate, useAuth } from '../../auth';
@@ -147,6 +147,16 @@ function statusDotClass(status) {
     }[status] || 'bg-slate-500';
 }
 
+function ClusterErrorAlert({ message }) {
+    if (!message) return null;
+    return (
+        <div role="alert" className="rounded-2xl border border-red-500/30 bg-red-500/10 px-5 py-4 text-sm text-red-300 flex items-start gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>{message}</span>
+        </div>
+    );
+}
+
 function MetricStatusLabel({ status, label }) {
     return (
         <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -251,6 +261,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [deleteOptions, setDeleteOptions] = useState({
         cleanDeployments: false,
         deleteLensNamespace: false,
+        deleteGatewayNamespace: false,
         deleteCrds: false,
     });
     const [deletePreview, setDeletePreview] = useState(null);
@@ -443,6 +454,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         setDeleteOptions({
             cleanDeployments: false,
             deleteLensNamespace: false,
+            deleteGatewayNamespace: false,
             deleteCrds: false,
         });
         setDeletePreview(null);
@@ -530,6 +542,13 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const openCreate = () => {
         setShowCreate(true);
     };
+
+    const deleteLensNamespaceName = deletePreview?.lensNamespace || deleteTarget?.lensNamespace || '';
+    const deleteGatewayNamespaceName = deletePreview?.gatewayNamespace || deleteTarget?.gatewayNamespace || '';
+    const showDeleteGatewayNamespace = Boolean(
+        deleteGatewayNamespaceName
+        && deleteGatewayNamespaceName !== deleteLensNamespaceName,
+    );
 
     const kubernetes = overview?.kubernetes || {};
     const components = kubernetes.components || {};
@@ -700,6 +719,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         return 'Ready';
     };
 
+    const clustersEmpty = !clusters.length && !clustersLoading;
     const clusterStatusLoading = isClusterStatusLoading({
         clustersLoading,
         clustersRefreshing,
@@ -714,13 +734,27 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
 
     return (
         <Fragment>
-        <ModulePage className="cluster-page" loading={clusterStatusLoading} loadingLabel="Loading cluster status…">
+        <ModulePage className="cluster-page" loading={clusterStatusLoading} loadingLabel="Loading cluster status…" contentClassName="flex min-h-[var(--workspace-height,100dvh)] flex-col">
                 <ModuleHeader
                     icon={Network}
                     title="Clusters"
                     description="Register Kubernetes clusters and keep their connectivity, capacity, and readiness up to date."
                     onToggleMobileNav={onToggleMobileNav}
                 />
+                {clustersEmpty ? (
+                    <div className="flex flex-1 flex-col gap-4">
+                        <ClusterErrorAlert message={clusterListError || error} />
+                        <Panel padding="sm" className="flex flex-1 flex-col shadow-none sm:p-6">
+                            <EmptyState
+                                className="flex-1 px-4 py-8 sm:px-6 sm:py-12"
+                                icon={<Server size={28} />}
+                                title="No clusters yet"
+                                message="Upload a kubeconfig to register your first cluster."
+                                action={<Button variant="sky" size="sm" onClick={openCreate}><Plus size={14} />Add a llm-d cluster</Button>}
+                            />
+                        </Panel>
+                    </div>
+                ) : (
                 <div className="grid items-start gap-6 lg:grid-cols-[18rem_minmax(0,1fr)]">
                     <section className="min-w-0 space-y-6" aria-label="Cluster selection and management">
                         <Panel className="space-y-2 shadow-none">
@@ -793,14 +827,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                             <Button variant="sky" size="sm" className="shrink-0" onClick={openCreate}><Plus size={14} />Add</Button>
                         </div>
                     <div className="mt-4">
-                        {!clusters.length && !clustersLoading ? (
-                            <EmptyState
-                                icon={<Server size={28} />}
-                                title="No clusters yet"
-                                message="Upload a kubeconfig to manage your first cluster."
-                                action={<Button variant="sky" size="sm" onClick={openCreate}><Plus size={14} />Add</Button>}
-                            />
-                        ) : !filteredClusters.length ? (
+                        {!filteredClusters.length ? (
                             <p className="mt-4 rounded-xl border border-slate-800/60 bg-slate-950/40 px-5 py-6 text-center text-sm text-slate-500">
                                 No clusters match “{clusterSearch.trim()}”.
                             </p>
@@ -905,12 +932,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                 </Panel>
                     </section>
                     <div className="min-w-0 space-y-4">
-                {(clusterListError || error) && (
-                    <div role="alert" className="rounded-2xl border border-red-500/30 bg-red-500/10 px-5 py-4 text-sm text-red-300 flex items-start gap-2">
-                        <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                        <span>{clusterListError || error}</span>
-                    </div>
-                )}
+                <ClusterErrorAlert message={clusterListError || error} />
 
                 {selectedId && <>
                     {monitoringNotice && (
@@ -1436,6 +1458,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                 </>}
                     </div>
                 </div>
+                )}
         </ModulePage>
 
         {showCreate && (
@@ -1569,17 +1592,58 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                             <>
                                                 <span className="font-mono text-theme-text">{deletePreview?.lensNamespace || 'The lens namespace'}</span>
                                                 {' '}was not created by Lens, so it will be kept. Lens-owned resources inside it are removed.
+                                                {showDeleteGatewayNamespace && (
+                                                    <>
+                                                        {' '}Resources in{' '}
+                                                        <span className="font-mono text-theme-text">{deleteGatewayNamespaceName}</span>
+                                                        {' '}are controlled by the Gateway namespace option.
+                                                    </>
+                                                )}
                                             </>
                                         ) : (
                                             <>
                                                 Deletes every Lens component in{' '}
                                                 <span className="font-mono text-theme-text">{deletePreview?.lensNamespace || 'the lens namespace'}</span>.
                                                 Pre-existing components in other namespaces are untouched.
+                                                {showDeleteGatewayNamespace && (
+                                                    <>
+                                                        {' '}Resources in{' '}
+                                                        <span className="font-mono text-theme-text">{deleteGatewayNamespaceName}</span>
+                                                        {' '}are controlled by the Gateway namespace option.
+                                                    </>
+                                                )}
                                             </>
                                         )}
                                     </span>
                                 </span>
                             </label>
+                            {showDeleteGatewayNamespace && (
+                                <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
+                                    <Checkbox
+                                        checked={deleteOptions.deleteGatewayNamespace}
+                                        onChange={() => toggleDeleteOption('deleteGatewayNamespace')}
+                                        disabled={deleting}
+                                        className="mt-0.5"
+                                    />
+                                    <span className="min-w-0">
+                                        <span className="block text-sm font-medium text-theme-text">Delete Gateway namespace resources</span>
+                                        <span className="mt-0.5 block text-xs text-theme-muted">
+                                            {deleteOptions.deleteGatewayNamespace && deletionKeepsGatewayNamespace(deletePreview) ? (
+                                                <>
+                                                    <span className="font-mono text-theme-text">{deleteGatewayNamespaceName}</span>
+                                                    {' '}was not created by Lens, so it will be kept. Lens-owned resources inside it are removed.
+                                                </>
+                                            ) : (
+                                                <>
+                                                    Deletes the shared Gateway, ext_authz, Inference Payload Processor and model-service routing resources Lens installed in{' '}
+                                                    <span className="font-mono text-theme-text">{deleteGatewayNamespaceName}</span>.
+                                                    Pre-existing Gateways and other resources are kept. A Lens-created Gateway namespace is deleted; a reused namespace is kept.
+                                                </>
+                                            )}
+                                        </span>
+                                    </span>
+                                </label>
+                            )}
                             <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
                                 <Checkbox
                                     checked={deleteOptions.deleteCrds}

@@ -7,6 +7,7 @@ import json
 import stat
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from llm_d_lens.api.main import app
@@ -342,6 +343,7 @@ def test_delete_and_preview_options_default_to_unchecked(monkeypatch):
             "options": {
                 "cleanDeployments": options["clean_deployments"],
                 "deleteLensNamespace": options["delete_lens_namespace"],
+                "deleteGatewayNamespace": options.get("delete_gateway_namespace", False),
                 "deleteCrds": options["delete_crds"],
             },
         }
@@ -367,6 +369,7 @@ def test_delete_and_preview_options_default_to_unchecked(monkeypatch):
     assert preview.json()["options"] == {
         "cleanDeployments": False,
         "deleteLensNamespace": False,
+        "deleteGatewayNamespace": False,
         "deleteCrds": False,
     }
     assert deleted.status_code == 204, deleted.text
@@ -374,24 +377,29 @@ def test_delete_and_preview_options_default_to_unchecked(monkeypatch):
     assert selected_preview.json()["options"] == {
         "cleanDeployments": True,
         "deleteLensNamespace": True,
+        "deleteGatewayNamespace": False,
         "deleteCrds": True,
     }
     assert selected_delete.status_code == 204, selected_delete.text
     assert preview_calls[0] == {
         "clean_deployments": False,
         "delete_lens_namespace": False,
+        "delete_gateway_namespace": False,
         "delete_crds": False,
     }
     assert preview_calls[1] == {
         "clean_deployments": True,
         "delete_lens_namespace": True,
+        "delete_gateway_namespace": False,
         "delete_crds": True,
     }
     assert delete_calls[0]["clean_deployments"] is False
     assert delete_calls[0]["delete_lens_namespace"] is False
+    assert delete_calls[0]["delete_gateway_namespace"] is False
     assert delete_calls[0]["delete_crds"] is False
     assert delete_calls[1]["clean_deployments"] is True
     assert delete_calls[1]["delete_lens_namespace"] is True
+    assert delete_calls[1]["delete_gateway_namespace"] is False
     assert delete_calls[1]["delete_crds"] is True
 
 
@@ -425,7 +433,7 @@ def test_delete_api_two_phase_admin_handoff_and_marker_verification(monkeypatch)
         {
             "gateway": {
                 "provider": "istio",
-                "namespace": f"lens-gateway-{cluster.id}",
+                "namespace": cluster.lens_namespace,
                 "namespaceMode": "create",
                 "name": "lens-inference-gateway",
             },
@@ -666,7 +674,7 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
         {
             "gateway": {
                 "provider": "istio",
-                "namespace": f"lens-gateway-{existing_cluster.id}",
+                "namespace": existing_cluster.lens_namespace,
                 "namespaceMode": "create",
                 "name": "lens-inference-gateway",
             },
@@ -715,7 +723,7 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
         {
             "gateway": {
                 "provider": "istio",
-                "namespace": f"lens-gateway-{managed_cluster.id}",
+                "namespace": managed_cluster.lens_namespace,
                 "namespaceMode": "create",
                 "name": "lens-inference-gateway",
             },
@@ -825,7 +833,7 @@ def test_delete_started_draft_requires_admin_cleanup_not_silent_204(monkeypatch)
         {
             "gateway": {
                 "provider": "istio",
-                "namespace": f"lens-gateway-{cluster.id}",
+                "namespace": cluster.lens_namespace,
                 "namespaceMode": "create",
                 "name": "lens-inference-gateway",
             },
@@ -899,7 +907,7 @@ def _never_started_draft_with_monitoring():
         {
             "gateway": {
                 "provider": "istio",
-                "namespace": f"lens-gateway-{cluster.id}",
+                "namespace": cluster.lens_namespace,
                 "namespaceMode": "create",
                 "name": "lens-inference-gateway",
             },
@@ -951,3 +959,112 @@ def test_never_started_draft_unreachable_kubeconfig_is_deleted_without_egress(mo
 
     assert response.status_code == 204, response.text
     assert registry.get_cluster(cluster.id) is None
+
+
+def test_deletion_preview_and_delete_forward_delete_gateway_namespace(monkeypatch):
+    cluster = _cluster(draft=True)
+    preview_calls: list[dict] = []
+    delete_calls: list[dict] = []
+
+    async def fake_preview(_cluster, **options):
+        preview_calls.append(options)
+        return {
+            "clusterId": cluster.id,
+            "deployments": [],
+            "deploymentNamespaces": [],
+            "lensNamespace": cluster.lens_namespace,
+            "gatewayNamespace": "gateway-data",
+            "crds": [],
+            "crdsNotDeleted": [],
+            "operations": [],
+            "notDeleted": [],
+            "warnings": [],
+            "options": {
+                "cleanDeployments": options["clean_deployments"],
+                "deleteLensNamespace": options["delete_lens_namespace"],
+                "deleteGatewayNamespace": options["delete_gateway_namespace"],
+                "deleteCrds": options["delete_crds"],
+            },
+        }
+
+    async def fake_delete(_cluster_id, **options):
+        delete_calls.append(options)
+
+    monkeypatch.setattr(service, "deletion_preview", fake_preview)
+    monkeypatch.setattr(service, "delete_cluster", fake_delete)
+
+    with TestClient(app) as client:
+        preview = client.get(f"/api/cluster/clusters/{cluster.id}/deletion-preview?deleteGatewayNamespace=true")
+        deleted = client.delete(f"/api/cluster/clusters/{cluster.id}?deleteGatewayNamespace=true")
+
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    assert body["gatewayNamespace"] == "gateway-data"
+    assert body["options"]["deleteGatewayNamespace"] is True
+    assert preview_calls[0]["delete_gateway_namespace"] is True
+    assert deleted.status_code == 204, deleted.text
+    assert delete_calls[0]["delete_gateway_namespace"] is True
+
+
+@pytest.mark.asyncio
+async def test_cleanup_cluster_post_cleans_both_namespace_groups(monkeypatch):
+    cluster = _cluster(draft=True)
+    captured: dict = {}
+
+    def fake_validate(*_args, **_kwargs):
+        return None
+
+    async def fake_inspectable(*_args, **_kwargs):
+        return None
+
+    async def fake_cleanup(cluster_arg, **kwargs):
+        captured["cluster"] = cluster_arg
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(service, "_validate_cleanup_egress", fake_validate)
+    monkeypatch.setattr(service, "_assert_cleanup_namespaces_inspectable", fake_inspectable)
+    monkeypatch.setattr(service, "_cleanup_cluster_resources", fake_cleanup)
+    monkeypatch.setattr(registry, "require_cluster", lambda _cid: cluster)
+
+    await service.cleanup_cluster(cluster.id)
+
+    assert captured["cluster"] is cluster
+    assert captured["delete_lens_namespace"] is True
+    assert captured["delete_gateway_namespace"] is True
+    assert captured["allow_admin_handoff"] is False
+
+
+def test_deletion_preview_equal_gateway_namespace_option_is_ignored(monkeypatch):
+    cluster = _cluster(draft=False)
+    monkeypatch.setattr(service, "_draft_has_started", lambda _cid: False)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: [])
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (None, None))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: None)
+
+    with TestClient(app) as client:
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/deletion-preview?deleteGatewayNamespace=true")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["gatewayNamespace"] == cluster.lens_namespace
+    assert body["options"]["deleteGatewayNamespace"] is False
+
+
+def test_deletion_preview_never_started_draft_reports_gateway_fields(monkeypatch):
+    cluster = _cluster(draft=True)
+    monkeypatch.setattr(service, "_draft_has_started", lambda _cid: False)
+
+    with TestClient(app) as client:
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/deletion-preview?deleteGatewayNamespace=true")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["lensNamespace"] == cluster.lens_namespace
+    assert body["gatewayNamespace"] == cluster.lens_namespace
+    assert body["options"]["deleteGatewayNamespace"] is False
+    assert body["operations"] == []
+    assert body["deployments"] == []

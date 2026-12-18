@@ -562,7 +562,9 @@ def _installer_namespaces_for_unit(unit_id: str, plan: ProvisioningPlan) -> tupl
 
     namespaces: set[str] = set()
     if unit_id.startswith("gateway."):
-        # The unified lens namespace holds the provider, Gateway and ext_authz.
+        # The provider installer release/controller and its installer Secrets
+        # live in the Lens namespace; Gateway data-plane resources live in the
+        # plan's Gateway namespace and are pinned explicitly in the plan checks.
         namespaces.add(plan.lens_namespace)
     elif unit_id in {"accelerator.nvidia", "accelerator.intel"} or unit_id == "stack.lws" and plan.stack.lws_enabled:
         namespaces.add(plan.lens_namespace)
@@ -571,6 +573,24 @@ def _installer_namespaces_for_unit(unit_id: str, plan: ProvisioningPlan) -> tupl
 
 def _check_rules_for_plan_unit(unit: CapabilityUnit, plan: ProvisioningPlan) -> tuple[CheckRule, ...]:
     """Static checks for one unit, narrowed to the plan's names and namespaces."""
+
+    gateway_provider_units = {"gateway.gke"} | {f"gateway.{provider}" for provider in GATEWAY_INSTALL_NAMESPACES}
+    if unit.id in gateway_provider_units:
+        gateway_namespace = plan.gateway.namespace or plan.lens_namespace
+        installer_namespaces = _installer_namespaces_for_unit(unit.id, plan)
+        checks = set()
+        for check in unit.check_rules:
+            if check.scope != "namespace" or check.namespace:
+                checks.add(check)
+                continue
+            is_installer_check = (check.api_group == "" and check.resource == "secrets" and check.name is None) or (
+                check.api_group == "apps" and check.resource == "deployments"
+            )
+            if is_installer_check:
+                checks.update(replace(check, namespace=namespace) for namespace in installer_namespaces)
+            else:
+                checks.add(replace(check, namespace=gateway_namespace))
+        return tuple(sorted(checks, key=_check_rule_sort_key))
 
     installer_namespaces = _installer_namespaces_for_unit(unit.id, plan)
     if installer_namespaces:
@@ -689,6 +709,7 @@ def unit_namespaces(plan: ProvisioningPlan) -> dict[str, tuple[str, ...]]:
             {
                 namespace
                 for namespace in (
+                    plan.lens_namespace,
                     gateway_namespace,
                     storage_namespace,
                     model_cache_namespace,
@@ -705,7 +726,7 @@ def unit_namespaces(plan: ProvisioningPlan) -> dict[str, tuple[str, ...]]:
         )
     )
 
-    gateway_namespaces = (plan.lens_namespace,)
+    gateway_namespaces = (gateway_namespace,) if gateway_namespace else (plan.lens_namespace,)
 
     mapping: dict[str, tuple[str, ...]] = dict.fromkeys(CAPABILITY_UNITS, ())
     mapping.update(
@@ -715,7 +736,7 @@ def unit_namespaces(plan: ProvisioningPlan) -> dict[str, tuple[str, ...]]:
             "core.workloads": plan_namespaces,
             "core.rbac.namespaced": plan_namespaces,
             "storage.pvc": (storage_namespace,) if storage_namespace else (),
-            "gateway.gke": (gateway_namespace,) if gateway_namespace else (),
+            "gateway.gke": gateway_namespaces,
             "accelerator.nvidia": tuple(sorted(nvidia_namespaces)),
             "accelerator.intel": tuple(sorted(intel_namespaces)),
             "stack.lws": (lws_namespace,) if lws_namespace else (),
@@ -734,6 +755,9 @@ def units_for_plan(plan: ProvisioningPlan) -> tuple[str, ...]:
     """Map a normalized plan to the capability units it needs."""
 
     units: set[str] = {"core.discovery"}
+
+    if plan.gateway.namespace != plan.lens_namespace and plan.lens_namespace_mode == "create":
+        units.add("core.namespaces")
 
     gateway = plan.gateway
     if gateway.provider:
@@ -866,7 +890,10 @@ def step_units(plan: ProvisioningPlan, step: str) -> tuple[str, ...]:
     """
 
     if step == "prepare":
-        return ("core.workloads",)
+        units = {"core.workloads"}
+        if plan.gateway.namespace != plan.lens_namespace and plan.lens_namespace_mode == "create":
+            units.add("core.namespaces")
+        return tuple(sorted(units))
 
     if step == "gateway":
         units: set[str] = set()

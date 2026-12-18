@@ -44,6 +44,7 @@ from llm_d_lens.cluster.registry import (
     kubeconfig_server_host,
     kubeconfig_server_identity,
     legacy_authz_cluster_ids,
+    lens_namespace_for,
     read_kubeconfig,
     record_gateway_uid,
     update_cluster,
@@ -1917,7 +1918,7 @@ class GatewayOpsService:
         from llm_d_lens.cluster.component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
 
         try:
-            namespace = gateway_namespace_for(cluster_id)
+            namespace = lens_namespace_for(cluster_id)
         except ValueError:
             return None
         try:
@@ -4787,6 +4788,11 @@ class GatewayOpsService:
         cluster_name: str = "",
     ) -> str:
         """Render a self-contained, idempotent pure bash+kubectl+helm Orchestration administrator script."""
+        if not lens_namespace:
+            try:
+                lens_namespace = lens_namespace_for(cluster_id)
+            except Exception:  # noqa: BLE001 - keep rendering; the caller normally supplies it
+                lens_namespace = ""
         cluster_label = _sanitize_k8s_label_value(cluster_id)
         desired_hash16 = desired_hash[:16]
         authz_docs = [
@@ -5357,11 +5363,11 @@ class GatewayOpsService:
                 [
                     f"LENS_RECORD_PATCH={shlex.quote(record_patch)}",
                     'LENS_RECORD_PATCH="${LENS_RECORD_PATCH//__LENS_GATEWAY_UID__/$GATEWAY_UID}"',
-                    f'if kubectl get configmap {record_name} -n "$GATEWAY_NAMESPACE" >/dev/null 2>&1; then',
-                    f'  kubectl patch configmap {record_name} -n "$GATEWAY_NAMESPACE" '
+                    f'if kubectl get configmap {record_name} -n "$LENS_INSTALL_NAMESPACE" >/dev/null 2>&1; then',
+                    f'  kubectl patch configmap {record_name} -n "$LENS_INSTALL_NAMESPACE" '
                     '--type merge -p "$LENS_RECORD_PATCH" >/dev/null',
                     "else",
-                    f'  kubectl create configmap {record_name} -n "$GATEWAY_NAMESPACE" \\',
+                    f'  kubectl create configmap {record_name} -n "$LENS_INSTALL_NAMESPACE" \\',
                     '    --from-literal=clusterId="$CLUSTER_ID" \\',
                     "    --from-literal=status=complete \\",
                     "    --from-literal=component.gateway.authz.key=gateway.authz \\",
@@ -5390,20 +5396,28 @@ class GatewayOpsService:
         caps: ClusterGatewayCapabilities,
         warnings: list[str],
         provider: str = DEFAULT_PROVIDER,
+        lens_namespace: str | None = None,
     ) -> list[str]:
         """Additive Role/RoleBinding update for route writes and authz policy reads.
 
         ``kubectl auth reconcile`` adds missing rules without dropping permissions
-        the cluster's Lens-namespace Role already carries.
+        the namespace's operator Role already carries.
         """
         if (caps.can_reconcile_routes and caps.can_read_authz_policy) or not namespace:
             return []
         from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
         from llm_d_lens.cluster.evaluator import (  # noqa: PLC0415
-            LENS_NAMESPACE_OPERATOR_ROLE_NAME,
             detect_kubeconfig_subject,
             namespace_operator_role_binding_manifest,
             namespace_operator_role_manifest,
+        )
+        from llm_d_lens.cluster.remediation import operator_role_name_for_namespace  # noqa: PLC0415
+
+        resolved_lens_namespace = lens_namespace or lens_namespace_for(cluster_id)
+        role_name = operator_role_name_for_namespace(
+            cluster_id,
+            namespace,
+            lens_namespace=resolved_lens_namespace,
         )
 
         checks: list[CheckRule] = []
@@ -5435,7 +5449,7 @@ class GatewayOpsService:
         role_manifest = namespace_operator_role_manifest(
             namespace,
             checks,
-            role_name=LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+            role_name=role_name,
         )
         try:
             subject = await detect_kubeconfig_subject(cluster_id, runner=self._runner_factory(cluster_id))
@@ -5444,13 +5458,13 @@ class GatewayOpsService:
         binding_manifest = namespace_operator_role_binding_manifest(
             namespace,
             subject,
-            role_name=LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+            role_name=role_name,
         )
         manifests: list[dict[str, Any]] = [role_manifest]
         if binding_manifest is None:
             warnings.append(
                 f"Could not auto-detect the Kubernetes subject for namespace '{namespace}'. "
-                f"The script adds route permissions to Role '{LENS_NAMESPACE_OPERATOR_ROLE_NAME}' "
+                f"The script adds route permissions to Role '{role_name}' "
                 "without a RoleBinding; bind it to your kubeconfig's ServiceAccount or User before "
                 "publishing routes."
             )
@@ -5462,7 +5476,7 @@ class GatewayOpsService:
         )
         delimiter = _heredoc_delimiter(rendered, "LENS_NS_RBAC")
         return [
-            f"# Add model-service route permissions to {LENS_NAMESPACE_OPERATOR_ROLE_NAME} in {namespace}",
+            f"# Add model-service route permissions to {role_name} in {namespace}",
             f"kubectl get namespace {shlex.quote(namespace)} >/dev/null 2>&1 "
             f"|| kubectl create namespace {shlex.quote(namespace)}",
             f"kubectl auth reconcile -f - <<'{delimiter}'",
@@ -5987,6 +6001,12 @@ class GatewayOpsService:
             routable_group_ids_out.extend(sorted_routable_group_ids)
 
         marker_name = f"lens-ms-handoff-{desired_hash[:16]}"
+        handoff_lens_namespace = str(getattr(cluster, "lens_namespace", None) or "")
+        if not handoff_lens_namespace:
+            try:
+                handoff_lens_namespace = lens_namespace_for(safe_cluster_id)
+            except Exception:  # noqa: BLE001 - cluster resolution is best effort in tests
+                handoff_lens_namespace = ""
         rbac_lines = (
             await self._model_service_route_rbac_lines(
                 safe_cluster_id,
@@ -5994,6 +6014,7 @@ class GatewayOpsService:
                 caps=effective_caps,
                 warnings=warnings,
                 provider=gw_provider,
+                lens_namespace=handoff_lens_namespace,
             )
             if include_route_rbac and mode in ("routes", "gateway_repair", "all")
             else []
@@ -6012,7 +6033,7 @@ class GatewayOpsService:
             gw_name=gw_name,
             gw_provider=gw_provider,
             rbac_lines=rbac_lines,
-            lens_namespace=str(getattr(cluster, "lens_namespace", None) or ""),
+            lens_namespace=handoff_lens_namespace,
             expected_api_server=kubeconfig_server_identity(read_kubeconfig(safe_cluster_id)),
             cluster_name=str(getattr(cluster, "name", "") or ""),
         )

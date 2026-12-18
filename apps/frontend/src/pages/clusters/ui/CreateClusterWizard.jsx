@@ -82,6 +82,8 @@ import {
     defaultLensNamespace,
     defaultSelectedAccelerators,
     executeDisabledReason,
+    gatewayNamespaceNeedsReuseInspection,
+    gatewayNamespaceValidationError,
     hfTokenSatisfiedForRun,
     lensNamespaceValidationError,
     loadExecutionToken,
@@ -95,6 +97,7 @@ import {
     reconcileNotRequiredSkips,
     operationLedgerForRun,
     operationProgressForLedger,
+    applyGatewayNamespaceReuseDefaults,
     applyReuseDefaults,
     missingHfSecretReuseFields,
     missingStorageReuseFields,
@@ -816,10 +819,13 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // Shared llm-d Gateway provider installed once at cluster creation (the
     // model service then publishes HTTPRoute/IPP against it).
     const [gatewayProvider, setGatewayProvider] = useState('istio');
-    // Backend-normalized effective Gateway coordinates from the stored plan.
+    // Raw Gateway namespace input; empty follows the Lens namespace.
     const [gatewayNamespace, setGatewayNamespace] = useState('');
+    const [gatewayNamespaceTouched, setGatewayNamespaceTouched] = useState(false);
+    const [gatewayReuseCheck, setGatewayReuseCheck] = useState(null);
     const [lensNamespace, setLensNamespace] = useState('');
     const [lensNamespaceTouched, setLensNamespaceTouched] = useState(false);
+    const [lensNamespaceReused, setLensNamespaceReused] = useState(false);
     const [serverLensNamespaceImmutable, setServerLensNamespaceImmutable] = useState(false);
     const [componentReport, setComponentReport] = useState(null);
     const [componentReportBusy, setComponentReportBusy] = useState(false);
@@ -1013,6 +1019,22 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // Proven reusable items; each non-null entry replaces its inputs with a
     // compact read-only summary.
     const reuse = useMemo(() => reuseSummaries(reuseInspection), [reuseInspection]);
+    const reuseLensExists = reuseInspection?.exists === true;
+    const reuseGatewayExists = typeof reuseInspection?.gatewayExists === 'boolean'
+        ? reuseInspection.gatewayExists
+        : reuseLensExists;
+    const reuseGatewayNamespace = reuseInspection?.gatewayNamespace || reuseInspection?.lensNamespace;
+    const reusedNamespaceDescriptions = [];
+    if (reuseLensExists && reuseInspection?.lensNamespace) {
+        reusedNamespaceDescriptions.push(`Lens namespace ${reuseInspection.lensNamespace}`);
+    }
+    if (
+        reuseGatewayExists
+        && reuseGatewayNamespace
+        && (!reuseLensExists || reuseGatewayNamespace !== reuseInspection?.lensNamespace)
+    ) {
+        reusedNamespaceDescriptions.push(`Gateway namespace ${reuseGatewayNamespace}`);
+    }
     // Backend inspection notes about the Gateway (unknown controller, several
     // candidates, unreadable list). Shown only when the inputs are visible.
     const gatewayWarnings = (reuseInspection?.warnings || []).filter((warning) => /gateway/i.test(warning));
@@ -1179,6 +1201,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         ),
     );
     const lensNamespaceError = lensNamespaceValidationError(lensNamespace, { kubeconfigNamespace });
+    const effectiveGatewayNamespace = gatewayNamespace.trim() || lensNamespace;
     // Keep following the parent namespace until the user edits the field, so a
     // cleared input stays empty instead of snapping back to the default.
     const effectiveMonitoringNamespace = monitoringNamespaceEdited ? monitoringNamespace : lensNamespace;
@@ -1201,6 +1224,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         gatewayNamespaceMode,
         gatewayReused: Boolean(reuse.gateway || reuse.authz),
         lensNamespace,
+        lensNamespaceReused,
         gatewayName,
         gatewayClassName,
         gatewayPort,
@@ -1255,7 +1279,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         permissionsSufficient: !permissionBlocked && (permissionReady || adminVerified),
         permissionsFresh: !permissionReport?.planHash || permissionReport.planHash === planHash,
     };
-    const canGoNext = wizardStepCanAdvance(WIZARD_STEP_IDS[stepIndex], wizardState);
+    const gatewayNamespaceError = gatewayNamespaceValidationError(wizardState);
+    const gatewayInspectionPending = gatewayNamespaceNeedsReuseInspection(wizardState)
+        && !(
+            gatewayReuseCheck
+            && gatewayReuseCheck.namespace === effectiveGatewayNamespace
+            && gatewayReuseCheck.inspected === true
+        );
+    const gatewayNamespaceDisplayError = gatewayInspectionPending ? '' : gatewayNamespaceError;
+    const canGoNext = wizardStepCanAdvance(WIZARD_STEP_IDS[stepIndex], wizardState)
+        || (stepIndex === GATEWAY_STEP_INDEX && gatewayInspectionPending);
     const gatewayAuthzRequired = !(reuse.gateway || reuse.authz) && gatewayNamespaceMode !== 'existing' && gatewayProvider !== 'gke';
     const proxyTabInvalid = !proxyStepValid(wizardState);
     const componentDetectionBlocked = (componentReport?.components || []).some(
@@ -1297,10 +1330,17 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if (!fields) return;
         if (fields.gatewayProvider !== undefined) setGatewayProvider(fields.gatewayProvider);
         if (fields.gatewayServiceType !== undefined) setGatewayServiceType(fields.gatewayServiceType || '');
-        if (fields.gatewayNamespace !== undefined) setGatewayNamespace(fields.gatewayNamespace);
+        if (fields.gatewayNamespace !== undefined) {
+            const nextGatewayNamespace = fields.gatewayNamespace || '';
+            setGatewayNamespace(nextGatewayNamespace);
+            setGatewayNamespaceTouched(Boolean(nextGatewayNamespace));
+        }
         if (fields.lensNamespace !== undefined) {
             setLensNamespace(fields.lensNamespace);
             setLensNamespaceTouched(true);
+        }
+        if (fields.lensNamespaceReused !== undefined) {
+            setLensNamespaceReused(Boolean(fields.lensNamespaceReused));
         }
         if (fields.gatewayName !== undefined) setGatewayName(fields.gatewayName);
         if (fields.gatewayClassName !== undefined) setGatewayClassName(fields.gatewayClassName || '');
@@ -1382,53 +1422,80 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // Discard reuse-derived fields. Reuse evidence is scoped to one namespace;
     // after a namespace change (or an explicit opt-out) the wizard must not
     // carry it into the next plan.
-    const resetReuseState = useCallback(() => {
+    const resetReuseState = useCallback((previousLensNamespace = lensNamespace) => {
         // Clearing reuse evidence must not leave the Accelerator step with no
         // selection; restore the same fresh-wizard default (first enabled
         // vendor and its first access mode).
         applyWizardFields({
-            ...reuseResetFields({ lensHosts }),
+            ...reuseResetFields({
+                lensHosts,
+                lensNamespace: previousLensNamespace,
+                gatewayNamespace,
+            }),
             selectedAccelerators: defaultSelectedAccelerators(acceleratorVendors, accessModesForVendor),
         });
         setImagePrepullEnabled(undefined);
         setReuseInspection(null);
-    }, [acceleratorVendors, applyWizardFields, lensHosts]);
+        setGatewayReuseCheck(null);
+    }, [acceleratorVendors, applyWizardFields, gatewayNamespace, lensHosts, lensNamespace]);
 
-    // Discover what a Lens namespace already contains and apply reuse defaults.
-    // Only proven values are set; a "Change" action clears them again. The
-    // inspection is skipped for the cluster + namespace pair already inspected
-    // so Back -> Next keeps later-step edits and the operator's opt-out.
-    // Returns the applied fields so the caller can persist the post-inspection
-    // plan before React re-renders with those state updates.
+    // Discover what a Lens namespace (and its Gateway namespace) already contains
+    // and apply reuse defaults. Only proven values are set; a "Change" action
+    // clears them again. The inspection is skipped for the cluster + namespace
+    // pair already inspected so Back -> Next keeps later-step edits and the
+    // operator's opt-out. When `gatewayOnly` is set, only Gateway-scoped fields
+    // are applied so lens-scoped wizard edits stay untouched. Returns the
+    // applied fields so the caller can persist the post-inspection plan before
+    // React re-renders with those state updates.
     const runReuseInspection = useCallback(
-        async (clusterId, namespace) => {
+        async (clusterId, namespace, gatewayNamespaceTarget = '', { gatewayOnly = false } = {}) => {
             const target = String(namespace || '').trim();
+            const gatewayTarget = String(gatewayNamespaceTarget || '').trim() || target;
             if (!clusterId || !target) {
                 reuseInspectionKeyRef.current = null;
+                setGatewayReuseCheck(null);
                 if (shouldResetReuseForInspection(reuseInspection, null)) resetReuseState();
                 else setReuseInspection(null);
                 return { inspection: null, appliedFields: null };
             }
-            const key = reuseInspectionKey(clusterId, target);
+            const key = reuseInspectionKey(clusterId, target, gatewayTarget);
             if (reuseInspectionKeyRef.current === key) {
                 return { inspection: null, appliedFields: null, skipped: true };
             }
             try {
-                const inspection = await inspectLensNamespace(clusterId, target);
+                const inspection = await inspectLensNamespace(clusterId, target, {
+                    gatewayNamespace: gatewayTarget,
+                });
                 reuseInspectionKeyRef.current = key;
-                if (inspection?.exists) {
-                    const appliedFields = applyReuseDefaults({ lensNamespace: target }, inspection);
+                const lensExists = inspection?.exists === true;
+                const gatewayExists = typeof inspection?.gatewayExists === 'boolean'
+                    ? inspection.gatewayExists
+                    : lensExists;
+                if (lensExists || gatewayExists) {
+                    if (!gatewayOnly && !lensExists && shouldResetReuseForInspection(reuseInspection, inspection)) {
+                        resetReuseState(target);
+                    }
+                    const appliedFields = {
+                        ...(gatewayOnly
+                            ? {}
+                            : applyReuseDefaults({ lensNamespace: target }, inspection)),
+                        ...applyGatewayNamespaceReuseDefaults(inspection),
+                    };
+                    setGatewayReuseCheck({ namespace: gatewayTarget, inspected: true, exists: gatewayExists });
                     setReuseInspection(inspection);
                     applyWizardFields(appliedFields);
                     return { inspection, appliedFields };
                 } else if (shouldResetReuseForInspection(reuseInspection, inspection)) {
-                    resetReuseState();
+                    resetReuseState(target);
+                    setGatewayReuseCheck({ namespace: gatewayTarget, inspected: true, exists: false });
                 } else {
                     // A namespace that never proved reuse must keep the operator's inputs.
+                    setGatewayReuseCheck({ namespace: gatewayTarget, inspected: true, exists: false });
                     setReuseInspection(inspection);
                 }
                 return { inspection, appliedFields: null };
             } catch {
+                setGatewayReuseCheck(null);
                 setReuseInspection(null);
                 return { inspection: null, appliedFields: null };
             }
@@ -1436,13 +1503,67 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         [applyWizardFields, resetReuseState, reuseInspection],
     );
 
-    // The banner's "Change" opt-out keeps the existing-namespace fact: the
-    // namespace still predates Lens even when its reuse defaults are cleared.
+    // The banner's "Change" opt-out keeps the existing-namespace facts: the
+    // namespaces still predate Lens even when their reuse defaults are cleared.
     const clearReuseDefaults = useCallback(() => {
         const keepExistingNamespace = reuseInspection?.exists === true;
+        const keepExistingGatewayNamespace = typeof reuseInspection?.gatewayExists === 'boolean'
+            ? reuseInspection.gatewayExists
+            : keepExistingNamespace;
         resetReuseState();
-        if (keepExistingNamespace) setGatewayNamespaceMode('existing');
+        if (keepExistingNamespace) setLensNamespaceReused(true);
+        if (keepExistingGatewayNamespace) setGatewayNamespaceMode('existing');
     }, [reuseInspection, resetReuseState]);
+
+    // Changing the Gateway namespace invalidates Gateway-scoped reuse evidence
+    // but keeps Lens-scoped (monitoring/storage/HF/accelerator/inotify) fields
+    // and summaries intact until the new pair is inspected on Next.
+    const handleGatewayNamespaceChange = (event) => {
+        const nextValue = event.target.value;
+        setGatewayNamespaceTouched(true);
+        setGatewayNamespace(nextValue);
+        setGatewayNamespaceMode('create');
+        reuseInspectionKeyRef.current = null;
+        setGatewayReuseCheck(null);
+        // Reset every Gateway-scoped field auto-filled from the previous
+        // namespace, even when the inspection could not produce a summary
+        // (for example multiple Gateway candidates or an unverified object).
+        const hadGatewayInspection = Boolean(
+            reuseInspection
+            && (
+                reuseInspection.gatewayExists === true
+                || reuseInspection.gateway
+                || reuseInspection.suggestions?.gateway
+                || reuse.gateway
+                || reuse.authz
+            ),
+        );
+        const resetFields = hadGatewayInspection
+            ? {
+                gatewayProvider: 'istio',
+                gatewayName: '',
+                gatewayClassName: '',
+                gatewayAuthzHost: lensHosts[0] || '',
+            }
+            : {};
+        if (Object.keys(resetFields).length) applyWizardFields(resetFields);
+        setReuseInspection((current) => {
+            if (!current) return current;
+            const components = (current.components || []).filter((entry) => {
+                const key = String(entry?.key || '');
+                return key !== 'gateway.authz' && !key.startsWith('gateway:');
+            });
+            return {
+                ...current,
+                gateway: null,
+                gatewayCandidates: [],
+                gatewayExists: false,
+                components,
+                suggestions: { ...(current.suggestions || {}), gateway: undefined },
+                warnings: (current.warnings || []).filter((warning) => !/gateway/i.test(warning)),
+            };
+        });
+    };
 
     // Explicit adoption of an unlabelled existing PVC. Lens-owned volumes are
     // applied automatically by applyReuseDefaults; these need the operator's
@@ -1517,6 +1638,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 setLensNamespace(sync.lensNamespace);
                 setLensNamespaceTouched(true);
             }
+            if (sync.gatewayNamespace) {
+                const nextGatewayNamespace = sync.lensNamespace && sync.gatewayNamespace === sync.lensNamespace
+                    ? ''
+                    : sync.gatewayNamespace;
+                setGatewayNamespace(nextGatewayNamespace);
+                setGatewayNamespaceTouched(Boolean(nextGatewayNamespace));
+            }
+            if (sync.lensNamespaceReused !== null && sync.lensNamespaceReused !== undefined) {
+                setLensNamespaceReused(Boolean(sync.lensNamespaceReused));
+            }
             if (sync.secretNamespace) {
                 setSecretNamespace(sync.secretNamespace);
             }
@@ -1582,10 +1713,20 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 setName(resumedCluster.name || '');
                 setDescription(resumedCluster.description || '');
                 const resumedFields = planToWizardFields(detail?.plan);
-                applyWizardFields(resumedFields);
                 // The draft record is authoritative for the user-chosen namespace;
                 // a plan may be missing (early draft) or predate the field.
                 const resumedLensNamespace = resolveLensNamespace({ cluster: resumedCluster, plan: detail?.plan });
+                applyWizardFields(resumedFields);
+                const resumedGatewayNamespace = resumedFields.gatewayNamespace
+                    || resumedCluster.gatewayNamespace
+                    || '';
+                if (!resumedGatewayNamespace || resumedGatewayNamespace === resumedLensNamespace) {
+                    setGatewayNamespace('');
+                    setGatewayNamespaceTouched(false);
+                } else if (!resumedFields.gatewayNamespace) {
+                    setGatewayNamespace(resumedGatewayNamespace);
+                    setGatewayNamespaceTouched(true);
+                }
                 setLensNamespace(resumedLensNamespace);
                 setLensNamespaceTouched(true);
                 if (resumedFields.vllmImage === undefined && resumedCluster.vllmImage) {
@@ -1634,7 +1775,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     && resumedLensNamespace
                 ) {
                     try {
+                        const inspectionGatewayNamespace = resumedGatewayNamespace
+                            && resumedGatewayNamespace !== resumedLensNamespace
+                            ? resumedGatewayNamespace
+                            : resumedLensNamespace;
                         const inspection = await inspectLensNamespace(resumedCluster.id, resumedLensNamespace, {
+                            gatewayNamespace: inspectionGatewayNamespace,
                             signal: controller.signal,
                         });
                         if (!isCurrent()) return;
@@ -1648,7 +1794,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         const resumedReuseFields = { ...storageFields, ...hfFields };
                         if (Object.keys(resumedReuseFields).length) {
                             applyWizardFields(resumedReuseFields);
-                            reuseInspectionKeyRef.current = reuseInspectionKey(resumedCluster.id, resumedLensNamespace);
+                            reuseInspectionKeyRef.current = reuseInspectionKey(
+                                resumedCluster.id,
+                                resumedLensNamespace,
+                                inspectionGatewayNamespace,
+                            );
                         }
                     } catch {
                         // Best-effort backfill; keep the resumed plan fields.
@@ -1821,10 +1971,21 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             if (sync.plan) {
                 setPlan(sync.plan);
                 if (sync.lensNamespace) {
-                setLensNamespace(sync.lensNamespace);
-                setLensNamespaceTouched(true);
-            }
-            if (sync.secretNamespace) {
+                    setLensNamespace(sync.lensNamespace);
+                    setLensNamespaceTouched(true);
+                }
+                if (sync.gatewayNamespace) {
+                    const nextGatewayNamespace =
+                        sync.lensNamespace && sync.gatewayNamespace === sync.lensNamespace
+                            ? ''
+                            : sync.gatewayNamespace;
+                    setGatewayNamespace(nextGatewayNamespace);
+                    setGatewayNamespaceTouched(Boolean(nextGatewayNamespace));
+                }
+                if (sync.lensNamespaceReused !== null && sync.lensNamespaceReused !== undefined) {
+                    setLensNamespaceReused(Boolean(sync.lensNamespaceReused));
+                }
+                if (sync.secretNamespace) {
                     setSecretNamespace(sync.secretNamespace);
                 }
                 if (sync.secretNamespaceMode) setSecretNamespaceMode(sync.secretNamespaceMode);
@@ -2125,9 +2286,21 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             setLensNamespace(savedPlan.lensNamespace || savedPlan.lens_namespace);
         }
         // Adopt the backend-normalized effective gateway coordinates so later
-        // saves and the Review view never fall back to the raw default.
-        if (savedPlan.gateway?.namespace) setGatewayNamespace(savedPlan.gateway.namespace);
+        // saves and the Review view never fall back to the raw default. An
+        // effective namespace equal to Lens stays an empty follow value so a
+        // later Lens namespace change keeps moving the Gateway with it.
+        const savedLensNamespace = savedPlan.lensNamespace
+            || savedPlan.lens_namespace
+            || lensNamespace;
+        if (savedPlan.gateway?.namespace) {
+            const followLens = savedPlan.gateway.namespace === savedLensNamespace;
+            setGatewayNamespace(followLens ? '' : savedPlan.gateway.namespace);
+            setGatewayNamespaceTouched(!followLens);
+        }
         if (savedPlan.gateway?.name) setGatewayName(savedPlan.gateway.name);
+        if (savedPlan.lensNamespaceMode) {
+            setLensNamespaceReused(savedPlan.lensNamespaceMode === 'existing');
+        }
         if (savedPlan.hfTokenSecret?.secretNamespace) {
             setSecretNamespace(savedPlan.hfTokenSecret.secretNamespace);
         }
@@ -2223,6 +2396,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         });
         setLensNamespace(namespaceState.lensNamespace);
         setLensNamespaceTouched(namespaceState.lensNamespaceTouched);
+        setLensNamespaceReused(false);
+        setGatewayNamespace('');
+        setGatewayNamespaceTouched(false);
+        setGatewayNamespaceMode('create');
         setServerLensNamespaceImmutable(false);
         setSecretNamespace('llm-d-bench-storage');
         setSecretNamespaceMode('');
@@ -2241,18 +2418,33 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         setKubeconfigInputKey((current) => current + 1);
     };
 
+    const namespaceConflictFromError = (nextError, kind = 'lens') => ({
+        kind,
+        clusterId: nextError.body.clusterId,
+        clusterName: nextError.body.clusterName || nextError.body.clusterId,
+        draft: Boolean(nextError.body.draft),
+        createdAt: nextError.body.createdAt || null,
+    });
+
     const reportPlanSaveError = (nextError) => {
+        const conflictKind = nextError?.code === 'gateway_namespace_in_use'
+            ? 'gateway'
+            : (nextError?.code === 'lens_namespace_in_use' ? 'lens' : null);
         if (nextError?.code === 'execution_in_progress') {
             setExecutionBlocked(true);
             setError('Another execution run is active for this cluster, so the plan cannot be changed. Wait for it to finish or cancel it.');
-        } else if (nextError?.code === 'lens_namespace_in_use' && nextError.body?.clusterId) {
-            setNamespaceConflict({
-                clusterId: nextError.body.clusterId,
-                clusterName: nextError.body.clusterName || nextError.body.clusterId,
-                draft: Boolean(nextError.body.draft),
-                createdAt: nextError.body.createdAt || null,
-            });
-            setError(errorMessage(nextError, 'Lens namespace already in use'));
+        } else if (nextError?.code === 'gateway_namespace_immutable') {
+            setNamespaceConflict(null);
+            setError('The Gateway namespace is fixed once the cluster is finalized or its plan starts executing.');
+        } else if (conflictKind && nextError.body?.clusterId) {
+            setNamespaceConflict(namespaceConflictFromError(nextError, conflictKind));
+            setError(errorMessage(
+                nextError,
+                conflictKind === 'gateway' ? 'Gateway namespace already in use' : 'Lens namespace already in use',
+            ));
+        } else if (nextError?.code === 'gateway_namespace_in_use') {
+            setNamespaceConflict(null);
+            setError(errorMessage(nextError, 'Gateway namespace already in use'));
         } else {
             setNamespaceConflict(null);
             setError(errorMessage(nextError, 'Could not save the plan'));
@@ -2273,17 +2465,27 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     setError('The Lens namespace is fixed once the cluster is finalized or its plan starts executing.');
                     return;
                 }
+                const nextGatewayNamespace = gatewayNamespace.trim() || nextLensNamespace;
+                const currentGatewayNamespace = (cluster.gatewayNamespace || cluster.lensNamespace || '').trim();
+                const gatewayNamespaceChanged = Boolean(nextGatewayNamespace)
+                    && nextGatewayNamespace !== currentGatewayNamespace;
+                if (gatewayNamespaceChanged && lensNamespaceImmutable) {
+                    setError('The Gateway namespace is fixed once the cluster is finalized or its plan starts executing.');
+                    return;
+                }
                 const nextName = name.trim();
                 const nextDescription = description.trim();
                 const nameChanged = nextName !== (cluster.name || '').trim();
                 const descriptionChanged = nextDescription !== (cluster.description || '').trim();
                 const namespacePatch = namespaceChanged && Boolean(nextLensNamespace);
+                const gatewayNamespacePatch = gatewayNamespaceChanged && Boolean(nextGatewayNamespace);
                 const proxyPayload = proxyPayloadFromState({ proxyMode, httpProxy, httpsProxy, noProxy });
                 const proxyChanged = proxySettingsChanged(cluster, proxyPayload);
                 const patchBody = {};
                 if (nameChanged) patchBody.name = nextName;
                 if (descriptionChanged) patchBody.description = nextDescription;
                 if (namespacePatch) patchBody.lensNamespace = nextLensNamespace;
+                if (gatewayNamespacePatch) patchBody.gatewayNamespace = nextGatewayNamespace;
                 if (proxyChanged) patchBody.proxy = proxyPayload;
                 if (Object.keys(patchBody).length) {
                     setBusy(true);
@@ -2300,6 +2502,13 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 setLensNamespace(patched.cluster.lensNamespace || nextLensNamespace);
                                 setLensNamespaceTouched(true);
                             }
+                            if (gatewayNamespacePatch && typeof patched.cluster.gatewayNamespace === 'string') {
+                                const patchedLens = patched.cluster.lensNamespace || nextLensNamespace;
+                                const patchedGateway = patched.cluster.gatewayNamespace;
+                                const followLens = patchedGateway === patchedLens;
+                                setGatewayNamespace(followLens ? '' : patchedGateway);
+                                setGatewayNamespaceTouched(!followLens);
+                            }
                             if (patched.cluster.proxy) {
                                 const proxyFields = proxyFieldsFromCluster(patched.cluster);
                                 setProxyMode(proxyFields.proxyMode);
@@ -2308,7 +2517,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 setNoProxy(proxyFields.noProxy);
                             }
                         }
-                        if (namespacePatch) {
+                        if (namespacePatch || gatewayNamespacePatch) {
                             // The PATCH rewrites the stored plan namespace, so the
                             // cached hash/report are stale. Prefer the refreshed plan
                             // it returns; fall back to a detail read and surface a
@@ -2337,7 +2546,20 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             }
                         }
                     } catch (nextError) {
-                        setError(errorMessage(nextError, namespacePatch ? 'Could not change the Lens namespace' : 'Could not update the cluster settings'));
+                        if (nextError?.code === 'lens_namespace_immutable') {
+                            setError('The Lens namespace is fixed once the cluster is finalized or its plan starts executing.');
+                        } else if (nextError?.code === 'gateway_namespace_immutable') {
+                            setError('The Gateway namespace is fixed once the cluster is finalized or its plan starts executing.');
+                        } else if (nextError?.code === 'gateway_namespace_in_use') {
+                            if (nextError.body?.clusterId) {
+                                setNamespaceConflict(namespaceConflictFromError(nextError, 'gateway'));
+                            } else {
+                                setNamespaceConflict(null);
+                            }
+                            setError(errorMessage(nextError, 'Gateway namespace already in use'));
+                        } else {
+                            setError(errorMessage(nextError, namespacePatch ? 'Could not change the Lens namespace' : 'Could not update the cluster settings'));
+                        }
                         return;
                     } finally {
                         setBusy(false);
@@ -2345,7 +2567,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 }
                 // Reuse evidence belongs to the namespace it was read from.
                 if (namespaceChanged) {
-                    resetReuseState();
+                    resetReuseState(currentLensNamespace);
                     reuseInspectionKeyRef.current = null;
                 }
                 setStepIndex(ONBOARD_STEP_INDEX);
@@ -2360,7 +2582,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             if (cluster) {
                 setBusy(true);
                 try {
-                    const reuseResult = await runReuseInspection(cluster.id, lensNamespace.trim());
+                    const reuseResult = await runReuseInspection(
+                        cluster.id,
+                        lensNamespace.trim(),
+                        effectiveGatewayNamespace,
+                        { gatewayOnly: Boolean(reuseInspection) },
+                    );
                     const stateForPlan = reuseResult?.appliedFields
                         ? { ...wizardState, ...reuseResult.appliedFields }
                         : wizardState;
@@ -2409,7 +2636,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 }
                 setK8sWarning(check?.reason === 'forbidden' ? versionCheckMessage(check) : '');
                 try {
-                    const reuseResult = await runReuseInspection(created.id, created.lensNamespace || lensNamespace.trim());
+                    const createdLensNamespace = created.lensNamespace || lensNamespace.trim();
+                    const reuseResult = await runReuseInspection(
+                        created.id,
+                        createdLensNamespace,
+                        gatewayNamespace.trim() || createdLensNamespace,
+                    );
                     const stateForPlan = {
                         ...wizardState,
                         ...(reuseResult?.appliedFields || {}),
@@ -2417,7 +2649,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         kubeconfigNamespace: created.kubeconfigNamespace
                             || check?.kubeconfig_namespace
                             || wizardState.kubeconfigNamespace,
-                        lensNamespace: created.lensNamespace || lensNamespace.trim(),
+                        lensNamespace: createdLensNamespace,
                     };
                     await savePlan(stateForPlan, created.id);
                     setStepIndex(GATEWAY_STEP_INDEX);
@@ -2430,12 +2662,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                 if (created?.id) await discardUnusableDraft(created.id);
                 setK8sWarning('');
                 if (nextError?.code === 'lens_namespace_in_use' && nextError.body?.clusterId) {
-                    setNamespaceConflict({
-                        clusterId: nextError.body.clusterId,
-                        clusterName: nextError.body.clusterName || nextError.body.clusterId,
-                        draft: Boolean(nextError.body.draft),
-                        createdAt: nextError.body.createdAt || null,
-                    });
+                    setNamespaceConflict(namespaceConflictFromError(nextError, 'lens'));
                     setError(errorMessage(nextError, 'Lens namespace already in use'));
                 } else {
                     setNamespaceConflict(null);
@@ -2450,6 +2677,32 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             if (!canGoNext) return;
             setBusy(true);
             try {
+                let stateForPlan = null;
+                if (stepIndex === GATEWAY_STEP_INDEX && cluster?.id) {
+                    const targetLensNamespace = lensNamespace.trim();
+                    const targetGatewayNamespace = gatewayNamespace.trim() || targetLensNamespace;
+                    if (targetLensNamespace && targetGatewayNamespace) {
+                        const reuseResult = await runReuseInspection(
+                            cluster.id,
+                            targetLensNamespace,
+                            targetGatewayNamespace,
+                            { gatewayOnly: true },
+                        );
+                        const nextStateForPlan = reuseResult?.appliedFields
+                            ? { ...wizardState, ...reuseResult.appliedFields }
+                            : wizardState;
+                        // Inspection may prove a protected namespace is absent;
+                        // never save a create-mode protected plan in that case,
+                        // and keep the step blocked if the resulting state is invalid.
+                        if (
+                            gatewayNamespaceValidationError(nextStateForPlan)
+                            || !wizardStepCanAdvance('gateway', nextStateForPlan)
+                        ) return;
+                        if (reuseResult?.appliedFields) {
+                            stateForPlan = nextStateForPlan;
+                        }
+                    }
+                }
                 if (stepIndex === VERSIONS_STEP_INDEX) {
                     // Lens-local source download; the CRD/prepull/LWS cluster
                     // operations moved to Execute.
@@ -2468,7 +2721,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         setInlineTokenError('');
                     }
                 }
-                await savePlan();
+                await savePlan(stateForPlan || undefined);
                 if (stepIndex === STORAGE_STEP_INDEX) {
                     setStepIndex(REVIEW_STEP_INDEX);
                     saveResumeStep(WIZARD_STEP_IDS[REVIEW_STEP_INDEX]);
@@ -3021,13 +3274,14 @@ export function CreateClusterWizard({ onClose, onCreated }) {
 
     // The 409 lens_namespace_in_use holder is a draft: discard it with the same
     // best-effort path so the namespace is free for this cluster immediately.
+    const conflictNamespaceLabel = namespaceConflict?.kind === 'gateway' ? 'Gateway namespace' : 'Lens namespace';
     const handleDiscardNamespaceConflict = async () => {
         if (!namespaceConflict?.draft) return;
         const created = String(namespaceConflict.createdAt || '').slice(0, 10);
         const when = created || 'an unknown date';
         if (!window.confirm(
             `Discard the unfinished draft '${namespaceConflict.clusterName}' created on ${when}? `
-            + 'Its Lens namespace stays in the cluster and becomes free for this cluster.',
+            + `Its ${conflictNamespaceLabel} stays in the cluster and becomes free for this cluster.`,
         )) return;
         setBusy(true);
         try {
@@ -3041,11 +3295,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     closeOnDismiss: false,
                 });
                 setNotice(
-                    'The unfinished draft was discarded and its Lens namespace is free. '
+                    `The unfinished draft was discarded and its ${conflictNamespaceLabel} is free. `
                     + 'Review the leftover cleanup script below, then click Next to continue.',
                 );
             } else {
-                setNotice('The unfinished draft was discarded. Its Lens namespace is free; click Next to continue.');
+                setNotice(`The unfinished draft was discarded. Its ${conflictNamespaceLabel} is free; click Next to continue.`);
             }
         } catch (discardError) {
             setError(errorMessage(discardError, 'Could not discard the draft holding this namespace'));
@@ -3275,9 +3529,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
                         <span className="min-w-0 flex-1">
                             {namespaceConflict.draft
-                                ? `The Lens namespace is held by the unfinished draft '${namespaceConflict.clusterName}'`
+                                ? `The ${conflictNamespaceLabel} is held by the unfinished draft '${namespaceConflict.clusterName}'`
                                     + `${namespaceConflict.createdAt ? ` created on ${String(namespaceConflict.createdAt).slice(0, 10)}` : ''}.`
-                                : `The Lens namespace is held by cluster '${namespaceConflict.clusterName}'. Delete that cluster before reusing it.`}
+                                : `The ${conflictNamespaceLabel} is held by cluster '${namespaceConflict.clusterName}'. Delete that cluster before reusing it.`}
                         </span>
                         {namespaceConflict.draft ? (
                             <Button
@@ -3378,11 +3632,11 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     </div>
                 )}
 
-            {reuseInspection?.exists && stepIndex >= ONBOARD_STEP_INDEX && stepIndex <= STORAGE_STEP_INDEX && (
+            {(reuseInspection?.exists || reuseInspection?.gatewayExists) && stepIndex >= ONBOARD_STEP_INDEX && stepIndex <= STORAGE_STEP_INDEX && (
                 <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-200">
                     <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span className="min-w-0 flex-1">
-                        Reused from {reuseInspection.lensNamespace}
+                        Reused from {reusedNamespaceDescriptions.join(' and ')}
                         {reuseInspection.verifiedAt
                             ? ` (${reuseInspection.evidenceSource === 'legacy-marker' ? 'earlier admin handoff' : 'verified by administrator'} on ${reuseInspection.verifiedAt.slice(0, 10)})`
                             : ''}
@@ -3640,6 +3894,26 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             {stepIndex === GATEWAY_STEP_INDEX && (
                 <section aria-label="Gateway">
                     <div className="space-y-4">
+                        <div>
+                            <Label
+                                htmlFor="wizard-gateway-namespace"
+                                help={lensNamespaceImmutable
+                                    ? 'The Gateway namespace is fixed once the cluster is finalized or its plan starts executing. Recreate the cluster to use a different namespace.'
+                                    : 'Defaults to the Lens namespace. The shared Gateway, ext_authz, Inference Payload Processor and model-service routes install in this namespace; the Lens namespace keeps the provider, storage, monitoring and accelerators. An existing namespace can be reused.'}
+                            >
+                                Gateway namespace
+                            </Label>
+                            <Input
+                                id="wizard-gateway-namespace"
+                                value={gatewayNamespace}
+                                disabled={lensNamespaceImmutable}
+                                onChange={handleGatewayNamespaceChange}
+                                placeholder={`Same as Lens namespace (${lensNamespace})`}
+                                error={Boolean(gatewayNamespaceDisplayError) && (gatewayNamespaceTouched || Boolean(gatewayNamespace))}
+                                aria-invalid={Boolean(gatewayNamespaceDisplayError) && (gatewayNamespaceTouched || Boolean(gatewayNamespace)) ? 'true' : undefined}
+                            />
+                            <FormError message={(gatewayNamespaceTouched || gatewayNamespace) ? gatewayNamespaceDisplayError : ''} />
+                        </div>
                         {!reuse.gateway && gatewayWarnings.length > 0 && (
                             <div role="status" className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-200">
                                 {gatewayWarnings.map((warning) => (
@@ -3702,7 +3976,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                     <span className="flex-1 text-base font-semibold leading-6 text-theme-text">
                                         Customize gateway <span className="font-normal text-theme-muted">(optional)</span>
                                     </span>
-                                    {!gatewayCustomizeOpen && !canGoNext && (
+                                    {!gatewayCustomizeOpen && gatewayAuthzRequired && !gatewayAuthzHost.trim() && (
                                         <span className="flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-300">
                                             <AlertTriangle size={13} aria-hidden="true" />
                                             Lens address required
@@ -3775,7 +4049,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                             help={
                                                 gatewayProvider === 'gke'
                                                     ? 'GKE Gateway has no Lens address hook, so callers are not checked.'
-                                                    : reuseInspection?.exists
+                                                    : (typeof reuseInspection?.gatewayExists === 'boolean'
+                                                        ? reuseInspection.gatewayExists
+                                                        : reuseInspection?.exists)
                                                         ? (reuseInspection?.suggestions?.gateway?.authzPresent === true
                                                             ? 'This namespace already enforces ext_authz through its lens-authz Service; the address is kept so Lens can skip the install.'
                                                             : reuseInspection?.suggestions?.gateway?.authzPresent === false
@@ -4775,7 +5051,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         { label: 'Provider', value: GATEWAY_PROVIDER_LABEL[gatewayProvider] || gatewayProvider },
                                         {
                                             label: 'Name',
-                                            value: `${plan?.gateway?.namespace || gatewayNamespace || 'lens-gateway'}/${plan?.gateway?.name || gatewayName || 'lens-inference-gateway'}`,
+                                            value: `${plan?.gateway?.namespace || gatewayNamespace.trim() || lensNamespace || 'lens-gateway'}/${plan?.gateway?.name || gatewayName || 'lens-inference-gateway'}`,
                                             mono: true,
                                         },
                                         { label: 'NodePort', value: gatewayPort.trim() || 'Auto-assigned' },

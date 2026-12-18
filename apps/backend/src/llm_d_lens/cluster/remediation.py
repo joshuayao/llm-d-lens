@@ -41,6 +41,8 @@ from llm_d_lens.model_service.gateway_providers import (
     ENVOY_GATEWAY_API,
     ENVOY_GATEWAY_API_GROUP,
     GATEWAY_PROVIDER_LABEL,
+    MANAGED_LABEL,
+    MANAGED_VALUE,
     _envoy_service,
     validate_istioctl_version,
 )
@@ -62,10 +64,12 @@ __all__ = [
     "cleanup_digest",
     "cleanup_marker_name",
     "cleanup_marker_reader_role_name",
+    "gateway_operator_role_name",
     "lens_namespace_operator_role_name",
     "marker_reader_role_name",
     "monitoring_operator_role_name",
     "monitoring_operator_role_name_for_lens_namespace",
+    "operator_role_name_for_namespace",
     "render_admin_cleanup_script",
     "render_admin_operations_script",
     "resolve_chart_crds",
@@ -109,6 +113,10 @@ _CLEANUP_KIND_SPECS: dict[str, tuple[str, str | None]] = {
     "endpoints": ("endpoints", None),
     "daemonset.apps": ("daemonset.apps", None),
     "gateway.gateway.networking.k8s.io": (
+        "gateway.gateway.networking.k8s.io",
+        "gateways.gateway.networking.k8s.io",
+    ),
+    "gateway-if-owned": (
         "gateway.gateway.networking.k8s.io",
         "gateways.gateway.networking.k8s.io",
     ),
@@ -2115,6 +2123,10 @@ def render_admin_operations_script(
     lens_rbac_checks: Sequence[Any] = (),
     lens_rbac_marker_name: str | None = None,
     lens_rbac_role_name: str | None = None,
+    gateway_rbac_namespace: str | None = None,
+    gateway_rbac_subject: Mapping[str, Any] | None = None,
+    gateway_rbac_checks: Sequence[Any] = (),
+    gateway_rbac_role_name: str | None = None,
     monitoring_rbac_grants: Sequence[Mapping[str, Any]] = (),
     marker_rbac_namespace: str | None = None,
     marker_rbac_subject: Mapping[str, Any] | None = None,
@@ -2191,6 +2203,19 @@ def render_admin_operations_script(
             warning_list=warning_list,
             marker_name=lens_rbac_marker_name,
             role_name=lens_rbac_role_name or lens_namespace_operator_role_name(cluster),
+        )
+
+    gateway_rbac_lines: list[str] = []
+    if gateway_rbac_namespace is not None and gateway_rbac_checks:
+        gateway_rbac_lines = _prepare_lens_operator_rbac_block(
+            gateway_rbac_namespace,
+            gateway_rbac_subject,
+            gateway_rbac_checks,
+            warning_list=warning_list,
+            role_name=gateway_rbac_role_name or gateway_operator_role_name(cluster),
+            ensure_namespace=(
+                plan.gateway.namespace_mode == "create" and gateway_rbac_namespace != plan.lens_namespace
+            ),
         )
 
     monitoring_rbac_lines: list[str] = []
@@ -2717,6 +2742,8 @@ def render_admin_operations_script(
         body_lines.extend(rbac_lines)
     if lens_rbac_lines:
         body_lines.extend(lens_rbac_lines)
+    if gateway_rbac_lines:
+        body_lines.extend(gateway_rbac_lines)
     if monitoring_rbac_lines:
         body_lines.extend(monitoring_rbac_lines)
     if marker_rbac_lines:
@@ -3046,6 +3073,23 @@ def lens_namespace_operator_role_name(cluster_id: str) -> str:
     """Namespace-level Role for the Lens namespace's namespaced operations."""
     del cluster_id
     return "lens-namespace-operator"
+
+
+def gateway_operator_role_name(cluster_id: str) -> str:
+    """Per-cluster Role for the Gateway namespace's namespaced operations."""
+    return f"lens-gateway-operator-{_cluster_role_suffix(cluster_id)}"
+
+
+def operator_role_name_for_namespace(
+    cluster_id: str,
+    namespace: str,
+    *,
+    lens_namespace: str,
+) -> str:
+    """Return the operator Role name that owns one plan namespace."""
+    if namespace == lens_namespace:
+        return lens_namespace_operator_role_name(cluster_id)
+    return gateway_operator_role_name(cluster_id)
 
 
 def _validate_cleanup_operation(
@@ -3451,6 +3495,26 @@ def render_admin_cleanup_script(
                     f"  kubectl delete secret {q_name} --namespace {q_ns} --ignore-not-found=true",
                     'elif [ -n "$FILTER_SECRET_NAME" ]; then',
                     f"  printf 'Skipping secret %s/%s: it has ownerReferences.\\n' {q_ns} {q_name} >&2",
+                    "fi",
+                ]
+            )
+        elif op.kind == "gateway-if-owned":
+            q_name = _quote(op.name, "gateway name")
+            q_ns = _quote(op.namespace or "", "gateway namespace")
+            jsonpath_label = MANAGED_LABEL.replace(".", "\\.")
+            q_managed = _quote(MANAGED_VALUE, "managed label value")
+            lines.extend(
+                [
+                    f'if ! GATEWAY_PART_OF="$(kubectl get gateway {q_name} --namespace {q_ns} '
+                    "--ignore-not-found=true "
+                    f"-o jsonpath='{{.metadata.labels.{jsonpath_label}}}')\"; then",
+                    f"  printf 'Cannot read gateway %s/%s; aborting.\\n' {q_ns} {q_name} >&2",
+                    "  exit 1",
+                    "fi",
+                    f'if [ "$GATEWAY_PART_OF" = {q_managed} ]; then',
+                    f"  kubectl delete gateway {q_name} --namespace {q_ns} --ignore-not-found=true",
+                    "else",
+                    f"  printf 'Skipping gateway %s/%s: not labelled as Lens-managed.\\n' {q_ns} {q_name} >&2",
                     "fi",
                 ]
             )

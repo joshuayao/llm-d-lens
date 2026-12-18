@@ -128,7 +128,7 @@ test('buildPlan fills backend defaults for empty and disabled state', () => {
     assert.deepEqual(plan.spec, {});
 });
 
-test('buildPlan emits the unified lens namespace for every namespaced component', () => {
+test('buildPlan keeps a distinct gateway namespace while lens controls lens-scoped components', () => {
     const plan = buildPlan({
         lensNamespace: 'my-lens',
         gateway: { provider: 'istio', namespace: 'old-gateway', name: 'lens-gateway' },
@@ -153,8 +153,9 @@ test('buildPlan emits the unified lens namespace for every namespaced component'
         monitoring: { enabled: true, mode: 'managed', namespace: 'old-monitoring' },
     });
     assert.equal(plan.lensNamespace, 'my-lens');
-    assert.equal(plan.gateway.namespace, 'my-lens');
+    assert.equal(plan.gateway.namespace, 'old-gateway');
     assert.equal(plan.gateway.namespaceMode, 'create');
+    assert.equal(plan.lensNamespaceMode, undefined);
     assert.equal(plan.storage.namespace, 'my-lens');
     assert.equal(plan.storage.namespaceMode, 'create');
     assert.equal(plan.hfTokenSecret.secretNamespace, 'my-lens');
@@ -162,6 +163,60 @@ test('buildPlan emits the unified lens namespace for every namespaced component'
     assert.equal(plan.stack.imagesNamespace, 'my-lens');
     assert.equal(plan.monitoring.namespace, 'old-monitoring');
     assert.equal(plan.monitoring.grafanaNamespace, 'old-monitoring');
+
+    // An empty Gateway namespace follows the Lens namespace.
+    const follow = buildPlan({
+        lensNamespace: 'my-lens',
+        gateway: { provider: 'istio', namespace: '', name: 'lens-gateway' },
+        storage: { kind: 'none' },
+    });
+    assert.equal(follow.gateway.namespace, 'my-lens');
+
+    const flat = buildPlan({
+        lensNamespace: 'my-lens',
+        gateway: { provider: 'istio', namespace: '   ' },
+        gatewayNamespace: 'flat-gateway',
+    });
+    assert.equal(flat.gateway.namespace, 'flat-gateway');
+});
+
+test('buildPlan carries lensNamespaceMode for distinct namespaces and defers to gateway mode when shared', () => {
+    const distinctExisting = buildPlan({
+        lensNamespace: 'my-lens',
+        gateway: { provider: 'istio', namespace: 'shared-gateway', namespaceMode: 'create' },
+        lensNamespaceMode: 'existing',
+    });
+    assert.equal(distinctExisting.gateway.namespace, 'shared-gateway');
+    assert.equal(distinctExisting.lensNamespaceMode, 'existing');
+
+    const distinctCreate = buildPlan({
+        lensNamespace: 'my-lens',
+        gateway: { provider: 'istio', namespace: 'shared-gateway', namespaceMode: 'existing' },
+        lensNamespaceReused: false,
+    });
+    assert.equal(distinctCreate.lensNamespaceMode, 'create');
+
+    const sharedExisting = buildPlan({
+        lensNamespace: 'my-lens',
+        gateway: { provider: 'istio', namespace: 'my-lens', namespaceMode: 'existing' },
+        lensNamespaceReused: false,
+    });
+    assert.equal(sharedExisting.gateway.namespace, 'my-lens');
+    assert.equal(sharedExisting.lensNamespaceMode, 'existing');
+
+    const sharedCreate = buildPlan({
+        lensNamespace: 'my-lens',
+        gateway: { provider: 'istio', namespace: 'my-lens', namespaceMode: 'create' },
+        lensNamespaceMode: 'existing',
+    });
+    assert.equal(sharedCreate.lensNamespaceMode, 'create');
+
+    // Legacy equal-namespace plans without an explicit lens mode keep the old shape.
+    const legacy = buildPlan({
+        lensNamespace: 'my-lens',
+        gateway: { provider: 'istio', namespace: 'my-lens', namespaceMode: 'create' },
+    });
+    assert.equal(legacy.lensNamespaceMode, undefined);
 });
 
 test('buildPlan accepts grouped and flat handoff namespace fields', () => {

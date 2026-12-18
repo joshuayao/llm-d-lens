@@ -35,7 +35,7 @@ def _clear_cache():
 
 def _minimal_plan(**overrides):
     data = {
-        "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        "gateway": {"provider": "gke", "name": "lens-gateway"},
         "accelerators": [],
         "storage": {"kind": "none"},
         "hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway"},
@@ -60,7 +60,7 @@ def _model_cache_storage(**overrides):
 
 def _large_plan():
     return _minimal_plan(
-        gateway={"provider": "istio", "namespace": "lens-gateway", "namespaceMode": "create", "name": "lens-gateway"},
+        gateway={"provider": "istio", "namespaceMode": "create", "name": "lens-gateway"},
         accelerators=[
             {"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]},
             {"vendor": "intel", "mode": "dra", "rbac": ["namespaced", "cluster"]},
@@ -174,9 +174,7 @@ def _missing_units(report) -> dict[str, list[dict[str, Any]]]:
 
 @pytest.mark.asyncio
 async def test_reports_denied_units_and_non_resource_rules():
-    plan = _minimal_plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "namespaceMode": "create", "name": "lens-gateway"}
-    )
+    plan = _minimal_plan(gateway={"provider": "gke", "namespaceMode": "create", "name": "lens-gateway"})
     runner = FakeRunner(
         deny=lambda spec: (
             _resource(spec)[:3] == ("create", "", "namespaces")
@@ -290,7 +288,7 @@ async def test_model_cache_secret_reviews_use_the_source_and_job_namespaces():
 @pytest.mark.asyncio
 async def test_installer_and_hf_secret_checks_use_their_own_namespaces():
     plan = _minimal_plan(
-        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "istio", "name": "lens-gateway"},
         hfTokenSecret={
             "tokenSource": "existing-secret:shared-hf-token",
             "secretNamespace": "hf-space",
@@ -366,9 +364,7 @@ async def test_overlapping_units_share_one_request_and_both_are_reported():
 
 @pytest.mark.asyncio
 async def test_response_order_does_not_matter():
-    plan = _minimal_plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "namespaceMode": "create", "name": "lens-gateway"}
-    )
+    plan = _minimal_plan(gateway={"provider": "gke", "namespaceMode": "create", "name": "lens-gateway"})
     runner = FakeRunner(
         order="reverse",
         deny=lambda spec: _resource(spec)[:3] == ("create", "", "namespaces"),
@@ -382,9 +378,7 @@ async def test_response_order_does_not_matter():
 
 @pytest.mark.asyncio
 async def test_multi_document_stream_is_parsed_and_mapped(monkeypatch):
-    plan = _minimal_plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "namespaceMode": "create", "name": "lens-gateway"}
-    )
+    plan = _minimal_plan(gateway={"provider": "gke", "namespaceMode": "create", "name": "lens-gateway"})
     runner = FakeRunner(
         mode="stream",
         deny=lambda spec: _resource(spec)[:3] == ("create", "", "namespaces"),
@@ -902,7 +896,7 @@ async def test_intel_dra_namespace_checks_are_bound_to_its_namespace():
     from llm_d_lens.cluster.operations import build_operations
 
     plan = _minimal_plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         accelerators=[{"vendor": "intel", "mode": "dra"}],
     )
     runner = FakeRunner()
@@ -929,7 +923,7 @@ async def test_intel_plugin_is_admin_only_even_when_every_check_is_allowed():
     from llm_d_lens.cluster.operations import build_operations
 
     plan = _minimal_plan(
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         accelerators=[{"vendor": "intel", "mode": "plugin"}],
     )
     operations = build_operations(plan, cluster_id=CLUSTER_ID)
@@ -1134,7 +1128,6 @@ async def test_gateway_and_storage_namespace_splits_avoid_admin_to_user_errors()
     plan = _minimal_plan(
         gateway={
             "provider": "istio",
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
         },
@@ -2084,7 +2077,7 @@ async def test_large_plan_with_intel_plugin_cluster_admin_passes_ready_zero_hand
 
     base = _large_plan()
     plan = _minimal_plan(
-        gateway={"provider": "istio", "namespace": "lens-gateway", "namespaceMode": "create", "name": "lens-gateway"},
+        gateway={"provider": "istio", "namespaceMode": "create", "name": "lens-gateway"},
         accelerators=[
             {"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]},
             {"vendor": "intel", "mode": "plugin", "rbac": ["namespaced", "cluster"]},
@@ -2575,6 +2568,33 @@ def test_namespace_operator_role_manifest_scopes_named_checks():
     assert any(rule.get("resourceNames") == ["hf-token-1234"] for rule in mixed_gets)
 
 
+def test_namespace_operator_role_and_binding_parameterize_namespace_and_role_name():
+    from llm_d_lens.cluster.capabilities import CheckRule
+    from llm_d_lens.cluster.evaluator import (
+        namespace_operator_role_binding_manifest,
+        namespace_operator_role_manifest,
+    )
+
+    check = CheckRule(verb="get", api_group="", resource="services", scope="namespace", namespace="gw-ops")
+    role = namespace_operator_role_manifest("gw-ops", [check], role_name="lens-gateway-operator-1234")
+    binding = namespace_operator_role_binding_manifest(
+        "gw-ops",
+        {"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"},
+        role_name="lens-gateway-operator-1234",
+    )
+
+    assert role["metadata"] == {
+        "name": "lens-gateway-operator-1234",
+        "namespace": "gw-ops",
+        "labels": {"app.kubernetes.io/managed-by": "lens"},
+    }
+    assert role["rules"] == [{"apiGroups": [""], "resources": ["services"], "verbs": ["get"]}]
+    assert binding is not None
+    assert binding["metadata"]["name"] == "lens-gateway-operator-1234"
+    assert binding["metadata"]["namespace"] == "gw-ops"
+    assert binding["roleRef"]["name"] == "lens-gateway-operator-1234"
+
+
 @pytest.mark.asyncio
 async def test_non_admin_rbac_flow_missing_then_granted_lens_namespace():
     from llm_d_lens.cluster import execution
@@ -2769,3 +2789,59 @@ async def test_marker_completeness_keeps_non_blocking_operation_required_by_bloc
     assert report.status == "admin_required"
     assert report.marker["status"] == "partial"
     assert report.marker["verified"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "gateway_resources", "installer_resources"),
+    [
+        (
+            "istio",
+            {"gateways", "httproutes", "virtualservices", "peerauthentications", "istiooperators"},
+            {"deployments", "secrets"},
+        ),
+        (
+            "envoy-ai-gateway",
+            {"gateways", "httproutes", "grpcroutes", "envoyproxies", "aigatewayroutes"},
+            {"deployments", "secrets"},
+        ),
+        (
+            "agentgateway",
+            {"gateways", "httproutes", "agentgatewaybackends"},
+            {"deployments", "secrets"},
+        ),
+        ("gke", {"gateways", "httproutes"}, set()),
+    ],
+)
+async def test_gateway_provider_checks_use_the_separated_gateway_namespace(
+    provider,
+    gateway_resources,
+    installer_resources,
+):
+    plan = _minimal_plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": provider,
+            "namespace": "gw-ops",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+        hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": "lens-ops"},
+    )
+    runner = FakeRunner()
+
+    await evaluate_capabilities(CLUSTER_ID, plan, unit_ids=[f"gateway.{provider}"], runner=runner)
+
+    resources_by_namespace: dict[str, set[str]] = {}
+    for call in runner.calls:
+        for item in call["items"]:
+            attrs = _resource_attributes(item["spec"])
+            resource = attrs.get("resource")
+            if resource:
+                resources_by_namespace.setdefault(resource, set()).add(attrs.get("namespace", ""))
+    for resource in gateway_resources:
+        assert resources_by_namespace[resource] == {"gw-ops"}
+    for resource in installer_resources:
+        assert resources_by_namespace[resource] == {"lens-ops"}
+    assert resources_by_namespace["gatewayclasses"] == {""}
+    assert unit_namespaces(plan)[f"gateway.{provider}"] == ("gw-ops",)

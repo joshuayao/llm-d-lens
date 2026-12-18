@@ -75,6 +75,7 @@ __all__ = [
     "plan_hash",
     "plan_hash16",
     "plan_hashes",
+    "validate_gateway_namespace",
     "validate_lens_namespace",
     "validate_monitoring_namespace",
 ]
@@ -353,6 +354,10 @@ class ProvisioningPlan(StrictModel):
     #: Empty means the default ``lens-system-<short uuid>``. The wizard asks for
     #: it once; the component namespaces below always resolve to it.
     lens_namespace: str = Field(default="", alias="lensNamespace")
+    #: Whether Lens creates the Lens namespace or reuses an existing one. When
+    #: the Gateway shares the Lens namespace the legacy ``gateway.namespaceMode``
+    #: value stays authoritative.
+    lens_namespace_mode: Literal["create", "existing"] | None = Field(default=None, alias="lensNamespaceMode")
     gateway: GatewayPlan = Field(default_factory=GatewayPlan)
     accelerators: list[AcceleratorPlan] = Field(default_factory=list)
     storage: StoragePlan = Field(default_factory=StoragePlan)
@@ -437,6 +442,33 @@ def validate_lens_namespace(
     return namespace
 
 
+def validate_gateway_namespace(
+    value: str | None,
+    *,
+    mode: str | None,
+    lens_namespace: str,
+    kubeconfig_namespace: str | None = None,
+    field: str = "gateway.namespace",
+) -> str:
+    """Validate the Gateway/data-plane namespace.
+
+    It must be a DNS-1123 label and must never use the reserved
+    ``lens-deploy-*`` pool. Protected cluster namespaces may only be reused in
+    ``existing`` mode (or match the kubeconfig's own namespace); create mode
+    refuses them. A namespace equal to the Lens namespace was already validated
+    by :func:`validate_lens_namespace`.
+    """
+    namespace = _required_name(value, field)
+    if namespace.startswith(LENS_NAMESPACE_POOL_PREFIX):
+        raise PlanValidationError(f"{field} must not use the reserved {LENS_NAMESPACE_POOL_PREFIX}* pool")
+    if namespace == lens_namespace:
+        return namespace
+    allowed = (kubeconfig_namespace or "").strip()
+    if mode != "existing" and namespace in PROTECTED_LENS_NAMESPACES and namespace != allowed:
+        raise PlanValidationError(f"{field} must not use a protected cluster namespace")
+    return namespace
+
+
 def validate_monitoring_namespace(
     value: str | None,
     *,
@@ -492,13 +524,27 @@ def _validate_capacity(value: str | None) -> str:
     return capacity
 
 
-def _normalize_gateway(gateway: GatewayPlan, *, lens_namespace: str) -> GatewayPlan:
+def _normalize_gateway(
+    gateway: GatewayPlan,
+    *,
+    lens_namespace: str,
+    kubeconfig_namespace: str | None = None,
+) -> GatewayPlan:
     provider = _required(gateway.provider, "gateway.provider")
     if provider not in GATEWAY_PROVIDERS:
         raise PlanValidationError(f"unknown gateway provider {provider!r}")
-    # Every namespaced Lens component, including the shared Gateway and ext_authz,
-    # installs in the cluster's one lens namespace.
-    namespace = lens_namespace
+    # The Gateway shares the Lens namespace by default; a chosen namespace may
+    # separate the Gateway/data plane from the Lens control plane.
+    requested = _exact_optional(gateway.namespace, "gateway.namespace")
+    namespace = requested or lens_namespace
+    namespace_mode = gateway.namespace_mode or "create"
+    if namespace != lens_namespace:
+        namespace = validate_gateway_namespace(
+            namespace,
+            mode=namespace_mode,
+            lens_namespace=lens_namespace,
+            kubeconfig_namespace=kubeconfig_namespace,
+        )
     name = _required_subdomain(gateway.name, "gateway.name")
     if gateway.port is not None and not 30000 <= gateway.port <= 32767:
         raise PlanValidationError("gateway.port must be between 30000 and 32767")
@@ -506,7 +552,7 @@ def _normalize_gateway(gateway: GatewayPlan, *, lens_namespace: str) -> GatewayP
         update={
             "provider": provider,
             "namespace": namespace,
-            "namespace_mode": gateway.namespace_mode or "create",
+            "namespace_mode": namespace_mode,
             "name": name,
             "gateway_class_name": _optional(gateway.gateway_class_name),
             "public_url": _optional(gateway.public_url),
@@ -1029,7 +1075,16 @@ def normalize_plan(
         else default_lens_namespace(cluster_id)
     )
     storage = _normalize_storage(parsed.storage, cluster_id=cluster_id, lens_namespace=lens_namespace)
-    gateway = _normalize_gateway(parsed.gateway, lens_namespace=lens_namespace)
+    gateway = _normalize_gateway(
+        parsed.gateway,
+        lens_namespace=lens_namespace,
+        kubeconfig_namespace=kubeconfig_namespace,
+    )
+    if gateway.namespace == lens_namespace:
+        # Legacy plans derive the Lens namespace mode from the Gateway mode.
+        lens_namespace_mode = gateway.namespace_mode
+    else:
+        lens_namespace_mode = parsed.lens_namespace_mode or "create"
     monitoring = normalize_monitoring_plan(
         parsed.monitoring,
         cluster_id=cluster_id,
@@ -1044,6 +1099,7 @@ def normalize_plan(
     return parsed.model_copy(
         update={
             "lens_namespace": lens_namespace,
+            "lens_namespace_mode": lens_namespace_mode,
             "gateway": gateway,
             "accelerators": accelerators,
             "storage": storage,
@@ -1068,6 +1124,10 @@ def _canonical_json(payload: Any) -> str:
 def canonical_plan_json(plan: ProvisioningPlan) -> str:
     """Stable JSON for the full plan (the plan never contains secret values)."""
     payload = plan.model_dump(mode="json")
+    if payload.get("lens_namespace_mode") is None or plan.lens_namespace == plan.gateway.namespace:
+        # Legacy plans keep the same canonical JSON when both namespaces match;
+        # only a separated Lens namespace mode participates in the hash.
+        payload.pop("lens_namespace_mode", None)
     if not plan.stack.keda_enabled:
         payload["stack"].pop("keda_enabled", None)
     monitoring = payload.get("monitoring")

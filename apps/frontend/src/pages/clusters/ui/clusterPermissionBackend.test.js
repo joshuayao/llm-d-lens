@@ -9,6 +9,7 @@ import {
     executionCompletionProgress,
     getCluster,
     getPlan,
+    inspectLensNamespace,
     OPERATION_PROGRESS_MAX_FAILURES,
     parseDeleteCleanupHandoff,
     permissionCheck,
@@ -32,6 +33,29 @@ test('cluster and plan reads target the encoded cluster routes', async (t) => {
     assert.deepEqual(await getPlan('a/b'), { ok: true });
     assert.equal(calls[0].url, '/api/cluster/clusters/a%2Fb');
     assert.equal(calls[1].url, '/api/cluster/clusters/a%2Fb/plan');
+});
+
+test('inspectLensNamespace sends gatewayNamespace only when it differs from lensNamespace', async (t) => {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push({ url, options });
+        return Response.json({ lensNamespace: 'lens-a', exists: false });
+    });
+
+    await inspectLensNamespace('c1', 'lens-a');
+    await inspectLensNamespace('c1', 'lens-a', { gatewayNamespace: 'lens-a' });
+    await inspectLensNamespace('c1', 'lens-a', { gatewayNamespace: '   ' });
+    await inspectLensNamespace('c1', 'lens-a', { gatewayNamespace: ' gateway-b ' });
+
+    assert.equal(calls[0].url, '/api/cluster/clusters/c1/inspect-lens-namespace');
+    assert.equal(calls[0].options.method, 'POST');
+    assert.deepEqual(JSON.parse(calls[0].options.body), { lensNamespace: 'lens-a' });
+    assert.deepEqual(JSON.parse(calls[1].options.body), { lensNamespace: 'lens-a' });
+    assert.deepEqual(JSON.parse(calls[2].options.body), { lensNamespace: 'lens-a' });
+    assert.deepEqual(JSON.parse(calls[3].options.body), {
+        lensNamespace: 'lens-a',
+        gatewayNamespace: 'gateway-b',
+    });
 });
 
 test('putPlan sends the plan body and optional If-Match header', async (t) => {
@@ -244,6 +268,7 @@ test('deleteCluster sends DELETE and only the selected cleanup options', async (
             confirmAdminCleanup: true,
             cleanDeployments: true,
             deleteLensNamespace: true,
+            deleteGatewayNamespace: true,
             deleteCrds: true,
         }),
         {},
@@ -255,7 +280,7 @@ test('deleteCluster sends DELETE and only the selected cleanup options', async (
     assert.equal(calls[1].options.method, 'DELETE');
     assert.equal(
         calls[2].url,
-        '/api/cluster/clusters/c2?confirmAdminCleanup=true&cleanDeployments=true&deleteLensNamespace=true&deleteCrds=true',
+        '/api/cluster/clusters/c2?confirmAdminCleanup=true&cleanDeployments=true&deleteLensNamespace=true&deleteGatewayNamespace=true&deleteCrds=true',
     );
 });
 
@@ -295,13 +320,20 @@ test('previewClusterDeletion sends only the selected options', async (t) => {
         warnings: [],
     };
     assert.deepEqual(await previewClusterDeletion('a/b'), empty);
-    assert.deepEqual(await previewClusterDeletion('c1', { deleteLensNamespace: true, deleteCrds: true }), empty);
+    assert.deepEqual(
+        await previewClusterDeletion('c1', {
+            deleteLensNamespace: true,
+            deleteGatewayNamespace: true,
+            deleteCrds: true,
+        }),
+        empty,
+    );
 
     assert.equal(calls[0].url, '/api/cluster/clusters/a%2Fb/deletion-preview');
     assert.equal(calls[0].options?.method, undefined);
     assert.equal(
         calls[1].url,
-        '/api/cluster/clusters/c1/deletion-preview?deleteLensNamespace=true&deleteCrds=true',
+        '/api/cluster/clusters/c1/deletion-preview?deleteLensNamespace=true&deleteGatewayNamespace=true&deleteCrds=true',
     );
 });
 
