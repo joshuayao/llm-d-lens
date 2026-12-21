@@ -93,18 +93,30 @@ test('saveDraftHfToken sends the token and optional X-Lens-Execution-Token heade
     assert.deepEqual(JSON.parse(calls[1].options.body), { token: 'hf_next' });
 });
 
-test('permissionCheck and permissionRemediation post without a body', async (t) => {
+test('permissionCheck posts without a body', async (t) => {
     const calls = [];
     t.mock.method(globalThis, 'fetch', async (url, options) => {
         calls.push({ url, options });
         return Response.json({ status: 'admin_required' });
     });
     await permissionCheck('c1');
-    await permissionRemediation('c1');
     assert.equal(calls[0].url, '/api/cluster/clusters/c1/permission-check');
-    assert.equal(calls[1].url, '/api/cluster/clusters/c1/permission-remediation');
     assert.equal(calls[0].options.body, undefined);
-    assert.equal(calls[1].options.body, undefined);
+});
+
+test('permissionRemediation sends the advisory inclusion flag', async (t) => {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push({ url, options });
+        return Response.json({ status: 'admin_required' });
+    });
+    await permissionRemediation('c1');
+    await permissionRemediation('c1', { includeAdvisory: false });
+    assert.equal(calls[0].url, '/api/cluster/clusters/c1/permission-remediation');
+    assert.equal(calls[0].options.method, 'POST');
+    assert.equal(calls[0].options.headers.get('Content-Type'), 'application/json');
+    assert.deepEqual(JSON.parse(calls[0].options.body), { includeAdvisory: true });
+    assert.deepEqual(JSON.parse(calls[1].options.body), { includeAdvisory: false });
 });
 
 test('adminHandoffStatus is a read and verify returns the execution token', async (t) => {

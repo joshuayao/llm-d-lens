@@ -134,6 +134,7 @@ def _operation_report(
     status: str = "admin_required",
     user_ids: tuple[str, ...] = (),
     admin_ids: tuple[str, ...] = ("gateway.namespace", "gateway.manifests"),
+    advisory_ids: tuple[str, ...] = (),
     blocked_ids: tuple[str, ...] = (),
     marker: dict | None = None,
 ) -> OperationReport:
@@ -146,6 +147,7 @@ def _operation_report(
         user_operations=[{"id": operation_id, "executor": "user"} for operation_id in user_ids],
         admin_operations=[{"id": operation_id, "executor": "admin"} for operation_id in admin_ids],
         lens_operations=[],
+        advisory_operations=[{"id": operation_id, "executor": "admin"} for operation_id in advisory_ids],
         blocked_operations=[{"id": operation_id, "executor": "user"} for operation_id in blocked_ids],
         missing=[],
         marker=marker or {"namespace": "default", "name": "marker", "status": "missing", "verified": False},
@@ -503,6 +505,7 @@ def test_permission_remediation_returns_the_admin_operation_script(monkeypatch):
     assert body["filename"] == f"lens-admin-operations-{cluster.id[:8]}.sh"
     assert body["planHash"] == stored["planHash"]
     assert body["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
+    assert body["advisoryIncluded"] is True
     assert body["marker"] == {
         "namespace": stored["plan"]["lensNamespace"],
         "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
@@ -518,6 +521,36 @@ def test_permission_remediation_returns_the_admin_operation_script(monkeypatch):
     assert events
     assert events[0].detail["planHash"] == stored["planHash"]
     assert events[0].detail["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
+
+
+def test_permission_remediation_omits_advisory_operations_when_excluded(monkeypatch):
+    cluster = _cluster("remediation-opt-out-advisory")
+    audit = AuditLogDao()
+
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        _mock_operation_report(
+            monkeypatch,
+            _operation_report(stored, admin_ids=("gateway.namespace",), advisory_ids=("gateway.manifests",)),
+        )
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/permission-remediation",
+            json={"includeAdvisory": False},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["adminOperations"] == ["gateway.namespace"]
+    assert body["advisoryIncluded"] is False
+    assert "append_done gateway.manifests" not in body["script"]
+    advisory_headers = [
+        line.rstrip() for line in body["script"].splitlines() if line.startswith("# advisoryOperations:")
+    ]
+    assert advisory_headers == ["# advisoryOperations:"]
+    events = audit.list(event_type="cluster_permission_remediation_rendered", cluster_id=cluster.id, limit=10)
+    assert events
+    assert events[0].detail["advisoryIncluded"] is False
+    assert events[0].detail["adminOperations"] == ["gateway.namespace"]
 
 
 def test_permission_remediation_registers_cluster_update_permission():
@@ -552,6 +585,19 @@ def test_permission_remediation_rejects_a_ready_plan(monkeypatch):
     assert response.status_code == 409, response.text
     assert response.json()["code"] == "admin_operations_not_required"
     assert response.json()["status"] == "ready"
+
+
+def test_permission_remediation_rejects_unknown_payload_fields():
+    cluster = _cluster()
+
+    with TestClient(app) as client:
+        _store_plan(client, cluster)
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/permission-remediation",
+            json={"includeAdvisory": False, "skip": True},
+        )
+
+    assert response.status_code == 422, response.text
 
 
 def test_permission_remediation_maps_chart_source_failure_to_503(monkeypatch):
@@ -4144,6 +4190,316 @@ def test_permission_remediation_omits_lens_operator_rbac_when_already_allowed(mo
         assert "lens-namespace-operator" in denied_response.json()["script"]
 
 
+def _store_full_subject_rbac_plan(client: TestClient, cluster: registry.Cluster) -> dict:
+    """A plan whose storage, lens, gateway and marker RBAC are all separate.
+
+    Every one of the five route branches that needs the detected kubeconfig
+    subject (storage, lens, gateway, monitoring, marker) is reachable, so a
+    per-branch detection is observable.
+    """
+    return _store_plan(
+        client,
+        cluster,
+        lensNamespace="lens-control",
+        gateway={
+            "provider": "gke",
+            "namespace": "gateway-data",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+        storage={
+            "kind": "local-disk",
+            "hostPath": "/data/models",
+            "capacity": "50Gi",
+            "namespaceMode": "existing",
+            "purposes": ["model-cache"],
+            "readOnly": False,
+        },
+        handoff={"namespace": "lens-edit"},
+    )
+
+
+def _stub_pool(monkeypatch) -> None:
+    from llm_d_lens.deploy import namespace_pool
+
+    async def _pending(_cluster_id: str) -> bool:
+        return False
+
+    async def _refresh(*_args, **_kwargs):
+        return []
+
+    async def _status(*_args, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(cluster_router, "_pool_admin_pending", _pending)
+    monkeypatch.setattr(namespace_pool, "refresh_pool", _refresh)
+    monkeypatch.setattr(namespace_pool, "pool_status", _status)
+
+
+def test_permission_remediation_shares_one_subject_detection_across_rbac_branches(monkeypatch):
+    """The five subject-consuming RBAC branches share one detection.
+
+    Storage, lens, gateway, monitoring and marker RBAC are all denied, so each
+    branch needs the detected kubeconfig subject. The single-flight helper must
+    call the detector exactly once, and every branch's rendered RoleBinding must
+    carry that ServiceAccount.
+
+    Scope: plan evaluation may detect the subject once more for blocked
+    user-owned Secret operations (``_reclassify_admin_granted_secret_operations``).
+    This plan has no such operation, so exactly one detection happens here; see
+    ``test_permission_remediation_plan_evaluation_detects_the_subject_for_blocked_user_secrets``
+    for the two-detection case.
+    """
+    cluster = registry.create_cluster(
+        "subject-detected-once",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    calls = {"count": 0}
+
+    async def subject(_cluster_id):
+        calls["count"] += 1
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    async def denied(*_args, **_kwargs):
+        return False
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    _stub_pool(monkeypatch)
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "check_storage_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+
+    with TestClient(app) as client:
+        stored = _store_full_subject_rbac_plan(client, cluster)
+        _mock_operation_report(monkeypatch, _operation_report(stored, admin_ids=("gateway.manifests",)))
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+
+    assert response.status_code == 200, response.text
+    assert calls["count"] == 1
+    script = response.json()["script"]
+    assert "lens-namespace-operator" in script
+    assert "lens-gateway-operator" in script
+    assert "lens-storage-operator" in script
+    assert "lens-marker-reader-" in script
+    # Role names alone survive a degraded subject: the renderer still emits each
+    # Role and only warns when there is no binding to build. Assert the bindings
+    # instead, so a subject that degrades to "unknown" for any awaiter after the
+    # first fails here rather than shipping Roles the user cannot use.
+    expected_subjects = [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
+    documents = _decoded_script_documents(script)
+    for role_prefix in (
+        "lens-namespace-operator",
+        "lens-gateway-operator-",
+        "lens-storage-operator",
+        "lens-marker-reader-",
+    ):
+        bindings = [
+            document
+            for document in documents
+            if document.get("kind") == "RoleBinding" and document["metadata"]["name"].startswith(role_prefix)
+        ]
+        assert len(bindings) == 1, (role_prefix, bindings)
+        assert bindings[0]["subjects"] == expected_subjects, (role_prefix, bindings[0]["subjects"])
+
+
+def test_permission_remediation_plan_evaluation_detects_the_subject_for_blocked_user_secrets(monkeypatch):
+    """A blocked user-owned Secret adds one detection inside plan evaluation.
+
+    ``_reclassify_admin_granted_secret_operations`` reads the kubeconfig subject
+    to decide whether the administrator's lens role can cover the blocked Secret
+    (``evaluator.user_secret_awaiting_admin``); that read happens before the
+    route's single-flight helper exists, so such a request detects the subject
+    twice: once in plan evaluation and once for the five RBAC branches. Pinning
+    the total keeps both reads honest instead of claiming a single detection the
+    route cannot deliver.
+    """
+    cluster = registry.create_cluster(
+        "subject-blocked-user-secret",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    calls = {"count": 0}
+
+    async def subject(_cluster_id):
+        calls["count"] += 1
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    async def denied(*_args, **_kwargs):
+        return False
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    _stub_pool(monkeypatch)
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "check_storage_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+
+    with TestClient(app) as client:
+        stored = _store_full_subject_rbac_plan(client, cluster)
+        lens_namespace = stored["plan"]["lensNamespace"]
+        report = _operation_report(stored, admin_ids=("gateway.manifests",))
+        blocked_secret = {
+            "id": "cache.hf-secret",
+            "executor": "user",
+            "userOwnedSecrets": [{"name": "hf-token", "namespace": lens_namespace}],
+            "missing": [
+                {
+                    "verb": "get",
+                    "apiGroups": [""],
+                    "resources": ["secrets"],
+                    "scope": "namespace",
+                    "namespace": lens_namespace,
+                }
+            ],
+        }
+        _mock_operation_report(
+            monkeypatch,
+            report.model_copy(update={"blocked_operations": [blocked_secret]}),
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+
+    assert response.status_code == 200, response.text
+    assert calls["count"] == 2
+    documents = _decoded_script_documents(response.json()["script"])
+    lens_binding = next(
+        document
+        for document in documents
+        if document.get("kind") == "RoleBinding" and document["metadata"]["name"].startswith("lens-namespace-operator")
+    )
+    assert lens_binding["subjects"] == [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
+
+
+def test_permission_remediation_subject_failure_keeps_each_site_fallback(monkeypatch):
+    """A failed shared detection still degrades every branch identically.
+
+    Pins two things: the failed task is awaited once (single-flight even on
+    failure) and every later awaiter receives the re-raised exception, so it
+    reaches its own literal unknown-subject fallback. The resulting script is
+    byte-identical to one built from an explicitly unknown subject.
+    """
+    cluster = registry.create_cluster(
+        "subject-failure-fallback",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    calls = {"count": 0}
+
+    async def raising(_cluster_id):
+        calls["count"] += 1
+        raise RuntimeError("whoami unavailable")
+
+    async def explicit_unknown(_cluster_id):
+        return {
+            "kind": "unknown",
+            "name": None,
+            "namespace": None,
+            "subject": None,
+            "source": "none",
+            "overrideRequired": True,
+        }
+
+    async def denied(*_args, **_kwargs):
+        return False
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    _stub_pool(monkeypatch)
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "check_storage_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", raising)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+
+    with TestClient(app) as client:
+        stored = _store_full_subject_rbac_plan(client, cluster)
+        _mock_operation_report(monkeypatch, _operation_report(stored, admin_ids=("gateway.manifests",)))
+        failing = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert failing.status_code == 200, failing.text
+
+        monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", explicit_unknown)
+        explicit = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert explicit.status_code == 200, explicit.text
+
+    assert calls["count"] == 1
+    assert failing.json()["script"] == explicit.json()["script"]
+
+
+def test_permission_remediation_reads_the_admin_record_once(monkeypatch):
+    """The route reuses the record states ``_plan_evaluation`` already loaded.
+
+    Before this optimisation the endpoint read the live record a second time.
+    Counting the loader pins one read per request and the response is unchanged.
+    """
+    cluster = _cluster("record-single-read")
+    calls = {"count": 0}
+
+    async def counting_record(*_args, **_kwargs):
+        calls["count"] += 1
+        return {}
+
+    _stub_pool(monkeypatch)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", counting_record)
+
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        _mock_operation_report(monkeypatch, _operation_report(stored))
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+
+    assert response.status_code == 200, response.text
+    assert calls["count"] == 1
+    body = response.json()
+    assert body["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
+    assert "write_marker complete" in body["script"]
+
+
+@pytest.mark.asyncio
+async def test_plan_evaluation_returns_the_record_states_it_loaded(monkeypatch):
+    """Pins the five-value contract every caller unpacks.
+
+    Callers unpack ``record_states`` instead of reading the record again; a
+    four-value return (or a non-dict fifth value) must fail here loudly rather
+    than silently re-reading or degrading.
+    """
+    cluster = _cluster("plan-evaluation-shape")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+    state = guard.load_plan(cluster.id)
+    assert state is not None
+    _mock_operation_report(monkeypatch, _operation_report(stored))
+
+    async def record(*_args, **_kwargs):
+        return {"gateway.manifests": "done"}
+
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", record)
+
+    result = await cluster_router._plan_evaluation(cluster, state, force=True)
+    assert len(result) == 5
+    assert result[-1] == {"gateway.manifests": "done"}
+
+
 def test_monitoring_rbac_reclassifies_denied_lens_ops_and_renders_namespaced_roles(monkeypatch):
     from llm_d_lens.cluster.remediation import monitoring_operator_role_name
 
@@ -6441,6 +6797,74 @@ def test_permission_check_reports_unverified_versioned_component_as_advisory(mon
     assert "# adminOperations: " in body["script"]
     assert f"MARKER_NAME=lens-admin-handoff-{stored['planHash'][:16]}" in body["script"]
     assert "append_done gateway.crds" in body["script"]
+
+
+def test_permission_remediation_excludes_advisory_only_plan_and_returns_409(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    def states(spec):
+        return {"state": component_detection.COMPONENT_STATE_SKIPPED}
+
+    async def allowed(*_args, **_kwargs):
+        return True
+
+    class _AdvisoryRunner:
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            command = tuple(argv[:3])
+            if command == ("kubectl", "get", "--raw"):
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            if command == ("kubectl", "get", "configmap"):
+                return CommandResult(tuple(argv), 1, "", "Error from server (NotFound)")
+            if command in {("kubectl", "create", "-f"), ("kubectl", "create", "-o")}:
+                body = json.loads(input)
+                items = []
+                for item in body["items"]:
+                    attrs = item["spec"]["resourceAttributes"]
+                    denied = attrs.get("group") == "apiextensions.k8s.io" and attrs.get("resource") == (
+                        "customresourcedefinitions"
+                    )
+                    items.append(
+                        {
+                            "apiVersion": "authorization.k8s.io/v1",
+                            "kind": "SelfSubjectAccessReview",
+                            "spec": item["spec"],
+                            "status": {"allowed": not denied},
+                        }
+                    )
+                return CommandResult(
+                    tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": items}), ""
+                )
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden)")
+
+    from llm_d_lens.cluster import evaluator
+
+    _mock_denied_permission_evaluation(monkeypatch, states)
+    monkeypatch.setattr(evaluator, "_default_runner", lambda _cluster_id: _AdvisoryRunner())
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allowed)
+    cluster = _cluster("advisory-unverified-crds-opt-out")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-token",
+                "secretName": "hf-token",
+                "secretNamespace": "lens-gateway",
+                "secretNamespaceMode": "existing",
+            },
+        )
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/permission-remediation",
+            json={"includeAdvisory": False},
+        )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "admin_operations_not_required"
 
 
 def test_operation_satisfaction_requires_current_pin_proof_for_versioned_operations():

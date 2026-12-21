@@ -118,9 +118,15 @@ export function permissionCheck(clusterId) {
     return requestJson(clusterUrl(clusterId, '/permission-check'), { method: 'POST' });
 }
 
-/** POST /api/cluster/clusters/{id}/permission-remediation — admin operation script. */
-export function permissionRemediation(clusterId) {
-    return requestJson(clusterUrl(clusterId, '/permission-remediation'), { method: 'POST' });
+/** POST /api/cluster/clusters/{id}/permission-remediation — admin operation script.
+ *  ``includeAdvisory`` (default true) decides whether optional advisory upgrades
+ *  are rendered into the script; a bodyless server default keeps old clients inclusive. */
+export function permissionRemediation(clusterId, { includeAdvisory = true } = {}) {
+    return requestJson(clusterUrl(clusterId, '/permission-remediation'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeAdvisory }),
+    });
 }
 
 /** GET /api/cluster/clusters/{id}/admin-handoff/status — marker state, read-only. */

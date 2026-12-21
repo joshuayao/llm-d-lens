@@ -232,7 +232,12 @@ kubectl create rolebinding lens-monitoring-operator \
 ### 配置计划
 
 8 步创建集群向导只保存 provisioning plan，不会在目标集群安装任何内容。
-**Review** 是纯净的计划预览（包含监控配置摘要），不包含权限检查。
+**Review** 分为两个标签页：**Plan** 显示已保存计划预览（包含监控配置摘要，以及
+**Namespaces** 行，列出实际生效的 Lens、Gateway、Prometheus 与 Grafana 命名空间；
+除非单独配置，Grafana 与 Prometheus 共用同一命名空间；以及 **llm-d stack** 行，
+其详情图标列出 Lens 安装的每个组件的固定版本）；**Existing components**
+列出集群上已存在的组件，并提供 **Re-detect** 按钮刷新该报告——当列表中有组件阻塞
+执行时，该标签页会显示警告标记。两个标签页都不会运行权限检查。
 
 在 **General Settings** 中，**General** 标签页设置集群名称、Lens 命名空间和可选描述；
 **Proxy** 标签页可选择自动检测（沿用 Lens 后端代理环境变量），或为该集群填写自定义
@@ -251,14 +256,23 @@ Lens 地址）位于默认收起的 **Customize gateway** 子步骤中，展开�
 已证明的值才会预填：Gateway、加速器、监控/Grafana、已有 HF Secret（仅名称和命名空间，
 绝不含值）、保留存储以及 authz/预拉取选择。每个组件会说明来自实时检测、管理员验证、
 较早的管理员交接，还是未知。后续复用的步骤显示为紧凑的 **Reused from** `<namespace>`
-卡片并提供 **Change**，Stack 行显示 **Reused (verified by administrator on …)** 或
-**Reused (earlier admin handoff on …)**。版本感知前置条件（Gateway API、Gateway API
-Inference Extension 与 llm-d Router CRD bundle、LeaderWorkerSet CRD，以及
+卡片并提供 **Clear reuse defaults**，Stack 行显示 **Reused (verified by administrator on …)** 或
+**Reused (earlier admin handoff on …)**。清除会还原 **Gateway**、**Accelerator**、**Monitoring**、
+HF token 和 **Model Storage** 的输入，但命名空间仍记录为已存在
+（`lensNamespaceMode` 与 `gateway.namespaceMode` 保持 `existing`）；该选择按集群、Lens 命名空间
+与 Gateway 命名空间记录在浏览器存储中（`lens.createCluster.reuseOptOut`），清除后的计划会
+立即保存，因此刷新不会恢复被复用的值。随后同一位置会显示清除通知并提供 **Use reuse again**。
+修改 Lens 或 Gateway 命名空间会改为检查新的组合，因此已清除的选择绝不会带到其他命名空间；
+由于该选择保存在浏览器中，在不同浏览器中恢复 draft 会重新应用复用默认值。
+版本感知前置条件（Gateway API、Gateway API Inference Extension 与 llm-d Router CRD bundle、LeaderWorkerSet CRD，以及
 LeaderWorkerSet controller）只有在已安装版本与固定版本匹配时才复用；较旧的 bundle 显示
 **Will upgrade**，无法验证的版本显示中性 **Cannot verify version** 状态且绝不显示
 **Reused**。无法验证的版本化前置条件是非阻塞的可选 advisory 条目：你可以在不升级它们的
-情况下继续并执行计划。保留的存储卷会作为 adopted volume 提供；只有
-保留 PV 的源无法读取时 Lens 才询问 hostPath/NFS，并记录是否由你提供。
+情况下继续并执行计划。保留的存储卷会作为 adopted volume 提供；此时
+**Configure storage** 会以只读摘要显示该卷的类型、名称、容量、访问模式和命名空间，而不是
+创建字段，并且只询问 claim 无法提供的信息：保留 PV 的源无法读取时询问 hostPath/NFS，
+claim 未报告容量时使用标称（nominal）capacity，并标注为标称、绝不作为实测容量展示。
+它会记录来源是否由你提供。
 
 管理员准备的普通 llm-d 命名空间默认复用，不会再次要求安装。复用检查
 （`POST /clusters/{id}/inspect-lens-namespace`）接受可选的 `gatewayNamespace`；`exists`
@@ -338,8 +352,10 @@ controller，检测会 fail closed 为 **unhealthy** 并同时列出两个命名
   复用的栈永远不会被删除；Lens 创建的资源与命名空间会在删除集群时按选项清理。
 - 加速器 exporter（由硬件 profile 驱动，例如 NVIDIA DCGM Exporter 或 Intel XPU Manager）
   安装在 Lens 命名空间，并按所选 Prometheus 标注。
-- 可配置可选的 Prometheus 与 Grafana NodePort（`30000`–`32767`）以及可选的
-  Monitoring 主机/IP。管理员设置完成后 Lens 会自动发现并持久化端点。
+- 可选的 Prometheus 与 Grafana NodePort（`30000`–`32767`）、可选的 Monitoring 主机/IP
+  以及是否同时安装加速器 exporter 都归入可观测性卡片中的 **Custom (optional)**，
+  默认折叠，展开后可自行设置。折叠时标题行会汇总你设置的值并对无效值提示，
+  校验错误始终显示在卡片底部。管理员设置完成后 Lens 会自动发现并持久化端点。
 - 安装前会执行**组件检测**：版本符合要求且健康的组件会跳过并记录其命名空间与版本；
   较旧的版本化前置 bundle 或 LWS controller 显示 **Will upgrade**，Lens 会在 Execute
   阶段应用固定清单，而较新或版本不匹配、非 bundle 版本不一致或不健康的组件会阻止注册并
@@ -366,8 +382,7 @@ controller，检测会 fail closed 为 **unhealthy** 并同时列出两个命名
 
 **Model Storage** 步骤分为三个子步骤：**1 Configure storage**、**2 Configure HF token** 和 **3 Pre-download a model (optional)**。**Configure storage** 配置将成为该集群 Model Cache storage 的存储卷。**Configure HF token** 配置下载模型所需的 HF_TOKEN Secret。**Pre-download a model (optional)** 在启用时于 Execute 阶段向该存储预下载模型，否则保持存储为空。
 
-点击 **Preflight** 会打开 **Execute** 步骤并在那里先运行权限检查，评估
-edit kubeconfig 并拆分为：
+点击 **Preflight** 会打开 **Execute** 步骤，并针对 edit kubeconfig 评估计划，将其拆分为：
 
 - **User operations**：Lens 使用你的 kubeconfig 执行。
 - **编排平台管理员 operations**：Lens 不执行；你把生成的脚本发给编排平台管理员。
@@ -401,28 +416,27 @@ draft 副本会自动删除。当你恢复一个仍计划创建 HF Secret 且没
 
 ### 运行 Preflight
 
+**Execute** 在同一页面按编号列出两个子步骤：**1 Orchestration permissions** 显示权限预检结果；只要仍有待完成的下一步，它还会显示编排平台管理员移交脚本和 **Re-check**，而检查通过后则报告结果，仅在适用时保留可选升级脚本及其复选框；**2 Lens setup** 显示设置进度、user operation 执行情况和完成状态。两个子步骤始终同时可见，因此在查看上方权限结果时运行进度仍留在屏幕上。首次执行前 **2 Lens setup** 只说明接下来会做什么，开始执行后会在原位置替换为 **Lens setup progress**；打开 **Execute** 时若已有正在执行或已失败的运行，页面会直接定位到 **2 Lens setup**（恢复 draft 本身会先落在 **Review**）。向导的 **Back** 按钮在 **Execute** 步骤仍返回 **Review**。
+
 **Review** 是纯净的计划预览，不包含权限检查。Preflight 需要已保存
-计划和 Hugging Face token；点击 **Preflight** 会直接打开 **Execute** 步骤并在该步骤中
-先运行权限检查，在需要时加载或生成编排平台管理员脚本。它不会自动启动任何 user operation。恢复 draft 到 Review
+计划和 Hugging Face token；点击 **Preflight** 会打开 **Execute** 步骤并在 **1 Orchestration permissions** 中先运行权限检查，在需要时加载或生成编排平台管理员脚本；若已存在活动、可恢复或失败的执行运行，则页面直接定位到 **2 Lens setup**。它不会自动启动任何 user operation。恢复 draft 到 Review
 时也不会自动检查，仍需显式运行 Preflight。
 
-- **Ready**：权限检查通过后，点击 **Execute** 开始执行 user operations。具备完整集群权限（等效于 `cluster-admin`）的 kubeconfig 会直接以 **Ready** 通过预检，无需生成编排平台管理员移交脚本，也无需 **Waiting for marker** 步骤——一旦集群级通配符 SSAR 检查通过，Lens 会在 **Execute** 阶段自动执行所有安装操作（包括命名空间创建、来自 chart 的 CRD 如 `lws.crds`，以及由 profile 驱动的远端 Kustomize overlay 如 NFD 或非 DRA 设备插件）。
-- **Orchestration administrator operations**：Execute 显示脚本和
-  **Re-check**。在重新检查验证 marker、提供 token 且没有剩余阻塞性 admin
-  operation 前，user operation 保持禁用；验证通过后点击 **Execute** 开始执行。
+- **Ready**：权限检查通过后，点击 **Execute** 开始执行 user operations，进度显示在 **2 Lens setup** 下。具备完整集群权限（等效于 `cluster-admin`）的 kubeconfig 会直接以 **Ready** 通过预检，无需生成编排平台管理员移交脚本，也无需 **Waiting for marker** 步骤——一旦集群级通配符 SSAR 检查通过，Lens 会在 **Execute** 阶段自动执行所有安装操作（包括命名空间创建、来自 chart 的 CRD 如 `lws.crds`，以及由 profile 驱动的远端 Kustomize overlay 如 NFD 或非 DRA 设备插件）。
+- **Orchestration administrator operations**：**Orchestration permissions** 首先给出当前要做的动作——下载或复制脚本并发送给编排平台管理员，然后点击 **Re-check**。在重新检查验证 marker、提供 token 且没有剩余阻塞性 admin operation 之前，user operation 保持禁用；验证通过后点击 **Execute** 开始执行。
 - **Optional prerequisite upgrades（可选前置条件升级）**：当只有 advisory
-  operation（`status: ready`、`sufficient: true`）时，Lens 显示中性的 **Optional**
+  operation（`status: ready`、`sufficient: true`）时，**Orchestration permissions** 显示中性的 **Optional**
   徽章和 **Optional prerequisite upgrades** 区域，以及供编排平台管理员运行的可选
   脚本。你可以跳过它并点击 **Execute**；advisory 条目绝不阻塞执行或完成。
-- **Blocked**：Execute 显示需要你修复的用户访问问题，并保持 user 执行禁用。
+  **Include these upgrades in the administrator script** 复选框默认勾选，决定管理员脚本是否包含这些升级；更改选择后脚本会自动重新生成。
+- **Blocked**：**Orchestration permissions** 首先说明被阻塞的访问及其修复方式，操作列表位于 **View operation details** 下，user 执行保持禁用。
 
 ### 编排平台管理员移交
 
-当拆分包含 orchestration administrator operations 时，Lens 会显示：
+当拆分包含 orchestration administrator operations 时，**Orchestration permissions** 子步骤会显示：
 
-1. 编排平台管理员 operation 列表和 readiness 检查（位于 **View operation details** 下）。
-2. 可下载的幂等编排平台管理员脚本。
-3. **Re-check** 操作，用于重新检查权限并验证编排平台管理员完成状态。
+1. 当前要执行的动作：下载或复制幂等的编排平台管理员脚本，并在管理员运行后点击 **Re-check**。
+2. 编排平台管理员 operation 列表和 readiness 检查（位于 **View operation details** 下）。
 
 把脚本发给编排平台管理员。编排平台管理员用自己的凭据运行一次。脚本只包含计划的
 orchestration administrator operations，不包含你的 kubeconfig、Lens 身份或 secret 值。所有
@@ -430,7 +444,7 @@ orchestration administrator operation 及其 readiness 检查通过后，脚本�
 写入为 `managed` 监控分配的 `prometheusNodePort`、`grafanaNodePort` 与
 `monitoringHost`。
 
-编排平台管理员完成后，在 Lens 选择 **Re-check**。Lens 会重新检查权限、读取 marker、
+编排平台管理员完成后，在 Lens 的 **Orchestration permissions** 子步骤选择 **Re-check**。Lens 会重新检查权限、读取 marker、
 把 orchestration administrator operations 记录为完成、自动发现并持久化监控端点且探测 Prometheus
 健康状态（无需手动输入端口），并在完成后获取 execution token。在此之前
 user operations 保持禁用。如果 marker 缺失、部分、过期或不可读，Lens 会说明剩余
@@ -465,6 +479,9 @@ marker 由编辑身份读取。当 marker 位于 Lens 命名空间时，`lens-na
 `POST /permission-remediation` 返回可选的前置条件升级脚本（`200`），而不是
 `409 admin_operations_not_required`；脚本头部用 `# adminOperations:` 和
 `# advisoryOperations:` 区分，响应中的 `adminOperations` 列表包含 advisory id。
+传入 `includeAdvisory: false` 可生成不含可选操作 id 的脚本；响应中的
+`advisoryIncluded` 表示该选择，仅含可选操作的计划此时返回
+`409 admin_operations_not_required`。
 如果只有不可执行的 advisory 条目，remediation 仍返回
 `409 admin_operations_not_required`。运行此脚本是可选的；跳过它不会阻塞
 **Execute** 或 **Complete**。对于位于拥有命名空间中的版本化前置条件，脚本会从检测到的
@@ -481,7 +498,7 @@ NodePort 端点、持久化派生 URL，并在 **Complete** 阶段验证 Prometh
 
 ### 执行 user operations
 
-Preflight 打开 **Execute** 且权限检查通过（或编排平台管理员移交验证完成）后，点击 **Execute** 即可按依赖顺序执行 user operations，执行开始后会显示 **Setup progress**。每个 operation 可能有 readiness wait；
+Preflight 打开 **Execute** 且 **1 Orchestration permissions** 中的权限检查通过（或编排平台管理员移交验证完成）后，点击 **Execute** 会按依赖顺序执行 user operations，执行开始后 **2 Lens setup** 的说明会替换为 **Lens setup progress**。每个 operation 可能有 readiness wait；
 wait 失败会停止运行，但不会把 operation 标记为完成。恢复执行时已记录的
 operation 会被跳过。
 
@@ -499,7 +516,7 @@ operation 加入编排平台管理员移交，同时保留已完成的 user oper
 **Complete** 执行剩余的 Lens 本地 operation，确认每个 operation 都是
 user-done、administrator-done 或 Lens-done，并在一步中 finalize 集群。集群随后
 离开 draft 状态。如果 Lens operation 失败——包括 **403** 权限拒绝（同时会刷新
-权限检查）——execution token 会保留，便于你修复权限并重试 Complete。Completion
+权限检查）——execution token 会保留，便于你修复权限并重试 Complete。完成状态与进度显示在 **Lens setup** 子步骤中；completion
 可以在后台运行，向导会显示每个 Lens 步骤的进度；dashboard 应用失败会作为警告显示，
 不会使整个 completion 失败。完全可复用的计划（每个非 Lens operation 已由检测、管理员
 记录或 marker 满足）可以在没有 execution token 时完成；Lens 会用实时检测验证并自行获取
@@ -716,11 +733,15 @@ draft 可以丢弃；活动集群使用正常删除流程。
    命名空间不同时显示）、删除 Lens 能够证明由自己创建的集群级 CRD。**Delete Gateway
    namespace resources** 选项默认不勾选，因此除非选中它，否则 Gateway 命名空间及其中的
    Lens 拥有资源会被保留。保留部署同时删除 Lens 命名空间、Gateway 命名空间或 CRD 时会收到
-   警告，因为这些部署会停止工作。命名空间独立时，Lens 命名空间复选框的帮助文字会说明
+   警告，因为这些部署会停止工作。这些警告以带数量的琥珀色警告图标显示在弹窗开头说明旁；
+   聚焦或选中该图标即可查看每条消息。命名空间独立时，Lens 命名空间选项的帮助图标会说明
    Gateway 命名空间资源由 Gateway 命名空间选项控制。
-3. 查看预览：选项 1 会清理的部署与命名空间、选项 2 会删除的 Lens 命名空间、
-   选项 4 会清理（且 Lens 创建时删除）的 Gateway 命名空间、Lens 会删除与保留的 CRD
-   （附原因），以及会失去该集群 provider 的模型服务。
+3. 选项旁显示数量——每个选项的状态行，以及显示 `none selected` 或
+   `N of 4 selected` 的分组标题——折叠的 **Preview** 以摘要计数（例如
+   `3 to delete · 4 kept`）打开明细：选项 1 会清理的部署、Lens 与 Gateway
+   命名空间选项会删除的命名空间（Gateway 命名空间仅在由 Lens 创建时删除）、
+   Lens 会删除的所有资源、Lens 会保留的内容（包括 CRD，并附原因），以及会失去
+   该集群 provider 的模型服务。
    从未启动过的 draft 只会提示删除记录；已启动的 draft 走正常清理流程。
 4. 点击 **Delete（删除）**。
    - 如果当前 kubeconfig 有权限删除所有选中资源，Lens 会直接清理这些资源并移除注册记录。

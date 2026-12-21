@@ -1,9 +1,10 @@
 // Orchestration administrator operation handoff for the Create Cluster wizard and day-2
 // recovery. The panel consumes OperationReport and AdminHandoffStatusResponse,
 // shows only the Orchestration administrator operation script/marker, and never uploads a kubeconfig.
+// With autoGenerate the panel fetches the script itself instead of asking for a click.
 // See docs/design/cluster-permission-preflight-design.md sections 4.5/4.6/8.
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
     AlertTriangle,
     Check,
@@ -28,8 +29,30 @@ import {
     blockingBlockedOperations,
     blockingUserOperations,
     isAdvisoryOperation,
+    permissionNextStep,
     reportAdvisoryOperations,
 } from './clusterWizardState';
+
+// One icon per next-step tone; the panel renders it decoratively beside the
+// single action sentence so every state has the same reading order.
+const NEXT_STEP_ICONS = {
+    danger: XCircle,
+    warning: AlertTriangle,
+    info: Info,
+    success: CheckCircle2,
+    neutral: Info,
+};
+
+const NEXT_STEP_ICON_TONES = {
+    danger: 'text-rose-600 dark:text-rose-400',
+    warning: 'text-orange-600 dark:text-amber-400',
+    info: 'text-sky-600 dark:text-sky-400',
+    success: 'text-emerald-600 dark:text-emerald-400',
+    neutral: 'text-slate-500 dark:text-slate-400',
+};
+
+// Local warning tint: the shared Badge amber reads brown on the light card.
+const WARNING_BADGE_CLASS = 'bg-orange-500/10 dark:bg-amber-500/20 text-orange-700 dark:text-amber-300 border-orange-500/30 dark:border-amber-500/40';
 
 function ruleLabel(rule = {}) {
     const verb = rule.verb || 'use';
@@ -85,7 +108,7 @@ function OperationRow({ entry, done = false, tone, statusLabel, ariaLabel, rules
             resolvedTone === 'success'
                 ? 'border-emerald-500/70'
                 : resolvedTone === 'warning'
-                    ? 'border-amber-500/80'
+                    ? 'border-orange-500/80'
                     : resolvedTone === 'neutral'
                         ? 'border-slate-400/70 dark:border-slate-500'
                         : 'border-rose-500/80',
@@ -104,7 +127,7 @@ function OperationRow({ entry, done = false, tone, statusLabel, ariaLabel, rules
                             resolvedTone === 'success'
                                 ? 'text-emerald-600 dark:text-emerald-400'
                                 : resolvedTone === 'warning'
-                                    ? 'text-amber-600 dark:text-amber-400'
+                                    ? 'text-orange-600 dark:text-amber-400'
                                     : resolvedTone === 'neutral'
                                         ? 'text-slate-500 dark:text-slate-400'
                                         : 'text-rose-600 dark:text-rose-400',
@@ -119,7 +142,7 @@ function OperationRow({ entry, done = false, tone, statusLabel, ariaLabel, rules
                         resolvedTone === 'success'
                             ? 'text-emerald-700 dark:text-emerald-300'
                             : resolvedTone === 'warning'
-                                ? 'text-amber-700 dark:text-amber-300'
+                                ? 'text-orange-700 dark:text-amber-300'
                                 : resolvedTone === 'neutral'
                                     ? 'text-theme-muted'
                                     : 'text-rose-700 dark:text-rose-300',
@@ -138,6 +161,24 @@ function OperationRow({ entry, done = false, tone, statusLabel, ariaLabel, rules
                 </div>
             </details>
         </li>
+    );
+}
+
+// The details summary compresses the panel's state into one tile per fact: a
+// tone icon (shape + colour, same vocabulary as the next-step sentence) and the
+// exact numbers as text. Each tile is a bordered box so a 1-5 item summary
+// reads as a band of counts instead of a wall of lines; the grid columns come
+// from the available width, not the viewport. Every cue is decorative and the
+// text carries the meaning, so no second live region and no extra labels are
+// introduced.
+function SummaryStateIcon({ tone }) {
+    const Icon = NEXT_STEP_ICONS[tone] || Info;
+    return (
+        <Icon
+            size={12}
+            aria-hidden="true"
+            className={cn('mt-0.5 shrink-0', NEXT_STEP_ICON_TONES[tone] || NEXT_STEP_ICON_TONES.neutral)}
+        />
     );
 }
 
@@ -171,20 +212,77 @@ function useScriptActions({ script, filename, defaultFilename, onDownloadScript,
     return { copied, localError, downloadScript, copyScript };
 }
 
+/**
+ * Identity of one auto-generation attempt. The server renders both the plan and
+ * the advisory-inclusion flag into the script, so a change to either makes the
+ * held copy wrong rather than merely outdated.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function autoGenerateKey({ planHash, includeAdvisory }) {
+    return `${planHash || ''}:${includeAdvisory ? 'with-advisory' : 'without-advisory'}`;
+}
+
+/**
+ * Which export control the row shows. 'none' has no export path for this report,
+ * 'manual' is a caller that did not opt into auto-generation, 'retry' is a key
+ * whose request already ran without producing a script (or a reported error),
+ * 'running' is a request in flight or the effect about to start one, and
+ * 'waiting' leaves the row to the shared Working span while another operation
+ * owns the panel. `canExport` is the same visibility decision the export controls
+ * render from, so a report with no renderable control also gets 'none' and never
+ * requests a script.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function autoGenerateState({
+    exportAction,
+    autoGenerate,
+    error,
+    loadingScript,
+    busy,
+    attempted,
+    canExport = true,
+}) {
+    if (exportAction !== 'generate') return 'none';
+    if (!canExport) return 'none';
+    if (!autoGenerate) return 'manual';
+    // An attempted key never reports 'running' again once its request is over,
+    // so the row cannot sit on the spinner without a control: it offers the
+    // Generate button instead.
+    if (!loadingScript && (Boolean(error) || Boolean(attempted))) return 'retry';
+    if (loadingScript || !busy) return 'running';
+    return 'waiting';
+}
+
+/**
+ * Whether the effect should request the script for the current key. Exactly one
+ * automatic request per key: the panel records the attempt before requesting it
+ * and releases it only when a script for that key arrives, so a failure cannot
+ * loop, a click cannot race the effect, and a dropped script is fetched again.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function shouldAutoGenerate({ generateState, generationKey, attemptedKeys }) {
+    if (generateState !== 'running') return false;
+    return !attemptedKeys.has(generationKey);
+}
+
 export function PermissionHandoffPanel({
     report,
     handoff,
     advisoryOperations: advisoryOperationsProp,
     advisoryOnly,
+    autoGenerate = false,
     script = '',
     filename,
+    includeAdvisory = true,
     instructions,
+    loadingScript = false,
     warning,
     onLoadScript,
     onDownloadScript,
     onCopyScript,
     onRecheck,
     onEditSecretNamespace,
+    onIncludeAdvisoryChange,
     busy = false,
     error,
     hasToken = false,
@@ -246,7 +344,7 @@ export function PermissionHandoffPanel({
         ? adminOperations.filter((entry) => !remaining.has(operationId(entry))).length
         : 0;
     const blockedHf = blockedOperations.find((entry) => operationId(entry) === 'cache.hf-secret');
-    const blockedHfReason = blockedHf?.blockedReason || '';
+    const blockedHfReason = blockedHf?.blockedReason || null;
     const blockedHfMissing = Array.isArray(blockedHf?.missing) ? blockedHf.missing : [];
     const blockedHfNamespace = blockedHf?.namespace
         || blockedHfMissing.find((rule) => rule?.resource === 'secrets' && rule?.namespace)?.namespace
@@ -254,22 +352,11 @@ export function PermissionHandoffPanel({
         || missing.find((rule) => rule?.operationId === 'cache.hf-secret' && rule?.resource === 'secrets' && rule?.namespace)?.namespace
         || missing.find((rule) => rule?.operationId === 'cache.hf-secret' && rule?.namespace)?.namespace
         || 'the target namespace';
-    const awaitingHf = awaitingAdminOperations.find((entry) => operationId(entry) === 'cache.hf-secret');
-    const awaitingHfMissing = Array.isArray(awaitingHf?.missing) ? awaitingHf.missing : [];
-    const awaitingHfNamespace = awaitingHf?.namespace
-        || awaitingHfMissing.find((rule) => rule?.namespace)?.namespace
-        || missing.find((rule) => rule?.operationId === 'cache.hf-secret' && rule?.namespace)?.namespace
-        || 'the lens namespace';
     const planLensNamespace = report?.plan?.lensNamespace || report?.plan?.lens_namespace || '';
     const blockedHfInLensNamespace = Boolean(planLensNamespace) && blockedHfNamespace === planLensNamespace;
-    const markerRole = marker.readerRole
-        || report?.marker?.readerRole
-        || (planLensNamespace && marker.namespace === planLensNamespace ? 'lens-namespace-operator-<cluster8>' : 'the marker-reader Role');
-    const nonHfBlockedCount = blockedOperations.filter((entry) => operationId(entry) !== 'cache.hf-secret').length;
     const hasBlockedLens = blockedOperations.some((entry) => entry?.executor === 'lens');
     const hasDetailOperations = showAdmin || userOperations.length > 0 || blockedOperations.length > 0;
-    const noOperations = !showAdmin && !showAdvisory && userOperations.length === 0 && blockedOperations.length === 0;
-    const shouldExpandDetails = blocked || (showAdmin && !userGateOpen);
+    const shouldExpandDetails = blocked || markerFailed;
     const [detailsOpen, setDetailsOpen] = useState(shouldExpandDetails);
     useEffect(() => {
         setDetailsOpen(shouldExpandDetails);
@@ -319,74 +406,162 @@ export function PermissionHandoffPanel({
             : { tone: 'info', label: 'Discovered' };
     const rulesFor = (id) => missing.filter((rule) => !rule.operationId || rule.operationId === id);
 
-    const detailParts = [];
+    const detailSummaryRows = [];
     if (showAdmin) {
-        if (adminReady) detailParts.push(`${adminOperations.length}/${adminOperations.length} Orchestration administrator done`);
-        else if (markerUnconfirmed) detailParts.push(`${adminOperations.length} unconfirmed`);
-        else if (hasHandoff) detailParts.push(`${adminDoneCount}/${adminOperations.length} Orchestration administrator done`);
-        else detailParts.push(`${adminOperations.length} Orchestration administrator`);
+        const adminTotal = adminOperations.length;
+        const row = { key: 'admin-steps', label: 'Administrator steps', value: String(adminTotal), tone: 'warning' };
+        if (markerUnconfirmed) {
+            row.value = `${adminTotal} unconfirmed`;
+        } else if (adminReady) {
+            row.value = `all ${adminTotal} done`;
+            row.tone = 'success';
+        } else if (hasHandoff) {
+            row.value = `${adminDoneCount} of ${adminTotal} done`;
+            row.tone = markerStale || markerFailed ? 'danger' : 'warning';
+            row.srLabel = markerStale ? 'Stale.' : (markerFailed ? 'Failed.' : null);
+        } else {
+            row.srLabel = 'Not verified.';
+        }
+        detailSummaryRows.push(row);
     }
     if (blockedOperations.length > 0) {
-        detailParts.push(`${blockedOperations.length} blocked`);
+        detailSummaryRows.push({
+            key: 'blocked', label: 'Blocked', value: String(blockedOperations.length), tone: 'danger',
+        });
     }
     if (awaitingAdminOperations.length > 0 && !adminReady) {
-        detailParts.push(`${awaitingAdminOperations.length} after administrator`);
+        detailSummaryRows.push({
+            key: 'awaiting-admin', label: 'Waiting on the administrator', value: String(awaitingAdminOperations.length), tone: 'warning',
+        });
     }
     if (showAdvisory) {
-        detailParts.push(`${advisoryOperations.length} optional`);
+        detailSummaryRows.push({
+            key: 'advisory', label: 'Optional checks', value: String(advisoryOperations.length), tone: 'neutral',
+        });
     }
     if (userOperations.length > 0) {
-        detailParts.push(
-            userGateOpen || (!showAdmin && !blocked)
-                ? `${userOperations.length} ready`
-                : `${userOperations.length} user`,
-        );
+        const userReady = userGateOpen || (!showAdmin && !blocked);
+        detailSummaryRows.push({
+            key: 'user-steps',
+            label: 'Your steps',
+            value: userReady ? `${userOperations.length} ready` : String(userOperations.length),
+            tone: userReady ? 'success' : 'warning',
+            srLabel: userReady ? null : 'Waiting for Orchestration administrator.',
+        });
     }
-    const detailSummaryLabel = detailParts.join(' · ');
 
-    const title = blocked
-        ? 'Your access needs attention'
-        : advisoryOnlyMode
-            ? 'Optional prerequisite upgrades'
-            : 'Orchestration administrator operations';
-    const badge = blocked
-        ? 'Blocked'
-        : advisoryOnlyMode
-            ? 'Optional'
-            : adminReady
-                ? 'Verified'
-                : markerUnconfirmed
-                    ? 'Unconfirmed'
-                    : markerStale
-                        ? 'Stale'
-                        : markerFailed
-                            ? 'Failed'
-                            : markerRunning
-                                ? 'Running'
-                                : 'Awaiting Orchestration administrator';
-    const badgeTone = blocked
-        ? 'danger'
-        : advisoryOnlyMode
-            ? 'neutral'
-            : adminReady
-                ? 'success'
-                : markerStale || markerFailed
-                    ? 'danger'
-                    : 'warning';
-    const adminScriptCardVisible = !advisoryOnlyMode
-        && showAdmin
-        && !userGateOpen
-        && !adminReady
-        && Boolean(script || onLoadScript);
-    const advisoryScriptCardVisible = showAdvisory
-        && hasActionableAdvisory
-        && !adminScriptCardVisible
-        && Boolean(script || onLoadScript);
+    const advisoryScriptAvailable = showAdmin || includeAdvisory;
+    const exportAction = script ? 'download' : (onLoadScript && advisoryScriptAvailable ? 'generate' : null);
+
+    // One automatic request per (plan, inclusion choice). The attempt record is a
+    // ref because the effect must see its own write immediately: StrictMode runs
+    // the effect twice before any state update flushes. The state copy exists so
+    // a key that was already asked for renders the Generate button instead of the
+    // spinner.
+    const generationKey = autoGenerateKey({ planHash: report?.planHash, includeAdvisory });
+    const attemptedKeysRef = useRef(new Set());
+    const [attemptedKeys, setAttemptedKeys] = useState(() => new Set());
+    const recordAttempt = useCallback((key) => {
+        if (attemptedKeysRef.current.has(key)) return;
+        const next = new Set(attemptedKeysRef.current);
+        next.add(key);
+        attemptedKeysRef.current = next;
+        setAttemptedKeys(next);
+    }, []);
+    // A script for the current key releases its attempt, so flipping the inclusion
+    // choice back to an earlier value fetches again instead of stranding the row
+    // on 'Generating script…'.
+    const releaseAttempt = useCallback((key) => {
+        if (!attemptedKeysRef.current.has(key)) return;
+        const next = new Set(attemptedKeysRef.current);
+        next.delete(key);
+        attemptedKeysRef.current = next;
+        setAttemptedKeys(next);
+    }, []);
+
+    // canExport never depends on generatingScript, so read the visibility
+    // decision from the same builder the export controls render from. A report
+    // whose controls cannot render (informational advisory checks, adminReady or
+    // an open user gate) must not request a script just to fail in a panel that
+    // says no administrator action is required.
+    const nextStepInput = {
+        blocked,
+        blockedHf: Boolean(blockedHf),
+        blockedHfReason,
+        blockedHfInLensNamespace,
+        blockedCount: blockedOperations.length,
+        hasBlockedLens,
+        hasHandoff,
+        adminReady,
+        markerUnconfirmed,
+        markerStale,
+        markerPartial,
+        markerFailed,
+        markerRunning,
+        hasToken: Boolean(hasToken),
+        userGateOpen,
+        executeAllowed,
+        hasScript: Boolean(script),
+        canLoadScript: Boolean(onLoadScript),
+        hasAdminOps: showAdmin,
+        hasAdvisoryOps: showAdvisory,
+        hasActionableAdvisory,
+        includeAdvisory,
+        adminDoneCount,
+        adminTotal: adminOperations.length,
+        userOperationCount: userOperations.length,
+        hfNamespace: blockedHfNamespace,
+        advisoryOnlyMode,
+        exportAction,
+        instructions,
+    };
+    const showExportControls = permissionNextStep({ ...nextStepInput, generatingScript: false }).canExport
+        && exportAction !== null;
+
+    const generateState = autoGenerateState({
+        exportAction,
+        autoGenerate,
+        error,
+        loadingScript,
+        busy,
+        attempted: attemptedKeys.has(generationKey),
+        canExport: showExportControls,
+    });
+
+    const loadScriptRef = useRef(onLoadScript);
+    // Kept current through an effect: refs must not be written during render.
+    useEffect(() => {
+        loadScriptRef.current = onLoadScript;
+    }, [onLoadScript]);
+    useEffect(() => {
+        if (!loadScriptRef.current) return;
+        if (!shouldAutoGenerate({ generateState, generationKey, attemptedKeys: attemptedKeysRef.current })) return;
+        // Recorded before the request so neither a click nor the StrictMode
+        // remount can start it twice, and a failure cannot loop; the panel offers
+        // the Generate button instead.
+        recordAttempt(generationKey);
+        loadScriptRef.current();
+    }, [generateState, generationKey, recordAttempt]);
+    useEffect(() => {
+        if (script) releaseAttempt(generationKey);
+    }, [script, generationKey, releaseAttempt]);
+
+    // Every control that asks for the script goes through here: the attempt is
+    // recorded before the request flips the row to 'running', so the effect above
+    // cannot fire a second request for the same click.
+    const requestScript = () => {
+        recordAttempt(generationKey);
+        onLoadScript?.();
+    };
+
+    const nextStep = permissionNextStep({
+        ...nextStepInput,
+        generatingScript: generateState === 'running',
+    });
 
     return (
         <Panel
             padding="sm"
-            tone="soft"
             data-permission-handoff=""
             className={cn(
                 'border-l-4 shadow-none',
@@ -396,198 +571,112 @@ export function PermissionHandoffPanel({
                         ? 'border-l-rose-500'
                         : userGateOpen
                             ? 'border-l-emerald-500'
-                            : 'border-l-amber-500',
+                            : 'border-l-orange-500',
             )}
-            title={(
-                <span className="flex items-center gap-2">
-                    <ShieldAlert
-                        size={15}
-                        className={cn(
-                            advisoryOnlyMode
-                                ? 'text-slate-500 dark:text-slate-400'
-                                : blocked
-                                    ? 'text-rose-600 dark:text-rose-400'
-                                    : userGateOpen
-                                        ? 'text-emerald-600 dark:text-emerald-400'
-                                        : 'text-amber-600 dark:text-amber-400',
-                        )}
-                        aria-hidden="true"
-                    />
-                    {title}
-                </span>
-            )}
-            actions={<Badge tone={badgeTone} size="xs">{badge}</Badge>}
         >
-            <div className="space-y-3" role="status" aria-live="polite">
-                {showAdmin && adminReady && blocked && (
-                    <p className="flex items-center gap-2 border-l-2 border-emerald-500 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
-                        <CheckCircle2 size={14} className="shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                        <span>
-                            Orchestration administrator operations verified ({adminOperations.length}/{adminOperations.length} done); {hasBlockedLens ? 'blocked access below still needs attention.' : 'user-owned secret access below still needs attention.'}
-                        </span>
+            <div className="space-y-4">
+                <section aria-label="Next step" className="flex flex-col gap-3">
+                    <p role="status" aria-live="polite" className="min-w-0 text-sm leading-relaxed text-theme-text [overflow-wrap:anywhere]">
+                        {nextStep.sentence}
                     </p>
-                )}
-
-                {blocked && blockedHf && (
-                    <div className="space-y-2 border-l-2 border-rose-500 bg-rose-500/10 px-3 py-2.5 text-xs leading-relaxed text-rose-800 dark:text-rose-200">
-                        <p>
-                            <span className="font-semibold">cache.hf-secret:</span> Lens writes this Secret with your edit identity.
-                            Your edit ServiceAccount needs <span className="font-mono">secrets</span> access in <span className="font-mono">{blockedHfNamespace}</span>.
-                            {blockedHfReason === 'admin_grant_missing' ? (
-                                <>
-                                    {' '}The administrator script that already ran did not grant this access. Regenerate and re-run
-                                    the latest Orchestration administrator script for this plan (it grants the
-                                    <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role), then click
-                                    <span className="font-semibold"> Re-check</span>.
-                                </>
-                            ) : blockedHfInLensNamespace ? (
-                                <>
-                                    {' '}This is the plan&apos;s Lens namespace, which the Orchestration administrator script creates.
-                                    Lens could not auto-detect your Kubernetes user or ServiceAccount, so the script creates the
-                                    <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role but cannot bind it to your identity.
-                                    Ask an Orchestration administrator to bind that Role to your ServiceAccount, then click
-                                    <span className="font-semibold"> Re-check</span>.
-                                </>
-                            ) : (
-                                <>
-                                    {' '}That namespace is outside the plan&apos;s Lens namespace, so the Orchestration administrator
-                                    script does not create it or grant access there. Ask an Orchestration administrator to grant
-                                    <span className="font-mono"> secrets</span> get/create/patch on the Secret in
-                                    <span className="font-mono"> {blockedHfNamespace}</span>, or move the Secret into the Lens namespace,
-                                    then click <span className="font-semibold">Re-check</span>.
-                                </>
+                    {warning && <p className="break-words text-sm text-orange-700 [overflow-wrap:anywhere]">{warning}</p>}
+                    {handoffWarnings.map((item, index) => (
+                        <p key={`${index}-${item}`} className="break-words text-sm text-orange-700 [overflow-wrap:anywhere]">{item}</p>
+                    ))}
+                    {(nextStep.showRecheck
+                        || showExportControls
+                        || (nextStep.secondary.includes('edit-namespace') && onEditSecretNamespace)
+                        || (busy && !loadingScript)) && (
+                        <div className="flex flex-wrap items-center gap-2">
+                            {showExportControls && exportAction === 'download' && (
+                                <Button variant={nextStep.emphasis === 'export' ? 'sky' : 'outline'} size="sm" className="min-w-[8.5rem]" onClick={downloadScript} disabled={busy}>
+                                    <Download size={13} aria-hidden="true" /> Download
+                                </Button>
                             )}
-                            {' '}The Secret value itself is never included in the script.
-                        </p>
-                        {!blockedHfInLensNamespace && onEditSecretNamespace && (
-                            <div>
+                            {showExportControls && generateState === 'running' && (
+                                <span className="flex items-center gap-1.5 text-xs text-theme-muted">
+                                    <Spinner size="xs" />Generating script…
+                                </span>
+                            )}
+                            {showExportControls && (generateState === 'manual' || generateState === 'retry') && (
+                                <Button
+                                    variant={nextStep.emphasis === 'export' ? 'sky' : 'outline'}
+                                    size="sm"
+                                    className="min-w-[8.5rem]"
+                                    onClick={requestScript}
+                                    isLoading={busy && Boolean(onLoadScript)}
+                                    disabled={!onLoadScript || busy}
+                                >
+                                    Generate script
+                                </Button>
+                            )}
+                            {showExportControls && nextStep.secondary.includes('copy') && (
+                                <Button variant="outline" size="sm" className="min-w-[8.5rem]" onClick={copyScript} disabled={busy}>
+                                    {copied
+                                        ? <Check size={13} className="text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                                        : <ClipboardCopy size={13} aria-hidden="true" />}
+                                    {copied ? 'Copied' : 'Copy'}
+                                </Button>
+                            )}
+                            {nextStep.secondary.includes('edit-namespace') && onEditSecretNamespace && (
                                 <Button variant="outline" size="sm" onClick={onEditSecretNamespace} disabled={busy}>
                                     Change secret namespace
                                 </Button>
-                            </div>
-                        )}
-                    </div>
-                )}
+                            )}
+                            {nextStep.showRecheck && (
+                                <Button
+                                    variant={nextStep.emphasis === 'recheck'
+                                        ? 'sky'
+                                        : (nextStep.emphasis === 'export' ? 'outline' : 'ghost')}
+                                    size="sm"
+                                    className="min-w-[8.5rem]"
+                                    onClick={onRecheck}
+                                    disabled={busy || !onRecheck || nextStep.primary === null}
+                                >
+                                    <RefreshCw size={13} aria-hidden="true" /> Re-check
+                                </Button>
+                            )}
+                            {busy && !loadingScript && (
+                                <span className="flex items-center gap-1.5 text-xs text-theme-muted">
+                                    <Spinner size="xs" />Working…
+                                </span>
+                            )}
+                        </div>
+                    )}
+                </section>
 
-                {!blocked && !advisoryOnlyMode && awaitingHf && (
-                    <div className="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
-                        <p>
-                            <span className="font-semibold">cache.hf-secret:</span> Lens writes this Secret with your edit identity
-                            after the Orchestration administrator script grants <span className="font-mono">secrets</span> access in
-                            <span className="font-mono"> {awaitingHfNamespace}</span> (the script creates the namespace and the
-                            <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role). The Secret value itself is never included
-                            in the script. Run the administrator script, then click <span className="font-semibold">Re-check</span>.
-                        </p>
-                    </div>
-                )}
-
-                {blocked && (!blockedHf || nonHfBlockedCount > 0) && (
-                    <p className="border-l-2 border-rose-500 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-800 dark:text-rose-200">
-                        {hasBlockedLens ? (
-                            <>
-                                Fix the blocked access ({blockedOperations.length} operation(s)) or adjust the plan, then click <span className="font-semibold">Re-check</span>. These operations cannot be run in the Orchestration administrator script.
-                            </>
-                        ) : (
-                            <>
-                                Fix the blocked user-owned access ({blockedOperations.length} operation(s)), then click <span className="font-semibold">Re-check</span>. Do not send secret operations to an Orchestration administrator.
-                            </>
-                        )}
-                    </p>
-                )}
-
-                {!advisoryOnlyMode && warning && (
-                    <p className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                        <span className="min-w-0 flex-1">{warning}</span>
-                    </p>
-                )}
-
-                {!advisoryOnlyMode && handoffWarnings.map((item, index) => (
-                    <p
-                        key={`${index}-${item}`}
-                        className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
-                    >
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                        <span className="min-w-0 flex-1">{item}</span>
-                    </p>
-                ))}
-
-                {showAdmin && !userGateOpen && markerUnconfirmed && (
-                    <p className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                        <span className="min-w-0 flex-1">
-                            Orchestration administrator completion cannot be confirmed yet because your edit identity cannot read
-                            ConfigMap <span className="font-mono">{marker.name || 'lens-admin-handoff'}</span> in namespace
-                            <span className="font-mono"> {marker.namespace || 'default'}</span>. The generated Orchestration
-                            administrator script creates the marker and grants your identity
-                            <span className="font-mono"> get</span> on exactly that ConfigMap (Role
-                            <span className="font-mono"> {markerRole}</span>). Run the latest script for this plan, then
-                            click <span className="font-semibold">Re-check</span>. If the plan changed, regenerate the script first:
-                            the marker name and its grant change with the plan hash.
-                        </span>
-                    </p>
-                )}
-
-                {showAdmin && !userGateOpen && markerStale && (
-                    <p className="flex items-start gap-2 border-l-2 border-rose-500 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-800 dark:text-rose-200">
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                        <span className="min-w-0 flex-1">
-                            The completion marker belongs to an older plan. Send the updated Orchestration administrator script below, then click <span className="font-semibold">Re-check</span>.
-                        </span>
-                    </p>
-                )}
-
-                {showAdmin && !userGateOpen && markerPartial && (
-                    <p className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                        <span className="min-w-0 flex-1">
-                            Orchestration administrator handoff is partial ({adminDoneCount}/{adminOperations.length} done). Re-run the Orchestration administrator script for the remaining operation(s), then click <span className="font-semibold">Re-check</span>.
-                        </span>
-                    </p>
-                )}
-
-                {showAdmin && !userGateOpen && markerFailed && (
-                    <p className="flex items-start gap-2 border-l-2 border-rose-500 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-800 dark:text-rose-200">
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                        <span className="min-w-0 flex-1">
-                            The Orchestration administrator script stopped before completing. Review the failed operation below, rerun the script, then click <span className="font-semibold">Re-check</span>.
-                        </span>
-                    </p>
-                )}
-
-                {showAdmin && !userGateOpen && markerRunning && (
-                    <p className="flex items-start gap-2 border-l-2 border-sky-500 bg-sky-500/10 px-3 py-2 text-xs leading-relaxed text-sky-800 dark:text-sky-200">
-                        <Spinner size="xs" className="mt-0.5 shrink-0" />
-                        <span className="min-w-0 flex-1">
-                            The Orchestration administrator script is still running ({adminDoneCount}/{adminOperations.length} done). Click <span className="font-semibold">Re-check</span> when it finishes.
-                        </span>
-                    </p>
-                )}
+                <FormError message={error || localError} />
 
                 {showAdvisory && (
-                    <section
-                        className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2.5"
-                        aria-labelledby="handoff-advisory-heading"
-                    >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                            <h3 id="handoff-advisory-heading" className="text-xs font-semibold text-theme-text">
+                    <section aria-labelledby={advisoryOnlyMode ? undefined : 'handoff-advisory-heading'}>
+                        {!advisoryOnlyMode && (
+                            <h4 id="handoff-advisory-heading" className="mb-2 flex flex-wrap items-center gap-2 text-[13px] font-semibold text-theme-text">
                                 Optional prerequisite upgrades
-                            </h3>
-                            <Badge tone="neutral" size="xs">Optional</Badge>
-                        </div>
-                        <p className="max-w-[68ch] text-xs leading-relaxed text-theme-muted">
-                            {advisoryOnlyMode
-                                ? 'Some installed prerequisites could not be version-verified with your kubeconfig. Verifying or upgrading them is optional; you can continue and execute the plan without them.'
-                                : showAdmin
-                                    ? 'Some installed prerequisites could not be version-verified with your kubeconfig. These optional upgrades do not block execution; the same Orchestration administrator script below also covers them.'
-                                    : 'Some installed prerequisites could not be version-verified with your kubeconfig. These optional upgrades do not block execution.'}
-                        </p>
+                            </h4>
+                        )}
+                        {hasActionableAdvisory && (
+                            <div className="mb-2 flex min-w-0 flex-col gap-1">
+                                <Checkbox
+                                    id="handoff-advisory-include"
+                                    className="accent-[var(--brand-accent)] focus-visible:ring-[var(--brand-accent)]/40"
+                                    checked={includeAdvisory}
+                                    onChange={(event) => onIncludeAdvisoryChange?.(event.target.checked)}
+                                    disabled={busy || !onIncludeAdvisoryChange}
+                                    label="Include these upgrades in the administrator script"
+                                    aria-describedby="handoff-advisory-include-note"
+                                    data-advisory-inclusion={includeAdvisory ? 'included' : 'excluded'}
+                                />
+                                <p id="handoff-advisory-include-note" className="pl-6 text-xs leading-relaxed text-theme-muted">
+                                    Skipping these upgrades does not block execution.
+                                </p>
+                            </div>
+                        )}
                         {!hasActionableAdvisory && (
-                            <p className="max-w-[68ch] text-[11px] leading-relaxed text-theme-muted">
+                            <p className="mb-2 text-xs text-theme-muted">
                                 No administrator action is required for these checks; they are informational only.
                             </p>
                         )}
-                        <ul className="space-y-1">
+                        <ul className="space-y-2">
                             {advisoryOperations.map((entry, index) => {
                                 const id = operationId(entry);
                                 const actionable = advisoryOperationActionable(entry);
@@ -603,184 +692,94 @@ export function PermissionHandoffPanel({
                                             ...(Array.isArray(entry?.missing) ? entry.missing : []),
                                             ...rulesFor(id),
                                         ]}
-                                    >
-                                        <p className="text-[11px] leading-relaxed text-theme-muted">
-                                            {actionable
-                                                ? 'Version could not be verified. Running the administrator script upgrades this prerequisite; skipping it does not block execution.'
-                                                : 'Version could not be verified and no administrator action can upgrade it. This is informational only; you can continue.'}
-                                        </p>
-                                    </OperationRow>
+                                    />
                                 );
                             })}
                         </ul>
                     </section>
                 )}
 
-                {adminScriptCardVisible && (
-                    <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2.5">
-                        <p className="text-xs font-semibold text-theme-text">Orchestration administrator script</p>
-                        <p className="max-w-[68ch] text-xs leading-relaxed text-theme-muted">
-                            {instructions || 'Send this idempotent script to an Orchestration administrator to run once, then click Re-check (contains no kubeconfig or user secret).'}
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                            {script ? (
-                                <>
-                                    <Button variant="outline" size="sm" onClick={downloadScript} disabled={busy}>
-                                        <Download size={13} aria-hidden="true" /> Download
-                                    </Button>
-                                    <Button variant="outline" size="sm" onClick={copyScript} disabled={busy}>
-                                        {copied
-                                            ? <Check size={13} className="text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                                            : <ClipboardCopy size={13} aria-hidden="true" />}
-                                        {copied ? 'Copied' : 'Copy'}
-                                    </Button>
-                                </>
-                            ) : (
-                                <Button variant="outline" size="sm" onClick={() => onLoadScript?.()} isLoading={busy && Boolean(onLoadScript)} disabled={!onLoadScript || busy}>
-                                    <Download size={13} aria-hidden="true" /> Generate script
-                                </Button>
-                            )}
-                        </div>
-                        {script && <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>}
-                    </div>
-                )}
-
-                {advisoryScriptCardVisible && (
-                    <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2.5">
-                        <p className="text-xs font-semibold text-theme-text">Optional prerequisite upgrade script</p>
-                        <p className="max-w-[68ch] text-xs leading-relaxed text-theme-muted">
-                            {instructions || 'Send this optional idempotent script to an Orchestration administrator to upgrade unverified prerequisites, or skip it and continue. It contains no kubeconfig or user secret.'}
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                            {script ? (
-                                <>
-                                    <Button variant="outline" size="sm" onClick={downloadScript} disabled={busy}>
-                                        <Download size={13} aria-hidden="true" /> Download
-                                    </Button>
-                                    <Button variant="outline" size="sm" onClick={copyScript} disabled={busy}>
-                                        {copied
-                                            ? <Check size={13} className="text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                                            : <ClipboardCopy size={13} aria-hidden="true" />}
-                                        {copied ? 'Copied' : 'Copy'}
-                                    </Button>
-                                </>
-                            ) : (
-                                <Button variant="outline" size="sm" onClick={() => onLoadScript?.()} isLoading={busy && Boolean(onLoadScript)} disabled={!onLoadScript || busy}>
-                                    <Download size={13} aria-hidden="true" /> Generate script
-                                </Button>
-                            )}
-                        </div>
-                        {script && <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>}
-                    </div>
-                )}
-
-                {!advisoryOnlyMode && showAdmin && !userGateOpen && !adminReady && !markerUnconfirmed && !markerStale && !markerPartial && !(script || onLoadScript) && (
-                    <p className="max-w-[68ch] text-xs leading-relaxed text-theme-muted">
-                        Ask an Orchestration administrator to run the Orchestration administrator script, then click Re-check to verify completion.
-                    </p>
-                )}
-
-                {showAdmin && adminReady && !hasToken && (
-                    <p className="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
-                        Orchestration administrator marker verified. Click <span className="font-semibold">Re-check</span> to acquire the execution token before running user operations.
-                    </p>
-                )}
-
-                {userGateOpen && !blocked && (
-                    <p className="flex items-center gap-2 border-l-2 border-emerald-500 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
-                        <CheckCircle2 size={14} className="shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                        <span>
-                            Orchestration administrator marker verified ({adminOperations.length}/{adminOperations.length} done) and execution token ready.
-                            {executeAllowed && (
-                                <> Click <span className="font-semibold">Execute</span> below to continue.</>
-                            )}
-                        </span>
-                    </p>
-                )}
-
-                {noOperations && (
-                    <p className="text-xs text-theme-muted">No operations required.</p>
-                )}
-
                 {showMonitoringEndpoints && (
-                    <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/40 px-3 py-2.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                            <p className="text-xs font-semibold text-theme-text">Monitoring endpoints</p>
-                            <Badge tone={monitoringBadge.tone} size="xs">{monitoringBadge.label}</Badge>
-                        </div>
-                        <dl className="grid gap-1 text-[11px] sm:grid-cols-[6rem_1fr]">
-                            <dt className="text-theme-muted">Prometheus</dt>
-                            <dd className="break-all font-mono text-theme-text">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-theme-border pt-3 text-xs text-theme-muted">
+                        <span className="font-medium text-theme-text">Monitoring endpoints</span>
+                        <Badge
+                            tone={monitoringBadge.tone}
+                            size="xs"
+                            className={monitoringBadge.tone === 'warning' ? WARNING_BADGE_CLASS : undefined}
+                        >
+                            {monitoringBadge.label}
+                        </Badge>
+                        <span>
+                            Prometheus{' '}
+                            <span className="break-all font-mono text-theme-text">
                                 {monitoringPrometheusUrl
                                     || (monitoringPrometheusNodePort
                                         ? `NodePort ${monitoringPrometheusNodePort}`
                                         : monitoringPrometheusServiceLabel || 'Not reported')}
-                            </dd>
-                            <dt className="text-theme-muted">Grafana</dt>
-                            <dd className="break-all font-mono text-theme-text">
+                            </span>
+                        </span>
+                        <span>
+                            Grafana{' '}
+                            <span className="break-all font-mono text-theme-text">
                                 {monitoringGrafanaUrl
                                     || (monitoringGrafanaNodePort
                                         ? `NodePort ${monitoringGrafanaNodePort}`
                                         : monitoringGrafanaServiceLabel || 'Not reported')}
-                            </dd>
-                            {monitoringHost && (
-                                <>
-                                    <dt className="text-theme-muted">Host</dt>
-                                    <dd className="break-all font-mono text-theme-text">{monitoringHost}</dd>
-                                </>
-                            )}
-                        </dl>
+                            </span>
+                        </span>
+                        {monitoringHost && (
+                            <span>
+                                Host{' '}
+                                <span className="break-all font-mono text-theme-text">{monitoringHost}</span>
+                            </span>
+                        )}
                     </div>
-                )}
-
-                <div className="flex flex-wrap gap-2 border-t border-theme-border pt-3">
-                    <Button
-                        variant={blocked || (showAdmin && !userGateOpen) ? 'sky' : 'ghost'}
-                        size="sm"
-                        onClick={onRecheck}
-                        disabled={busy || !onRecheck}
-                    >
-                        <RefreshCw size={13} aria-hidden="true" /> Re-check
-                    </Button>
-                </div>
-
-                <FormError message={error || localError} />
-
-                {busy && (
-                    <p className="flex items-center gap-2 text-[11px] text-theme-muted">
-                        <Spinner size="xs" /> Working…
-                    </p>
                 )}
 
                 {hasDetailOperations && (
                     <details
-                        className="group/details border-t border-theme-border pt-3"
+                        className="group/details border-t border-theme-border pt-4"
                         open={detailsOpen}
                         onToggle={handleDetailsToggle}
                     >
-                        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 [&::-webkit-details-marker]:hidden">
-                            <span className="flex items-center gap-1.5">
-                                <ChevronRight
-                                    size={13}
-                                    aria-hidden="true"
-                                    className="shrink-0 transition-transform motion-reduce:transition-none group-open/details:rotate-90"
-                                />
-                                View operation details
-                            </span>
-                            <span className="font-mono text-[11px]">{detailSummaryLabel}</span>
+                        <summary className="flex cursor-pointer list-none items-center gap-2 py-1 text-xs font-semibold text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 [&::-webkit-details-marker]:hidden">
+                            View operation details
+                            <ChevronRight
+                                size={13}
+                                aria-hidden="true"
+                                className="shrink-0 transition-transform motion-reduce:transition-none group-open/details:rotate-90"
+                            />
                         </summary>
+
+                        {detailSummaryRows.length > 0 && (
+                            <ul className="mt-2 grid grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))] gap-2 text-xs text-theme-muted">
+                                {detailSummaryRows.map((row) => (
+                                    <li
+                                        key={row.key}
+                                        data-summary-row={row.key}
+                                        className="flex min-w-0 items-start gap-2 rounded-lg border border-theme-border bg-theme-bg/60 px-3 py-2"
+                                    >
+                                        <SummaryStateIcon tone={row.tone} />
+                                        <span className="min-w-0 flex-1">
+                                            {row.label}: <span className="font-medium tabular-nums text-theme-text">{row.value}</span>
+                                            {row.srLabel && <>{' '}<span className="sr-only">{row.srLabel}</span></>}
+                                        </span>
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
 
                         <div className="mt-3 space-y-4">
                             {showAdmin && (
                                 <section className="space-y-3" aria-labelledby="handoff-admin-heading">
-                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                                        <h3 id="handoff-admin-heading" className="text-xs font-semibold text-theme-text">Orchestration administrator operations</h3>
+                                    <div className="mt-1 mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                                        <h4 id="handoff-admin-heading" className="text-[13px] font-semibold text-theme-text">Orchestration administrator steps</h4>
                                         <span className={cn(
                                             'text-[11px] font-medium',
                                             adminReady
                                                 ? 'text-emerald-700 dark:text-emerald-300'
                                                 : markerUnconfirmed
-                                                    ? 'text-amber-700 dark:text-amber-300'
+                                                    ? 'text-orange-700 dark:text-amber-300'
                                                     : 'text-rose-700 dark:text-rose-300',
                                         )}>
                                             {adminReady
@@ -795,7 +794,7 @@ export function PermissionHandoffPanel({
                                         </span>
                                     </div>
 
-                                    <p className="text-[11px] leading-relaxed text-theme-muted">
+                                    <p className="text-xs leading-relaxed text-theme-muted">
                                         The script checks each component first and installs only what is missing; existing
                                         installations are reused.
                                     </p>
@@ -840,7 +839,7 @@ export function PermissionHandoffPanel({
                                                         ...rulesFor(id),
                                                     ]}
                                                 >
-                                                    <p className="text-[11px] leading-relaxed text-theme-muted">
+                                                    <p className="text-xs leading-relaxed text-theme-muted">
                                                         {rowUnconfirmed
                                                             ? `Completion cannot be confirmed yet because your edit identity cannot read the marker ConfigMap in ${marker.namespace || 'default'}. Run the latest administrator script (it grants that exact ConfigMap), then Re-check.`
                                                             : stepFailed
@@ -858,15 +857,15 @@ export function PermissionHandoffPanel({
 
                             {(userOperations.length > 0 || blockedOperations.length > 0) && (
                                 <section className="space-y-3" aria-labelledby="handoff-user-heading">
-                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                                        <h3 id="handoff-user-heading" className="text-xs font-semibold text-theme-text">Your operations</h3>
+                                    <div className="mt-1 mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                                        <h4 id="handoff-user-heading" className="text-[13px] font-semibold text-theme-text">Your operations</h4>
                                         <span className={cn(
                                             'text-[11px] font-medium',
                                             blocked
                                                 ? 'text-rose-700 dark:text-rose-300'
                                                 : userGateOpen || !showAdmin
                                                     ? 'text-emerald-700 dark:text-emerald-300'
-                                                    : 'text-amber-700 dark:text-amber-300',
+                                                    : 'text-orange-700 dark:text-amber-300',
                                         )}>
                                             {blocked
                                                 ? 'Blocked'
@@ -877,17 +876,6 @@ export function PermissionHandoffPanel({
                                                         : 'Waiting for Orchestration administrator'}
                                         </span>
                                     </div>
-
-                                    {showAdmin && !userGateOpen && (
-                                        <p className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
-                                            <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-                                            <span className="min-w-0 flex-1">
-                                                {adminReady
-                                                    ? 'Orchestration administrator marker verified. Click Re-check to acquire the execution token before running your operations.'
-                                                    : 'Wait for the Orchestration administrator marker, then click Re-check. Your operations stay disabled until the Orchestration administrator handoff is verified and a token is available.'}
-                                            </span>
-                                        </p>
-                                    )}
 
                                     <ul className="space-y-1">
                                         {blockedOperations.map((entry, index) => {
@@ -901,7 +889,7 @@ export function PermissionHandoffPanel({
                                                     ariaLabel="Blocked"
                                                     rules={rulesFor(id)}
                                                 >
-                                                    <p className="text-[11px] leading-relaxed text-theme-muted">
+                                                    <p className="text-xs leading-relaxed text-theme-muted">
                                                         {entry?.executor === 'lens'
                                                             ? 'Lens runs this operation with your kubeconfig during Complete. Grant the required access (or adjust the plan), then re-check. It cannot be run in the Orchestration administrator script.'
                                                             : 'Fix this user-owned access, then re-check. Do not send it to an Orchestration administrator.'}
@@ -921,7 +909,7 @@ export function PermissionHandoffPanel({
                                                     ariaLabel="Waiting for administrator"
                                                     rules={rulesFor(id)}
                                                 >
-                                                    <p className="text-[11px] leading-relaxed text-theme-muted">
+                                                    <p className="text-xs leading-relaxed text-theme-muted">
                                                         {adminReady
                                                             ? 'The administrator marker is verified. Click Re-check so Lens can confirm this grant before running the operation.'
                                                             : 'Lens runs this with your edit identity after the Orchestration administrator script grants access. Run the script, then click Re-check.'}
@@ -940,7 +928,7 @@ export function PermissionHandoffPanel({
                                                     ariaLabel="Ready"
                                                     rules={rulesFor(id)}
                                                 >
-                                                    <p className="text-[11px] leading-relaxed text-theme-muted">
+                                                    <p className="text-xs leading-relaxed text-theme-muted">
                                                         Your edit identity can run this operation.
                                                     </p>
                                                 </OperationRow>
@@ -953,6 +941,7 @@ export function PermissionHandoffPanel({
                     </details>
                 )}
             </div>
+
         </Panel>
     );
 }
@@ -1025,7 +1014,7 @@ export function CleanupHandoffPanel({
             data-permission-handoff=""
             className={cn(
                 'border-l-4 shadow-none',
-                isDanger ? 'border-l-rose-500' : 'border-l-amber-500',
+                isDanger ? 'border-l-rose-500' : 'border-l-orange-500',
             )}
             title={(
                 <span className="flex items-center gap-2">
@@ -1034,14 +1023,22 @@ export function CleanupHandoffPanel({
                         className={cn(
                             isDanger
                                 ? 'text-rose-600 dark:text-rose-400'
-                                : 'text-amber-600 dark:text-amber-400',
+                                : 'text-orange-600 dark:text-amber-400',
                         )}
                         aria-hidden="true"
                     />
                     {unreachable ? 'Cluster unreachable during cleanup' : 'Orchestration administrator cleanup required'}
                 </span>
             )}
-            actions={<Badge tone={statusMeta.tone} size="xs">{statusMeta.badge}</Badge>}
+            actions={(
+                <Badge
+                    tone={statusMeta.tone}
+                    size="xs"
+                    className={statusMeta.tone === 'warning' ? WARNING_BADGE_CLASS : undefined}
+                >
+                    {statusMeta.badge}
+                </Badge>
+            )}
         >
             <div className="space-y-3" role="status" aria-live="polite">
                 {unreachable ? (
@@ -1049,7 +1046,7 @@ export function CleanupHandoffPanel({
                         {handoff?.detail || 'Lens could not reach the cluster to finish cleanup.'} Run the offline script below when cluster access is available, or confirm below to delete only the Lens registration record.
                     </p>
                 ) : markerStatus === 'unconfirmed' ? (
-                    <p className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
+                    <p className="flex items-start gap-2 border-l-2 border-orange-500 bg-orange-500/10 px-3 py-2 text-xs leading-relaxed text-orange-800 dark:text-amber-200">
                         <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
                         <span className="min-w-0 flex-1">
                             {marker.namespace ? (
@@ -1071,14 +1068,14 @@ export function CleanupHandoffPanel({
                         </span>
                     </p>
                 ) : markerStatus === 'partial' ? (
-                    <p className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
+                    <p className="flex items-start gap-2 border-l-2 border-orange-500 bg-orange-500/10 px-3 py-2 text-xs leading-relaxed text-orange-800 dark:text-amber-200">
                         <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
                         <span className="min-w-0 flex-1">
                             Orchestration administrator cleanup is partial. Re-run the cleanup script below for the remaining resource(s), then click <span className="font-semibold">Re-check &amp; Delete</span>.
                         </span>
                     </p>
                 ) : markerStatus === 'still_present' ? (
-                    <p className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
+                    <p className="flex items-start gap-2 border-l-2 border-orange-500 bg-orange-500/10 px-3 py-2 text-xs leading-relaxed text-orange-800 dark:text-amber-200">
                         <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
                         <span className="min-w-0 flex-1">
                             Target cluster resources are still present. Ask an Orchestration administrator to run the cleanup script below, then click <span className="font-semibold">Re-check &amp; Delete</span>.
@@ -1093,7 +1090,7 @@ export function CleanupHandoffPanel({
                 {warnings.map((item, index) => (
                     <p
                         key={`${index}-${item}`}
-                        className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+                        className="flex items-start gap-2 border-l-2 border-orange-500 bg-orange-500/10 px-3 py-2 text-xs text-orange-800 dark:text-amber-200"
                     >
                         <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
                         <span className="min-w-0 flex-1">{item}</span>

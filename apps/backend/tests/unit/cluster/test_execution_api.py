@@ -1107,6 +1107,50 @@ def test_execute_maps_permission_401_and_wait_failures(monkeypatch):
         assert wait_response.json()["code"] == "operation_wait_failed"
 
 
+def test_execute_permission_denied_survives_a_failing_fresh_replan(monkeypatch):
+    """The 403 body still renders when the fresh replan raises.
+
+    The replan after a denied operation is best effort. Its fallback branch used
+    to leave ``fresh_statuses`` unbound, turning the intended permission error
+    into an ``UnboundLocalError`` 500.
+    """
+    cluster = _cluster("execute-denied-fresh-replan")
+
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        state = _stored_state(cluster.id)
+        report = _operation_report(state, user_ids=("gateway.manifests",))
+        calls = {"count": 0}
+
+        async def barely_works(_cluster, _state, **_kwargs):
+            calls["count"] += 1
+            if calls["count"] > 1:
+                raise RuntimeError("fresh evaluation unavailable")
+            operations = cluster_router.build_operations(
+                _state.plan,
+                cluster_id=_cluster.id,
+                storage_volume=cluster_router._plan_storage_volume(_state.plan, _cluster.id),
+            )
+            return operations, report
+
+        monkeypatch.setattr(cluster_router, "_evaluate_plan_operations", barely_works)
+
+        async def forbidden(*_args, **_kwargs):
+            raise execution.OperationPermissionError("gateway.manifests")
+
+        monkeypatch.setattr(execution, "execute_user_operation", forbidden)
+        denied = client.post(
+            f"/api/cluster/clusters/{cluster.id}/operations/gateway.manifests/execute",
+            headers=_headers(stored["planHash"]),
+        )
+
+    assert calls["count"] == 2, "the denied path must replan exactly once"
+    assert denied.status_code == 403, denied.text
+    body = denied.json()
+    assert body["code"] == "kubernetes_permission_denied"
+    assert "gateway.manifests" in body["adminOperations"]
+
+
 def test_complete_lens_failure_keeps_token_and_does_not_finalize(monkeypatch):
     cluster = _cluster("complete-lens-failure-cluster")
 
@@ -7619,12 +7663,14 @@ def test_execute_namespace_operation_satisfied_by_detection_replays(monkeypatch)
 
         async def fake_eval(_cluster, _state, **_kwargs):
             # The namespace exists, so the evaluator drops the satisfied op from
-            # the report; the catalog still builds it.
+            # the report; the catalog still builds it. The fifth element is the
+            # administrator record states the caller reuses; no record exists here.
             return (
                 list(operations),
                 list(operations),
                 report,
                 {"namespace:lens-system-test": {"state": "skipped-existing"}},
+                {},
             )
 
         monkeypatch.setattr(cluster_router, "_plan_evaluation", fake_eval)

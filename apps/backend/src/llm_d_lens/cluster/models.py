@@ -318,6 +318,16 @@ class AdminHandoffStatusResponse(StrictModel):
     monitoring: dict[str, Any] | None = None
 
 
+class PermissionRemediationRequest(StrictModel):
+    """``POST /clusters/{id}/permission-remediation`` payload.
+
+    Optional prerequisite upgrades are opt-out: a missing body keeps the
+    historic script that also upgrades advisory operations.
+    """
+
+    include_advisory: bool = Field(default=True, alias="includeAdvisory")
+
+
 class RemediationResponse(StrictModel):
     """The generated Orchestration administrator operation script and handoff metadata."""
 
@@ -328,6 +338,7 @@ class RemediationResponse(StrictModel):
     admin_operations: list[str] = Field(alias="adminOperations")
     marker: dict[str, str]
     warnings: list[str] = Field(default_factory=list)
+    advisory_included: bool = Field(default=True, alias="advisoryIncluded")
 
 
 class ExecutionCancelRequest(StrictModel):

@@ -1044,7 +1044,9 @@ existing draft recomputes without blocking.
     prerequisite), the route returns the optional prerequisite upgrade script
     with status `200` instead of `409 admin_operations_not_required`; the script
     header separates `# adminOperations:` and `# advisoryOperations:`, and the
-    response `adminOperations` list includes the advisory ids. Non-actionable
+    response `adminOperations` list includes the advisory ids. The optional body
+    `{includeAdvisory}` (default `true`) decides whether advisory operations enter
+    the script; the response adds `advisoryIncluded`. Non-actionable
     advisory entries alone still return `409 admin_operations_not_required`.
     The admin script with administrator credentials checks the versioned
     prerequisites (LWS controller Deployment label → Helm `appVersion` in the

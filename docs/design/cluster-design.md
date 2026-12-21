@@ -1520,10 +1520,16 @@ proof. A record or marker may prove only `record_component_allowed` keys
 Gateway manifests/authz, IPP, storage, Secrets, cache Jobs and similar stay out.
 
 The wizard runs inspection after Basic Info. Later reused steps become compact
-**Reused from <namespace>** cards with a **Change** action; Stack rows read
-**Reused (verified by administrator on …)** or **Reused (earlier admin handoff
-on …)**. An adopted-storage card asks for hostPath/NFS only when the retained
-PV's source is unreadable, and records whether the operator supplied it.
+**Reused from <namespace>** cards with a **Clear reuse defaults** action; Stack
+rows read **Reused (verified by administrator on …)** or **Reused (earlier admin
+handoff on …)**. Clearing keeps the inspection facts — the namespaces exist, so
+the namespace modes stay `existing` — but stops adopting the namespace's
+contents. The opt-out is recorded in browser storage under
+`lens.createCluster.reuseOptOut`, keyed by cluster plus Lens and Gateway
+namespace; the cleared plan is saved immediately, and the banner is replaced by
+a cleared notice listing the affected field groups plus **Use reuse again**. An
+adopted-storage card asks for hostPath/NFS only when the retained PV's source is
+unreadable, and records whether the operator supplied it.
 
 `storage.adoptExisting` reuses a named PVC/PV by reference. Static
 `local-disk`/`nfs` Model Cache volumes mount inline Pod volumes directly at

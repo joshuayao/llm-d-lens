@@ -5,7 +5,7 @@ import { usePolling } from '../../../shared/lib/usePolling';
 import { useResourceList } from '../../../shared/lib/useResourceList';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, AlertCircle, AlertTriangle, Boxes, ChevronDown, ChevronUp, Cpu, Gpu, HardDrive, MemoryStick, MoreVertical, Network, Pencil, Plus, Rocket, Server, Trash2, Webcam } from 'lucide-react';
+import { Activity, AlertCircle, AlertTriangle, Boxes, ChevronDown, ChevronRight, ChevronUp, Cpu, Gpu, HardDrive, MemoryStick, MoreVertical, Network, Pencil, Plus, Rocket, Server, Trash2, Webcam } from 'lucide-react';
 import { Badge, Button, Checkbox, EmptyState, Input, Label, Modal, Panel, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from '../../../shared/ui';
 import { HelpTooltip } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
@@ -237,6 +237,267 @@ function ClusterMetricCard({
                     )}
                 </div>
             )}
+        </div>
+    );
+}
+
+/** One independent cleanup option: checkbox, a one-line scope, and detail behind help. */
+function DeleteOptionRow({ checked, onChange, disabled, label, status, help }) {
+    return (
+        <div className="flex items-start gap-3 px-3 py-2.5 transition-colors last:rounded-b-[7px] hover:bg-theme-bg/60">
+            <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-3">
+                <Checkbox checked={checked} onChange={onChange} disabled={disabled} className="mt-0.5" />
+                <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium text-theme-text">{label}</span>
+                    <span className="mt-0.5 block text-xs leading-relaxed text-theme-muted">{status}</span>
+                </span>
+            </label>
+            {help && (
+                <HelpTooltip label={`${label} help`} iconSize={13} align="end" className="mt-0.5 shrink-0">
+                    {help}
+                </HelpTooltip>
+            )}
+        </div>
+    );
+}
+
+export function ClusterDeleteDialogBody({
+    clusterName,
+    deleteOptions,
+    onToggleOption,
+    deleting,
+    deletePreview,
+    deletePreviewLoading,
+    deletePreviewError,
+    deleteError,
+    deleteLensNamespaceName,
+    deleteGatewayNamespaceName,
+    showDeleteGatewayNamespace,
+}) {
+    const deployments = deletePreview?.deployments || [];
+    const deploymentNamespaceCount = deletePreview?.deploymentNamespaces?.length || 0;
+    const operations = deletePreview?.operations || [];
+    const keptEntries = [...(deletePreview?.notDeleted || []), ...(deletePreview?.crdsNotDeleted || [])];
+    const modelServices = deletePreview?.modelServices || [];
+    const warnings = deletePreview?.warnings || [];
+    const optionKeys = showDeleteGatewayNamespace
+        ? ['cleanDeployments', 'deleteLensNamespace', 'deleteGatewayNamespace', 'deleteCrds']
+        : ['cleanDeployments', 'deleteLensNamespace', 'deleteCrds'];
+    const selectedCount = optionKeys.filter((key) => deleteOptions[key]).length;
+    const lensNamespaceKept = Boolean(deleteOptions.deleteLensNamespace) && deletionKeepsLensNamespace(deletePreview);
+    const gatewayNamespaceKept = Boolean(deleteOptions.deleteGatewayNamespace) && deletionKeepsGatewayNamespace(deletePreview);
+    const lensNamespaceLabel = deleteLensNamespaceName || 'the Lens namespace';
+    const gatewayNamespaceLabel = deleteGatewayNamespaceName || 'the Gateway namespace';
+    const crdCount = deletePreview?.crds?.length || 0;
+    const previewSummary = deletePreviewLoading
+        ? 'Loading preview…'
+        : `${operations.length} to delete · ${keptEntries.length} kept`;
+    const riskWarningLabel = `${warnings.length} risk warning${warnings.length === 1 ? '' : 's'}`;
+    const hasPreviewDetail = deployments.length > 0
+        || operations.length > 0
+        || keptEntries.length > 0
+        || modelServices.length > 0;
+
+    return (
+        <div className="space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
+                <p className="min-w-[13rem] flex-1 text-sm leading-relaxed text-theme-muted">
+                    Delete <span className="font-semibold text-theme-text">{clusterName}</span>? Its kubeconfig and
+                    metadata are removed permanently. Kubernetes resources below are deleted only where you select them.
+                </p>
+                {warnings.length > 0 && (
+                    <HelpTooltip
+                        label={riskWarningLabel}
+                        align="end"
+                        className="shrink-0"
+                        trigger={(
+                            <button
+                                type="button"
+                                aria-label={riskWarningLabel}
+                                className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-semibold leading-4 text-amber-800 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/60 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200 dark:hover:bg-amber-500/20"
+                            >
+                                <AlertTriangle size={12} aria-hidden="true" />
+                                {riskWarningLabel}
+                            </button>
+                        )}
+                    >
+                        <span className="block space-y-1.5">
+                            {warnings.map((warning) => (
+                                <span key={warning.code} className="block border-l-2 border-amber-400/70 pl-2">
+                                    {warning.message}
+                                </span>
+                            ))}
+                        </span>
+                    </HelpTooltip>
+                )}
+            </div>
+
+            <fieldset className="min-w-0 rounded-lg border border-theme-border">
+                <legend className="sr-only">Kubernetes cleanup</legend>
+                <div className="flex items-center justify-between gap-2 rounded-t-[7px] border-b border-theme-border bg-theme-bg/60 px-3 py-2">
+                    <span className="text-xs font-semibold text-theme-text">Kubernetes cleanup</span>
+                    <span className="shrink-0 font-mono text-[11px] text-theme-muted">
+                        {selectedCount === 0 ? 'none selected' : `${selectedCount} of ${optionKeys.length} selected`}
+                    </span>
+                </div>
+                <div className="divide-y divide-theme-border">
+                    <DeleteOptionRow
+                        checked={deleteOptions.cleanDeployments}
+                        onChange={() => onToggleOption('cleanDeployments')}
+                        disabled={deleting}
+                        label="Clean deployment resources"
+                        status={deployments.length
+                            ? `${deployments.length} deployment${deployments.length === 1 ? '' : 's'} in ${deploymentNamespaceCount} pool namespace${deploymentNamespaceCount === 1 ? '' : 's'}; the namespaces stay.`
+                            : 'No deployments on this cluster.'}
+                        help="Deletes the deployments and their model-service wiring. Pool namespaces, RBAC and claim markers are kept."
+                    />
+                    <DeleteOptionRow
+                        checked={deleteOptions.deleteLensNamespace}
+                        onChange={() => onToggleOption('deleteLensNamespace')}
+                        disabled={deleting}
+                        label="Delete the Lens namespace"
+                        status={lensNamespaceKept ? (
+                            <>
+                                <span className="font-mono text-theme-text">{lensNamespaceLabel}</span>
+                                {' '}will be kept; Lens-owned resources inside are removed.
+                            </>
+                        ) : (
+                            <>
+                                Deletes every Lens component in{' '}
+                                <span className="font-mono text-theme-text">{lensNamespaceLabel}</span>.
+                            </>
+                        )}
+                        help={showDeleteGatewayNamespace ? (
+                            <>
+                                Lens removes only components it can prove it installed, so pre-existing components
+                                in other namespaces are untouched. Resources in{' '}
+                                <span className="font-mono">{gatewayNamespaceLabel}</span> are controlled by the
+                                Gateway namespace option.
+                            </>
+                        ) : (
+                            'Lens removes only components it can prove it installed, so pre-existing components in other namespaces are untouched.'
+                        )}
+                    />
+                    {showDeleteGatewayNamespace && (
+                        <DeleteOptionRow
+                            checked={deleteOptions.deleteGatewayNamespace}
+                            onChange={() => onToggleOption('deleteGatewayNamespace')}
+                            disabled={deleting}
+                            label="Delete Gateway namespace resources"
+                            status={gatewayNamespaceKept ? (
+                                <>
+                                    <span className="font-mono text-theme-text">{gatewayNamespaceLabel}</span>
+                                    {' '}will be kept; Lens-owned resources inside are removed.
+                                </>
+                            ) : (
+                                <>
+                                    Lens-installed Gateway, authz, IPP and routing resources in{' '}
+                                    <span className="font-mono text-theme-text">{gatewayNamespaceLabel}</span>.
+                                </>
+                            )}
+                            help="Pre-existing Gateways and other resources are kept. A Lens-created Gateway namespace is deleted; a reused namespace is kept."
+                        />
+                    )}
+                    <DeleteOptionRow
+                        checked={deleteOptions.deleteCrds}
+                        onChange={() => onToggleOption('deleteCrds')}
+                        disabled={deleting}
+                        label="Delete CRDs installed by Lens"
+                        status={!deleteOptions.deleteCrds
+                            ? 'Cluster-scoped; only CRDs Lens installed, never pre-existing ones.'
+                            : deletePreviewLoading
+                                ? 'Checking CRD ownership…'
+                                : crdCount > 0
+                                    ? `${crdCount} CRDs Lens installed will be deleted.`
+                                    : 'No CRDs are provably Lens-installed, so none will be deleted.'}
+                    />
+                </div>
+            </fieldset>
+
+            {modelServices.length > 0 && !deletePreviewLoading && (
+                <p className="text-xs leading-relaxed text-theme-muted">
+                    {modelServices.length} model service{modelServices.length === 1 ? '' : 's'} keep running without
+                    this cluster&apos;s providers.
+                </p>
+            )}
+
+            {(deletePreviewLoading || hasPreviewDetail) && (
+                <details className="group/preview rounded-lg border border-theme-border">
+                    <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 [&::-webkit-details-marker]:hidden">
+                        <ChevronRight size={13} aria-hidden="true" className="shrink-0 transition-transform motion-reduce:transition-none group-open/preview:rotate-90" />
+                        <span className="font-semibold text-theme-text">Preview</span>
+                        <span className="min-w-0 flex-1 truncate">{previewSummary}</span>
+                    </summary>
+                    <div className="space-y-3 border-t border-theme-border px-3 py-3">
+                        {deleteOptions.cleanDeployments && deployments.length > 0 && (
+                            <section className="space-y-1">
+                                <h3 className="text-[11px] font-semibold text-theme-text">Deployments to clean</h3>
+                                <ul className="space-y-0.5 font-mono text-[11px] text-theme-muted">
+                                    {deployments.map((deployment) => (
+                                        <li key={deployment.executionId} className="truncate">
+                                            <span className="text-theme-text">{deployment.namespace}/{deployment.displayName}</span>
+                                            {deployment.modelServices?.length > 0 && (
+                                                <span> (model: {deployment.modelServices.join(', ')})</span>
+                                            )}
+                                        </li>
+                                    ))}
+                                </ul>
+                            </section>
+                        )}
+                        {operations.length > 0 && (
+                            <section className="space-y-1">
+                                <h3 className="text-[11px] font-semibold text-theme-text">Resources to delete</h3>
+                                <ul className="space-y-0.5 text-[11px]">
+                                    {operations.map((operation) => (
+                                        <li key={operation.id} className="flex flex-wrap items-baseline gap-x-1.5">
+                                            <span className="text-theme-text">{operation.title}</span>
+                                            {operation.namespace && (
+                                                <span className="font-mono text-theme-muted">{operation.namespace}/{operation.name}</span>
+                                            )}
+                                        </li>
+                                    ))}
+                                </ul>
+                            </section>
+                        )}
+                        {keptEntries.length > 0 && (
+                            <section className="space-y-1">
+                                <h3 className="text-[11px] font-semibold text-theme-text">Kept</h3>
+                                <ul className="space-y-1.5">
+                                    {keptEntries.map((entry, index) => (
+                                        <li key={`${entry.name || entry.component}-${index}`} className="min-w-0">
+                                            <span className="block truncate font-mono text-[11px] text-theme-text">{entry.name || entry.component}</span>
+                                            <span className="block text-[11px] leading-relaxed text-theme-muted">{entry.reason}</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </section>
+                        )}
+                        {modelServices.length > 0 && (
+                            <section className="space-y-1">
+                                <h3 className="text-[11px] font-semibold text-theme-text">Model services affected</h3>
+                                <ul className="space-y-1.5">
+                                    {modelServices.map((service) => (
+                                        <li key={service.id} className="min-w-0">
+                                            <span className="font-medium text-theme-text">{service.name}</span>
+                                            <span className="text-theme-muted">
+                                                {' — '}removes {service.members.length} provider{service.members.length === 1 ? '' : 's'}
+                                            </span>
+                                            <span className="block truncate font-mono text-[11px] text-theme-muted">
+                                                {service.members.map((member) => member.namespace).join(', ')}
+                                            </span>
+                                        </li>
+                                    ))}
+                                </ul>
+                                <p className="text-[11px] text-theme-muted">
+                                    The model services stay; any left without providers remain empty.
+                                </p>
+                            </section>
+                        )}
+                    </div>
+                </details>
+            )}
+
+            <FormError message={deletePreviewError || deleteError} />
         </div>
     );
 }
@@ -744,15 +1005,14 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                 {clustersEmpty ? (
                     <div className="flex flex-1 flex-col gap-4">
                         <ClusterErrorAlert message={clusterListError || error} />
-                        <Panel padding="sm" className="flex flex-1 flex-col shadow-none sm:p-6">
-                            <EmptyState
-                                className="flex-1 px-4 py-8 sm:px-6 sm:py-12"
-                                icon={<Server size={28} />}
-                                title="No clusters yet"
-                                message="Upload a kubeconfig to register your first cluster."
-                                action={<Button variant="sky" size="sm" onClick={openCreate}><Plus size={14} />Add a llm-d cluster</Button>}
-                            />
-                        </Panel>
+                        <EmptyState
+                            className="flex-1 px-4 py-8 sm:px-6 sm:py-12"
+                            icon={<Network size={28} />}
+                            iconClassName="border-transparent bg-sky-500 not-dark:bg-[var(--brand-accent)] text-white"
+                            title="No clusters yet"
+                            message="Upload a kubeconfig to register your first cluster."
+                            action={<Button variant="sky" size="sm" onClick={openCreate}><Plus size={14} />Add a llm-d cluster</Button>}
+                        />
                     </div>
                 ) : (
                 <div className="grid items-start gap-6 lg:grid-cols-[18rem_minmax(0,1fr)]">
@@ -1520,217 +1780,19 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                         error={deleteError}
                     />
                 ) : (
-                    <div className="space-y-4">
-                        <p className="text-sm text-theme-muted">
-                            Delete <span className="font-semibold text-theme-text">{deleteTarget?.name || deleteTarget?.id}</span>?
-                            Its kubeconfig and metadata will be permanently removed.
-                        </p>
-                        {deletePreview?.modelServices?.length > 0 && (
-                            <div className="rounded-lg border border-theme-border bg-theme-bg/60 p-3">
-                                <p className="text-xs font-semibold text-theme-text">Model services affected</p>
-                                <ul className="mt-2 space-y-1.5 text-xs text-theme-muted">
-                                    {deletePreview.modelServices.map((service) => (
-                                        <li key={service.id}>
-                                            <span className="font-medium text-theme-text">{service.name}</span>
-                                            <span>
-                                                {' '}— removes {service.members.length}{' '}
-                                                provider{service.members.length === 1 ? '' : 's'} from this cluster
-                                            </span>
-                                            <span className="block font-mono text-[11px] text-theme-muted">
-                                                {service.members.map((member) => member.namespace).join(', ')}
-                                            </span>
-                                        </li>
-                                    ))}
-                                </ul>
-                                <p className="mt-2 text-xs text-theme-muted">
-                                    The model services stay. Any left without providers remain as empty model services.
-                                </p>
-                            </div>
-                        )}
-                        <div className="space-y-3">
-                            <p className="text-xs font-semibold text-theme-muted">Kubernetes cleanup</p>
-                            <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
-                                <Checkbox
-                                    checked={deleteOptions.cleanDeployments}
-                                    onChange={() => toggleDeleteOption('cleanDeployments')}
-                                    disabled={deleting}
-                                    className="mt-0.5"
-                                />
-                                <span className="min-w-0">
-                                    <span className="block text-sm font-medium text-theme-text">Clean deployment resources</span>
-                                    <span className="mt-0.5 block text-xs text-theme-muted">
-                                        Deletes the deployments&apos; resources and model-service wiring inside deployment
-                                        namespaces. Pool namespaces, RBAC and claim markers are kept.
-                                    </span>
-                                </span>
-                            </label>
-                            {deleteOptions.cleanDeployments && deletePreview?.deployments?.length > 0 && (
-                                <ul className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-theme-border bg-theme-bg/60 p-2.5 font-mono text-xs text-theme-text">
-                                    {deletePreview.deployments.map((deployment) => (
-                                        <li key={deployment.executionId} className="truncate">
-                                            {deployment.namespace}/{deployment.displayName}
-                                            {deployment.modelServices?.length > 0 && (
-                                                <span className="text-theme-muted">
-                                                    {' '}(model: {deployment.modelServices.join(', ')})
-                                                </span>
-                                            )}
-                                        </li>
-                                    ))}
-                                </ul>
-                            )}
-                            <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
-                                <Checkbox
-                                    checked={deleteOptions.deleteLensNamespace}
-                                    onChange={() => toggleDeleteOption('deleteLensNamespace')}
-                                    disabled={deleting}
-                                    className="mt-0.5"
-                                />
-                                <span className="min-w-0">
-                                    <span className="block text-sm font-medium text-theme-text">Delete the Lens namespace</span>
-                                    <span className="mt-0.5 block text-xs text-theme-muted">
-                                        {deleteOptions.deleteLensNamespace && deletionKeepsLensNamespace(deletePreview) ? (
-                                            <>
-                                                <span className="font-mono text-theme-text">{deletePreview?.lensNamespace || 'The lens namespace'}</span>
-                                                {' '}was not created by Lens, so it will be kept. Lens-owned resources inside it are removed.
-                                                {showDeleteGatewayNamespace && (
-                                                    <>
-                                                        {' '}Resources in{' '}
-                                                        <span className="font-mono text-theme-text">{deleteGatewayNamespaceName}</span>
-                                                        {' '}are controlled by the Gateway namespace option.
-                                                    </>
-                                                )}
-                                            </>
-                                        ) : (
-                                            <>
-                                                Deletes every Lens component in{' '}
-                                                <span className="font-mono text-theme-text">{deletePreview?.lensNamespace || 'the lens namespace'}</span>.
-                                                Pre-existing components in other namespaces are untouched.
-                                                {showDeleteGatewayNamespace && (
-                                                    <>
-                                                        {' '}Resources in{' '}
-                                                        <span className="font-mono text-theme-text">{deleteGatewayNamespaceName}</span>
-                                                        {' '}are controlled by the Gateway namespace option.
-                                                    </>
-                                                )}
-                                            </>
-                                        )}
-                                    </span>
-                                </span>
-                            </label>
-                            {showDeleteGatewayNamespace && (
-                                <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
-                                    <Checkbox
-                                        checked={deleteOptions.deleteGatewayNamespace}
-                                        onChange={() => toggleDeleteOption('deleteGatewayNamespace')}
-                                        disabled={deleting}
-                                        className="mt-0.5"
-                                    />
-                                    <span className="min-w-0">
-                                        <span className="block text-sm font-medium text-theme-text">Delete Gateway namespace resources</span>
-                                        <span className="mt-0.5 block text-xs text-theme-muted">
-                                            {deleteOptions.deleteGatewayNamespace && deletionKeepsGatewayNamespace(deletePreview) ? (
-                                                <>
-                                                    <span className="font-mono text-theme-text">{deleteGatewayNamespaceName}</span>
-                                                    {' '}was not created by Lens, so it will be kept. Lens-owned resources inside it are removed.
-                                                </>
-                                            ) : (
-                                                <>
-                                                    Deletes the shared Gateway, ext_authz, Inference Payload Processor and model-service routing resources Lens installed in{' '}
-                                                    <span className="font-mono text-theme-text">{deleteGatewayNamespaceName}</span>.
-                                                    Pre-existing Gateways and other resources are kept. A Lens-created Gateway namespace is deleted; a reused namespace is kept.
-                                                </>
-                                            )}
-                                        </span>
-                                    </span>
-                                </label>
-                            )}
-                            <label className="flex items-start gap-3 rounded-lg border border-theme-border bg-theme-bg/60 p-3">
-                                <Checkbox
-                                    checked={deleteOptions.deleteCrds}
-                                    onChange={() => toggleDeleteOption('deleteCrds')}
-                                    disabled={deleting}
-                                    className="mt-0.5"
-                                />
-                                <span className="min-w-0">
-                                    <span className="block text-sm font-medium text-theme-text">Delete CRDs installed by Lens</span>
-                                    <span className="mt-0.5 block text-xs text-theme-muted">
-                                        Only CRDs Lens installed. CRDs that already existed when the cluster was registered are never deleted.
-                                    </span>
-                                </span>
-                            </label>
-                            {deleteOptions.deleteCrds && (
-                                <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/60 p-2.5">
-                                    {deletePreviewLoading ? (
-                                        <p className="text-xs text-theme-muted">Checking CRD ownership…</p>
-                                    ) : deletePreview?.crds?.length > 0 ? (
-                                        <ul className="max-h-36 space-y-1 overflow-y-auto font-mono text-xs text-theme-text">
-                                            {deletePreview.crds.map((crd) => <li key={crd}>{crd}</li>)}
-                                        </ul>
-                                    ) : (
-                                        <p className="text-xs text-theme-muted">Lens cannot prove it installed any CRD on this cluster; none will be deleted.</p>
-                                    )}
-                                    {!deletePreviewLoading && deletePreview?.crdsNotDeleted?.length > 0 && (
-                                        <div className="border-t border-theme-border pt-2">
-                                            <p className="text-xs font-semibold text-theme-text">Not deleted</p>
-                                            <ul className="mt-1 space-y-1 text-xs text-theme-muted">
-                                                {deletePreview.crdsNotDeleted.map((entry, index) => (
-                                                    <li key={`${entry.component}-${entry.name || 'set'}-${index}`}>
-                                                        <span className="font-mono text-theme-text">{entry.name || entry.component}</span>
-                                                        {' — '}
-                                                        {entry.reason}
-                                                    </li>
-                                                ))}
-                                            </ul>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-                            {deletePreview?.operations?.length > 0 && (
-                                <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/60 p-2.5">
-                                    <p className="text-xs font-semibold text-theme-text">Resources to delete</p>
-                                    <ul className="max-h-36 space-y-1 overflow-y-auto text-xs text-theme-muted">
-                                        {deletePreview.operations.map((operation) => (
-                                            <li key={operation.id}>
-                                                <span className="text-theme-text">{operation.title}</span>
-                                                {operation.namespace && (
-                                                    <span className="font-mono text-theme-muted"> {operation.namespace}/{operation.name}</span>
-                                                )}
-                                            </li>
-                                        ))}
-                                    </ul>
-                                </div>
-                            )}
-                            {deletePreview?.notDeleted?.length > 0 && (
-                                <div className="space-y-2 rounded-lg border border-theme-border bg-theme-bg/60 p-2.5">
-                                    <p className="text-xs font-semibold text-theme-text">Kept</p>
-                                    <ul className="max-h-36 space-y-1 overflow-y-auto text-xs text-theme-muted">
-                                        {deletePreview.notDeleted.map((entry, index) => (
-                                            <li key={`${entry.name || entry.component}-${index}`}>
-                                                <span className="font-mono text-theme-text">{entry.name || entry.component}</span>
-                                                {' — '}
-                                                {entry.reason}
-                                            </li>
-                                        ))}
-                                    </ul>
-                                </div>
-                            )}
-                        </div>
-                        {deletePreviewLoading && <p className="text-xs text-theme-muted">Loading deletion preview…</p>}
-                        {deletePreview?.warnings?.length > 0 && (
-                            <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 dark:border-amber-500/40 dark:bg-amber-500/10">
-                                <div className="flex items-center gap-2 text-sm font-semibold text-amber-900 dark:text-amber-200">
-                                    <AlertTriangle size={14} />
-                                    Risk warnings
-                                </div>
-                                {deletePreview.warnings.map((warning) => (
-                                    <p key={warning.code} className="text-xs leading-relaxed text-amber-900 dark:text-amber-100">
-                                        {warning.message}
-                                    </p>
-                                ))}
-                            </div>
-                        )}
-                        <FormError message={deletePreviewError || deleteError} />
-                    </div>
+                    <ClusterDeleteDialogBody
+                        clusterName={deleteTarget?.name || deleteTarget?.id}
+                        deleteOptions={deleteOptions}
+                        onToggleOption={toggleDeleteOption}
+                        deleting={deleting}
+                        deletePreview={deletePreview}
+                        deletePreviewLoading={deletePreviewLoading}
+                        deletePreviewError={deletePreviewError}
+                        deleteError={deleteError}
+                        deleteLensNamespaceName={deleteLensNamespaceName}
+                        deleteGatewayNamespaceName={deleteGatewayNamespaceName}
+                        showDeleteGatewayNamespace={showDeleteGatewayNamespace}
+                    />
                 )}
             </Modal>
 

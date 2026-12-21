@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -84,6 +85,7 @@ from llm_d_lens.cluster.models import (
     OperationExecuteRequest,
     OperationExecuteResponse,
     OverviewResponse,
+    PermissionRemediationRequest,
     PlacementProbeRequest,
     PlacementProbeResponse,
     PlanResponse,
@@ -132,6 +134,8 @@ router.include_router(planning_discovery_router)
 legacy_router = APIRouter(prefix="/api/cluster-overview", tags=["cluster-overview"])
 
 logger = logging.getLogger(__name__)
+# Uvicorn's handler is the only INFO sink configured for this service.
+timing_logger = logging.getLogger("uvicorn.error").getChild("cluster_remediation")
 
 #: Synthetic admin operation for a handoff that only needs the Lens namespace
 #: RBAC (and marker read). Mirrors ``namespace-pool.admin`` so permission-check
@@ -2410,8 +2414,13 @@ async def _evaluate_plan_operations(
     use_cache: bool = True,
     operations: Sequence[Any] | None = None,
     states: Mapping[str, Mapping[str, Any]] | None = None,
+    record_states: Mapping[str, str] | None = None,
 ) -> tuple[list[Any], OperationReport]:
-    """Build and evaluate a stored plan, mapping every catalog/check failure."""
+    """Build and evaluate a stored plan, mapping every catalog/check failure.
+
+    ``record_states`` lets a caller that already read the administrator
+    verification record reuse that read; ``None`` reads it here as before.
+    """
     try:
         plan_operations = (
             list(operations)
@@ -2430,7 +2439,8 @@ async def _evaluate_plan_operations(
             component_states,
             plan=state.plan,
         )
-        record_states = await _load_admin_record_operation_states(cluster, state)
+        if record_states is None:
+            record_states = await _load_admin_record_operation_states(cluster, state)
         plan_operations = _filter_record_satisfied_operations(
             plan_operations,
             record_states,
@@ -2497,8 +2507,8 @@ async def _plan_evaluation(
     state: Any,
     *,
     force: bool,
-) -> tuple[list[Any], list[Any], OperationReport, dict[str, dict[str, Any]]]:
-    """All plan operations, the detection-filtered operations, report and states."""
+) -> tuple[list[Any], list[Any], OperationReport, dict[str, dict[str, Any]], dict[str, str]]:
+    """All plan operations, the detection-filtered operations, report, states and record states."""
     # Detection runs before the catalog so operations that depend on persisted
     # detection metadata (monitoring dashboard placement) declare checks in the
     # namespace they actually write to.
@@ -2523,14 +2533,20 @@ async def _plan_evaluation(
             code="operation_invalid",
             title="Operation catalog is invalid",
         ) from error
+    # Read the administrator verification record once per evaluation. Reading it
+    # here (rather than only inside ``_evaluate_plan_operations``) keeps the
+    # idempotent cache clear in ``_load_admin_record_operation_states`` and lets
+    # callers reuse the states for satisfaction instead of issuing a second read.
+    record_states = await _load_admin_record_operation_states(cluster, state)
     filtered, report = await _evaluate_plan_operations(
         cluster,
         state,
         use_cache=not force,
         operations=operations,
         states=states,
+        record_states=record_states,
     )
-    return list(operations), filtered, report, states
+    return list(operations), filtered, report, states, record_states
 
 
 _COMPLETED_OPERATION_STATUSES = frozenset(
@@ -3299,7 +3315,9 @@ async def _admin_handoff_state(
     cluster: registry.Cluster,
     state: Any,
 ) -> tuple[list[Any], OperationReport, list[str], dict[str, Any], list[str], list[str], dict[str, str]]:
-    all_operations, filtered_operations, report, states = await _plan_evaluation(cluster, state, force=True)
+    all_operations, filtered_operations, report, states, record_states = await _plan_evaluation(
+        cluster, state, force=True
+    )
     report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
     excluded_ids = _excluded_admin_operation_ids(report)
     # Split with the evaluation's own admin/blocked sets so a marker-proven or
@@ -3334,7 +3352,7 @@ async def _admin_handoff_state(
         marker=marker,
         report=report,
         trust_marker=True,
-        record_states=await _load_admin_record_operation_states(cluster, state),
+        record_states=record_states,
         plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
@@ -3876,7 +3894,7 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
     if state.requires_resave:
         raise _plan_resave_required()
 
-    all_operations, operations, report, states = await _plan_evaluation(cluster, state, force=True)
+    all_operations, operations, report, states, record_states = await _plan_evaluation(cluster, state, force=True)
 
     report = _report_with_reclassified_operations(cluster.id, list(operations), report)
     reconciled_marker = await _reconcile_marker_live_prometheus(
@@ -3909,7 +3927,7 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
         ledger=ledger,
         marker=report.marker,
         report=report,
-        record_states=await _load_admin_record_operation_states(cluster, state),
+        record_states=record_states,
         plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
@@ -4899,12 +4917,16 @@ while IFS=/ read -r ns name; do kubectl rollout status deployment/"$name" -n "$n
 async def generate_cluster_permission_remediation(
     cluster_id: str,
     request: Request,
+    payload: PermissionRemediationRequest | None = None,
 ) -> RemediationResponse:
     """Render the current plan's Orchestration administrator operations; never execute them.
 
     The route is UI-only. It requires ``cluster:cluster:update`` and records an
     audit entry. A plan with no admin operations returns 409; a chart source
     that cannot be resolved returns 503 ``admin_script_source_unavailable``.
+    With ``includeAdvisory`` false the script omits advisory operations, and an
+    advisory-only plan then returns the existing 409
+    ``admin_operations_not_required``.
     """
     cluster = registry.require_cluster(cluster_id)
     principal = current_principal(request)
@@ -4915,7 +4937,32 @@ async def generate_cluster_permission_remediation(
     if state.requires_resave:
         raise _plan_resave_required()
 
-    all_operations, operations, report, states = await _plan_evaluation(cluster, state, force=True)
+    started = last = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    def lap(stage: str) -> None:
+        nonlocal last
+        now = time.perf_counter()
+        timings[stage] = round(timings.get(stage, 0) + now - last, 2)
+        last = now
+
+    _subject_task: asyncio.Task | None = None
+
+    async def _subject() -> dict[str, Any]:
+        # The kubeconfig identity cannot legitimately change mid-request, so the
+        # five RBAC branches (storage, lens, gateway, monitoring, marker) share
+        # one detection. A failed task re-raises on every await, which keeps each
+        # branch's own fallback unchanged. Plan evaluation may detect the subject
+        # once more for blocked user-owned Secret operations
+        # (``_reclassify_admin_granted_secret_operations``); that independent
+        # detection runs first and is not shared with these branches.
+        nonlocal _subject_task
+        if _subject_task is None:
+            _subject_task = asyncio.ensure_future(detect_kubeconfig_subject(cluster.id))
+        return await _subject_task
+
+    all_operations, operations, report, states, record_states = await _plan_evaluation(cluster, state, force=True)
+    lap("plan_evaluation")
     report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
     ledger = _execution().operations(cluster.id) or {}
     statuses = _operation_satisfaction(
@@ -4924,7 +4971,7 @@ async def generate_cluster_permission_remediation(
         ledger=ledger,
         marker=report.marker,
         report=report,
-        record_states=await _load_admin_record_operation_states(cluster, state),
+        record_states=record_states,
         plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
@@ -4954,14 +5001,18 @@ async def generate_cluster_permission_remediation(
         *completed_ids,
         *(operation_id for operation_id, status in statuses.items() if status in _DONE_OPERATION_STATUSES),
     }
-    admin_ids, advisory_ids = _plan_advisory_remediation(
-        operations,
-        admin_ids,
-        report.advisory_operations,
-        statuses,
-        completed_ids,
-        blocked_ids,
-    )
+    include_advisory = True if payload is None else payload.include_advisory
+    advisory_ids: list[str] = []
+    if include_advisory:
+        admin_ids, advisory_ids = _plan_advisory_remediation(
+            operations,
+            admin_ids,
+            report.advisory_operations,
+            statuses,
+            completed_ids,
+            blocked_ids,
+        )
+    lap("plan")
     params = inspect.signature(render_admin_operations_script).parameters
     accepts_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
     pool_script: str | None = None
@@ -4976,6 +5027,7 @@ async def generate_cluster_permission_remediation(
             pool_script = (pool_status.get("adminScript") or {}).get("script")
         except Exception as error:  # noqa: BLE001 - pool state must not block the rest of the script
             logger.warning("Could not render the deployment pool script for %s: %s", cluster.id, error)
+    lap("pool")
     warnings = []
     if report.blocked_operations:
         warnings.append(
@@ -5017,7 +5069,7 @@ async def generate_cluster_permission_remediation(
                 needs_storage_rbac = "storage.namespace" in admin_ids
         if needs_storage_rbac:
             try:
-                subject = await detect_kubeconfig_subject(cluster.id)
+                subject = await _subject()
             except Exception:  # noqa: BLE001 - egress was already validated; degrade to unknown in synthetic mocks
                 subject = {
                     "kind": "unknown",
@@ -5031,6 +5083,7 @@ async def generate_cluster_permission_remediation(
                 remediation_kwargs["storage_rbac_namespace"] = storage_ns
             if "storage_rbac_subject" in params or accepts_var_kw:
                 remediation_kwargs["storage_rbac_subject"] = subject
+    lap("storage_rbac")
     lens_namespace = state.plan.lens_namespace
     marker_namespace = state.plan.handoff.namespace
     marker_name = f"lens-admin-handoff-{plan_hash16(state.plan)}"
@@ -5058,7 +5111,7 @@ async def generate_cluster_permission_remediation(
             # cluster and carry that cluster's hf-token-<id>/marker resourceNames.
             synthetic_rbac_ids.add(LENS_NAMESPACE_RBAC_OPERATION_ID)
             try:
-                lens_subject = await detect_kubeconfig_subject(cluster.id)
+                lens_subject = await _subject()
             except Exception:  # noqa: BLE001 - keep the Role, warn about binding
                 lens_subject = {
                     "kind": "unknown",
@@ -5079,6 +5132,7 @@ async def generate_cluster_permission_remediation(
                 from llm_d_lens.cluster.component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
 
                 remediation_kwargs["lens_rbac_marker_name"] = ADMIN_VERIFICATION_CONFIGMAP
+    lap("lens_rbac")
     gateway_namespace = str(getattr(state.plan.gateway, "namespace", "") or "") or lens_namespace
     if gateway_namespace != lens_namespace and ("gateway_rbac_namespace" in params or accepts_var_kw):
         gateway_operator_checks = _namespace_operator_checks(
@@ -5100,7 +5154,7 @@ async def generate_cluster_permission_remediation(
             if not gateway_allowed:
                 synthetic_rbac_ids.add(GATEWAY_NAMESPACE_RBAC_OPERATION_ID)
                 try:
-                    gateway_subject = await detect_kubeconfig_subject(cluster.id)
+                    gateway_subject = await _subject()
                 except Exception:  # noqa: BLE001 - keep the Role, warn about binding
                     gateway_subject = {
                         "kind": "unknown",
@@ -5117,6 +5171,7 @@ async def generate_cluster_permission_remediation(
                     remediation_kwargs["gateway_rbac_checks"] = gateway_operator_checks
                 if "gateway_rbac_role_name" in params or accepts_var_kw:
                     remediation_kwargs["gateway_rbac_role_name"] = gateway_operator_role_name(cluster.id)
+    lap("gateway_rbac")
     monitoring_operator_checks = _monitoring_operator_checks(operations, lens_namespace, admin_ids)
     if monitoring_operator_checks and grant_work_required and ("monitoring_rbac_grants" in params or accepts_var_kw):
         from llm_d_lens.cluster.remediation import monitoring_operator_role_name  # noqa: PLC0415
@@ -5144,7 +5199,7 @@ async def generate_cluster_permission_remediation(
         if monitoring_grants:
             synthetic_rbac_ids.add(MONITORING_RBAC_OPERATION_ID)
             try:
-                monitoring_subject = await detect_kubeconfig_subject(cluster.id)
+                monitoring_subject = await _subject()
             except Exception:  # noqa: BLE001 - keep the Role, warn about binding
                 monitoring_subject = {
                     "kind": "unknown",
@@ -5157,6 +5212,7 @@ async def generate_cluster_permission_remediation(
             for grant in monitoring_grants:
                 grant["subject"] = monitoring_subject
             remediation_kwargs["monitoring_rbac_grants"] = monitoring_grants
+    lap("monitoring_rbac")
     if synthetic_rbac_ids and ("synthetic_done_operation_ids" in params or accepts_var_kw):
         remediation_kwargs["synthetic_done_operation_ids"] = tuple(sorted(synthetic_rbac_ids))
     if not admin_ids and not pool_script and not synthetic_rbac_ids and not advisory_ids:
@@ -5192,7 +5248,7 @@ async def generate_cluster_permission_remediation(
             marker_allowed = False
         if not marker_allowed:
             try:
-                marker_subject = await detect_kubeconfig_subject(cluster.id)
+                marker_subject = await _subject()
             except Exception:  # noqa: BLE001 - keep the Role, warn about binding
                 marker_subject = {
                     "kind": "unknown",
@@ -5212,6 +5268,7 @@ async def generate_cluster_permission_remediation(
                 remediation_kwargs["marker_rbac_marker_name"] = marker_name
             if "marker_rbac_role_name" in params or accepts_var_kw:
                 remediation_kwargs["marker_rbac_role_name"] = marker_reader_role_name(cluster.id)
+    lap("marker_rbac")
     try:
         generated = await asyncio.to_thread(
             render_admin_operations_script,
@@ -5231,6 +5288,7 @@ async def generate_cluster_permission_remediation(
             code="operation_invalid",
             title="Operation catalog is invalid",
         ) from error
+    lap("render")
 
     from llm_d_lens.auth.service import default_service  # noqa: PLC0415 - keeps the router import light
 
@@ -5259,11 +5317,20 @@ async def generate_cluster_permission_remediation(
         target_id=cluster.id,
         detail={
             "adminOperations": [*admin_ids, *advisory_ids],
+            "advisoryIncluded": include_advisory,
             "marker": generated.marker,
             "planHash": generated.plan_hash,
             "sourceDigests": dict(generated.source_digests),
         },
         source="api",
+    )
+    lap("finalize")
+    timing_logger.info(
+        "Administrator script cluster=%s plan=%s stage_seconds=%s total=%.2fs",
+        cluster.id,
+        state.plan_hash,
+        timings,
+        time.perf_counter() - started,
     )
     return RemediationResponse(
         filename=generated.filename,
@@ -5273,6 +5340,7 @@ async def generate_cluster_permission_remediation(
         admin_operations=list(generated.admin_operations),
         marker=generated.marker,
         warnings=list(generated.warnings),
+        advisory_included=include_advisory,
     )
 
 
@@ -5857,7 +5925,9 @@ async def execute_cluster_operation(
             code="operation_not_found",
             title="Operation not found",
         )
-    all_operations, evaluated_operations, report, states = await _plan_evaluation(cluster, state, force=True)
+    all_operations, evaluated_operations, report, states, record_states = await _plan_evaluation(
+        cluster, state, force=True
+    )
     reconciled_marker = await _reconcile_marker_live_prometheus(
         cluster,
         state.plan,
@@ -5879,7 +5949,7 @@ async def execute_cluster_operation(
         ledger=ledger,
         marker=report.marker,
         report=report,
-        record_states=await _load_admin_record_operation_states(cluster, state),
+        record_states=record_states,
         plan=state.plan,
     )
     # A completed or unnecessary operation is a no-op replay even when live
@@ -6097,7 +6167,7 @@ async def execute_cluster_operation(
                 execution.mark_operation(cluster.id, token, operation_id, "failed_permission")
                 clear_capability_cache()
                 try:
-                    all_fresh, fresh_operations, fresh, fresh_states = await _plan_evaluation(
+                    all_fresh, fresh_operations, fresh, fresh_states, fresh_record_states = await _plan_evaluation(
                         cluster, state, force=True
                     )
                     fresh_ledger = execution.operations(cluster.id) or {}
@@ -6107,7 +6177,7 @@ async def execute_cluster_operation(
                         ledger=fresh_ledger,
                         marker=fresh.marker,
                         report=fresh,
-                        record_states=await _load_admin_record_operation_states(cluster, state),
+                        record_states=fresh_record_states,
                         plan=state.plan,
                     )
                     fresh = _prune_satisfied_report(fresh, fresh_statuses)
@@ -6116,6 +6186,7 @@ async def execute_cluster_operation(
                     fresh_excluded_ids = tuple(sorted(_excluded_admin_operation_ids(fresh)))
                 except Exception:  # noqa: BLE001 - the permission error is still the primary response
                     fresh_operations = []
+                    fresh_statuses = {}
                     fresh_admin_ids = ()
                     fresh_blocked_ids = ()
                     fresh_excluded_ids = ()

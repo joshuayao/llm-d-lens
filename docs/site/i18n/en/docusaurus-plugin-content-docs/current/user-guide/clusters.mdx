@@ -253,8 +253,15 @@ Cluster-scoped reads are optional. When denied, Lens falls back to: Prometheus-s
 ### Configure the plan
 
 The 8-step Create Cluster wizard saves a provisioning plan without installing
-anything on the target cluster. **Review** shows the saved plan preview
-(including the Monitoring summary) and does not run a permission check.
+anything on the target cluster. **Review** splits into two tabs: **Plan** shows
+the saved plan preview (including the Monitoring summary and the **Namespaces**
+row, which lists the effective Lens, Gateway, Prometheus, and Grafana namespaces,
+with Grafana sharing the Prometheus namespace unless configured separately, and
+the **llm-d stack** row, whose detail icon lists the pinned version of every
+component Lens installs), and **Existing components** lists what already exists
+on the cluster with a **Re-detect** button that refreshes the report — the tab
+carries a warning marker when a listed component blocks execution. Neither tab
+runs a permission check.
 
 In **General Settings**, the **General** tab sets the cluster name, Lens namespace, and
 optional description; the **Proxy** tab chooses auto-detect (Lens backend proxy
@@ -285,17 +292,31 @@ when proven: Gateway, accelerators, monitoring/Grafana, an existing HF Secret
 authz/pre-pull choices. Each component reports whether it came from live
 detection, an administrator
 verification, an earlier admin handoff, or is unknown. Later reused steps appear
-as compact **Reused from** `<namespace>` cards with **Change**, and Stack rows read
-**Reused (verified by administrator on …)** or **Reused (earlier admin handoff
-on …)**. Version-aware prerequisites (the Gateway API, Gateway API Inference Extension
-and llm-d Router CRD bundles, the LeaderWorkerSet CRDs, and the LeaderWorkerSet
+as compact **Reused from** `<namespace>` cards with **Clear reuse defaults**, and
+Stack rows read **Reused (verified by administrator on …)** or **Reused (earlier
+admin handoff on …)**. Clearing restores the inputs on **Gateway**,
+**Accelerator**, **Monitoring**, the HF token and **Model Storage** while the
+namespaces stay recorded as already present (`lensNamespaceMode` and
+`gateway.namespaceMode` stay `existing`); the choice is remembered per cluster,
+Lens namespace and Gateway namespace in browser storage
+(`lens.createCluster.reuseOptOut`), and the cleared plan is saved immediately so a
+refresh does not restore the reused values. The same slot then shows a cleared
+notice with **Use reuse again**. Changing the Lens or Gateway namespace inspects
+the new pair instead, so a cleared choice never carries over to another
+namespace; because the choice lives in the browser, a resumed draft opened in a
+different browser re-applies reuse defaults. Version-aware prerequisites (the
+Gateway API, Gateway API Inference Extension and llm-d Router CRD bundles, the LeaderWorkerSet CRDs, and the LeaderWorkerSet
 controller) are reused only when the installed version matches the pinned
 release; an older bundle shows **Will upgrade**, and an unverifiable version
 shows a neutral **Cannot verify version** state and never **Reused**. Unverifiable
 versioned prerequisites are optional advisory entries, not blockers: you can
-continue and execute the plan without upgrading them. A retained storage volume is offered as an adopted volume; Lens asks for
-hostPath/NFS only when the retained PersistentVolume's source cannot be read, and
-records whether you supplied it.
+continue and execute the plan without upgrading them. A retained storage volume
+is offered as an adopted volume; **Configure storage** then shows that volume — kind, name, capacity, access mode,
+and namespace — instead of the creation fields, and asks only for a fact the
+claim cannot supply: hostPath/NFS when the retained PersistentVolume's source
+cannot be read, or a nominal capacity when the claim does not report its size
+(labelled as nominal, never presented as measured). It records whether you
+supplied the source.
 
 An administrator-prepared plain llm-d namespace is reused by default rather than
 re-prompted for installation. Reuse inspection (`POST /clusters/{id}/inspect-lens-namespace`)
@@ -430,9 +451,12 @@ In **3 Configure observability**, **Monitoring** is mandatory:
 - Accelerator exporters (profile-driven, such as NVIDIA DCGM Exporter or Intel
   XPU Manager) install in the Lens namespace and are labelled for the selected
   Prometheus.
-- You can configure optional Prometheus and Grafana NodePorts (`30000`–`32767`)
-  and an optional Monitoring host/IP. Lens discovers and persists the endpoints
-  after the administrator setup.
+- Optional Prometheus and Grafana NodePorts (`30000`–`32767`), an optional
+  Monitoring host/IP, and co-installing accelerator exporters are grouped under
+  **Custom (optional)** in the observability card and collapsed by default;
+  expand it to set them. The collapsed header summarizes the values you set and
+  flags an invalid one, and validation errors stay visible at the bottom of the
+  card. Lens discovers and persists the endpoints after the administrator setup.
 - **Component detection** runs before install: a healthy component at the
   required version is skipped and recorded with its namespace and version; an
   older versioned prerequisite bundle or LWS controller shows **Will upgrade**
@@ -445,8 +469,7 @@ In **3 Configure observability**, **Monitoring** is mandatory:
 
 The **Model Storage** step has three substeps: **1 Configure storage**, **2 Configure HF token**, and **3 Pre-download a model (optional)**. **Configure storage** sets the volume that becomes the cluster's Model Cache storage. **Configure HF token** sets the HF_TOKEN Secret required for downloading models. **Pre-download a model (optional)** starts a Model Cache download into that storage during Execute when enabled, or keeps the storage empty.
 
-Choose **Preflight** to open the **Execute** step
-and evaluate the plan against the edit kubeconfig, splitting it into:
+Choose **Preflight** to open the **Execute** step and evaluate the plan against edit kubeconfig, splitting it into:
 
 - **User operations**: Lens runs these with your kubeconfig.
 - **Orchestration administrator operations**: Lens does not run these; you send the generated
@@ -491,39 +514,60 @@ create-secret plan.
 
 ### Run Preflight
 
+**Execute** lists two numbered substeps on one page: **1 Orchestration permissions**, which
+shows the permission preflight results; while a next step remains, it also shows
+the orchestration administrator handoff script and **Re-check**, and once the
+check passes it reports the result and keeps only the optional-upgrade script
+and its checkbox where applicable; and **2 Lens setup**, which shows setup
+progress, user operation execution, and completion status. Both substeps are
+always visible, so setup progress stays on screen while you read the permission results above it.
+Before the first run, **2 Lens setup** only explains what will happen there; starting
+execution replaces that guidance with **Lens setup progress** in place. Opening
+**Execute** with an active or failed run scrolls the page to **2 Lens setup**
+(resuming a draft itself lands on **Review**), and the wizard's
+**Back** button on **Execute** still returns to **Review**.
+
 **Review** is a clean plan preview without permission checks. Preflight
 needs the saved plan and the Hugging Face token; clicking **Preflight**
-immediately opens the **Execute** step and runs the permission check there first,
-loading or generating the orchestration administrator script when needed. It does not auto-start
-any user operation. Resuming a draft to Review also waits for this explicit action.
+opens the **Execute** step and runs the permission check in **1 Orchestration permissions**
+first, loading or generating the orchestration administrator script
+when needed; when an existing active, resumable, or failed execution run is
+present, the page is shown at **2 Lens setup** instead. It does not auto-start any user operation.
+Resuming a draft to Review also waits for this explicit action.
 
 - **Ready**: Once the permission check passes, click **Execute** to start running
-  user operations. A kubeconfig with full cluster permissions (equivalent to
+  user operations, which report their progress under **2 Lens setup**. A kubeconfig with full cluster permissions (equivalent to
   `cluster-admin`) passes preflight directly as **Ready** with zero
   Orchestration administrator handoff script and no **Waiting for marker** step —
   Lens executes all setup operations automatically on **Execute** (including
   namespace creation, chart-sourced CRDs such as `lws.crds`, and profile-driven
   remote Kustomize overlays such as NFD or non-DRA device plugins once the
   cluster-wide wildcard SSAR check succeeds).
-- **Orchestration administrator operations**: Execute shows the script and
-  **Re-check**. User operations stay disabled until re-checking verifies the
-  marker, supplies a token, and leaves no blocking admin operations remaining,
-  after which you click **Execute**.
+- **Orchestration administrator operations**: **Orchestration permissions** starts with the one
+  action you need — download or copy the script and send it to an orchestration
+  administrator, then choose **Re-check**. User operations stay disabled until
+  re-checking verifies the marker, supplies a token, and leaves no blocking admin
+  operations remaining, after which you click **Execute**.
 - **Optional prerequisite upgrades**: when only advisory operations exist
-  (`status: ready`, `sufficient: true`), Lens shows an **Optional prerequisite
-  upgrades** section with a neutral **Optional** badge and an optional script
-  for an orchestration administrator. You can skip it and click **Execute**;
-  advisory entries never block execution or completion.
-- **Blocked**: Execute shows the user-owned access to fix and keeps user
-  execution disabled.
+  (`status: ready`, `sufficient: true`), **Orchestration permissions** shows an **Optional
+  prerequisite upgrades** section with a neutral **Optional** badge and an
+  optional script for an orchestration administrator. You can skip it and click
+  **Execute**; advisory entries never block execution or completion. An **Include
+  these upgrades in the administrator script** checkbox, on by default, decides
+  whether the administrator script upgrades them; changing it regenerates the
+  script automatically.
+- **Blocked**: **Orchestration permissions** names the blocked access and its fix first, keeps
+  the operation list under **View operation details**, and keeps user execution
+  disabled.
 
 ### Orchestration administrator handoff
 
-When the split contains orchestration administrator operations, Lens shows:
+When the split contains orchestration administrator operations, the
+**Orchestration permissions** substep shows:
 
-1. The orchestration administrator operation list and readiness checks (under **View operation details**).
-2. A downloadable, idempotent orchestration administrator script.
-3. A **Re-check** action that re-checks permissions and verifies orchestration administrator completion.
+1. The next action: download or copy the idempotent orchestration administrator
+   script, and **Re-check** after the administrator runs it.
+2. The orchestration administrator operation list and readiness checks, under **View operation details**.
 
 Send the script to an orchestration administrator. They run it once with their own
 orchestration administrator credentials. The script contains only the plan's orchestration administrator
@@ -532,7 +576,7 @@ value. It writes a completion marker when every orchestration administrator oper
 readiness check passes, including any assigned `prometheusNodePort`,
 `grafanaNodePort`, and `monitoringHost` discovered for `managed` monitoring.
 
-After the orchestration administrator finishes, choose **Re-check** in Lens. Lens re-checks
+After the orchestration administrator finishes, choose **Re-check** on **Orchestration permissions**. Lens re-checks
 permissions, reads the marker, records the orchestration administrator operations as done,
 auto-discovers and persists the Monitoring endpoints and probes Prometheus
 health without manual port entry, and acquires the execution token once
@@ -583,7 +627,10 @@ Optional advisory maintenance follows the same script path. When only actionable
 `advisoryOperations` exist, `POST /permission-remediation` returns the optional
 prerequisite upgrade script (`200`) instead of `409 admin_operations_not_required`;
 the script's header separates `# adminOperations:` and `# advisoryOperations:`,
-and its `adminOperations` response list includes the advisory ids. If only
+and its `adminOperations` response list includes the advisory ids. Send
+`includeAdvisory: false` to render the script without advisory ids; the response
+reports `advisoryIncluded`, and an advisory-only plan then returns
+`409 admin_operations_not_required`. If only
 non-actionable advisory entries exist, remediation still returns
 `409 admin_operations_not_required`. Running this script is optional; skipping
 it does not block **Execute** or **Complete**. For a versioned prerequisite in
@@ -603,9 +650,10 @@ the single downloaded Orchestration administrator script.
 
 ### Execute user operations
 
-After Preflight opens **Execute** and the permission check passes (or orchestration administrator
-handoff is verified), clicking **Execute** runs the user operations in dependency
-order, and **Setup progress** appears once execution starts. Each operation may ask for a
+After Preflight opens **Execute** and the permission check in **1 Orchestration permissions**
+passes (or orchestration administrator handoff is verified), clicking **Execute**
+runs the user operations in dependency order, and **Lens setup progress** replaces
+the **2 Lens setup** guidance once execution starts. Each operation may ask for a
 readiness wait; a failed wait stops the run without marking the operation done.
 Operations already recorded as done are skipped when you resume.
 
@@ -631,7 +679,8 @@ operation is user-done, administrator-done, or Lens-done, and finalizes the
 cluster in one step. The cluster then leaves draft state. If a Lens operation
 fails—including a **403** permission denial, which also refreshes the
 permission check—the execution token is kept so you can fix access and retry
-Complete. Completion can run in the background while the wizard shows each Lens
+Complete. Completion status and progress appear in the **Lens setup** substep;
+completion can run in the background while the wizard shows each Lens
 step's progress; a dashboard apply failure is shown as a warning and does not
 fail the whole completion. A fully reusable plan (every non-Lens operation
 already satisfied by detection, the administrator record, or the marker) can
@@ -915,14 +964,19 @@ uses the normal delete flow.
    namespace resources** option defaults to unchecked, so the Gateway namespace
    and Lens-owned resources in it are kept unless you select it. Keeping
    deployments while deleting the lens namespace, the Gateway namespace, or the
-   CRDs is warned about because those deployments stop working. When the
-   namespaces are separate, the Lens namespace checkbox help notes that
+   CRDs is warned about because those deployments stop working. These warnings
+   appear as an amber warning icon with a count beside the dialog's opening
+   sentence; focusing or selecting it shows each message. When the
+   namespaces are separate, the Lens namespace option's help icon notes that
    Gateway-namespace resources are controlled by the Gateway namespace option.
-3. Review the preview: the deployments and namespaces option 1 would clean, the
-   lens namespace option 2 would delete, the Gateway namespace option 4 would
-   clean (and delete when Lens created it), the CRDs Lens would delete and the
-   CRDs it keeps (with reasons), and the model services that lose this
-   cluster's providers. A never-started draft says only its record will be
+3. The counts appear next to the options — each option's status line, plus a
+   group header reading `none selected` or `N of 4 selected` — and the collapsed
+   **Preview** disclosure opens the detail under a summary count such as
+   `3 to delete · 4 kept`: the deployments the first option would clean, the
+   namespaces the Lens and Gateway namespace options would delete (the Gateway
+   namespace only when Lens created it), every resource Lens would remove, what
+   it keeps (including CRDs, with reasons), and the model services that lose
+   this cluster's providers. A never-started draft says only its record will be
    removed; a draft that has started follows normal cleanup.
 4. Click **Delete**.
    - If your kubeconfig has permission to delete all selected resources, Lens removes them and deletes the registration immediately.

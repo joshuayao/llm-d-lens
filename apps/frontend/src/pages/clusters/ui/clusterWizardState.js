@@ -94,6 +94,10 @@ export const MONITORING_NAMESPACE = 'llm-d-monitoring';
 export const LENS_NAMESPACE_PREFIX = 'lens-system';
 
 export const CAPACITY_PATTERN = /^\d+(Gi|Mi|Ti)$/;
+// Every planned volume needs a capacity; an auto-adopted claim that does not
+// report its size records the same nominal value the backend uses. Local to the
+// reuse mapping so it is never mistaken for a user-facing default.
+const STORAGE_DEFAULT_CAPACITY = '100Gi';
 export const REPO_ID_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 export const LENS_NAMESPACE_POOL_PREFIX = 'lens-deploy-';
 export const PROTECTED_LENS_NAMESPACES = new Set([
@@ -884,6 +888,67 @@ export function clearResumeState(storage = defaultResumeStorage()) {
     }
 }
 
+export const REUSE_OPT_OUT_KEY = 'lens.createCluster.reuseOptOut';
+export const REUSE_OPT_OUT_LIMIT = 16;
+
+/** True when the namespace pair was explicitly opted out of reuse defaults. */
+export function isReuseOptedOut(keys = [], key) {
+    const target = text(key);
+    if (!target) return false;
+    return (Array.isArray(keys) ? keys : []).some((entry) => text(entry) === target);
+}
+
+/**
+ * Record an opt-out for one namespace pair. Duplicates and falsy keys are
+ * dropped, and the cap keeps the newest entries after the target.
+ */
+export function addReuseOptOutKey(keys = [], key, limit = REUSE_OPT_OUT_LIMIT) {
+    const target = text(key);
+    const current = (Array.isArray(keys) ? keys : [])
+        .map((entry) => text(entry))
+        .filter((entry) => entry && entry !== target);
+    if (!target) return current;
+    const max = Number.isInteger(limit) && limit > 0 ? limit : REUSE_OPT_OUT_LIMIT;
+    return [...current, target].slice(-max);
+}
+
+/** Forget one opt-out; unknown keys are ignored. */
+export function removeReuseOptOutKey(keys = [], key) {
+    const target = text(key);
+    return (Array.isArray(keys) ? keys : [])
+        .map((entry) => text(entry))
+        .filter((entry) => entry && entry !== target);
+}
+
+/** Read persisted opt-out keys, tolerating disabled or unreadable storage. */
+export function loadReuseOptOuts(storage = defaultResumeStorage()) {
+    try {
+        const raw = storage?.getItem?.(REUSE_OPT_OUT_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.reduce((keys, entry) => addReuseOptOutKey(keys, entry), []);
+    } catch {
+        return [];
+    }
+}
+
+/** Persist opt-out keys; an empty list removes the storage key entirely. */
+export function saveReuseOptOuts(keys = [], storage = defaultResumeStorage()) {
+    try {
+        const next = (Array.isArray(keys) ? keys : [])
+            .map((entry) => text(entry))
+            .filter(Boolean);
+        if (!next.length) {
+            storage?.removeItem?.(REUSE_OPT_OUT_KEY);
+            return;
+        }
+        storage?.setItem?.(REUSE_OPT_OUT_KEY, JSON.stringify(next));
+    } catch {
+        // Storage can be disabled (private mode); reuse still works for this visit.
+    }
+}
+
 function defaultExecutionTokenStorage() {
     // sessionStorage survives a page refresh in the same tab, so a run that is
     // still live keeps its token; closing the tab drops it (the lock then
@@ -1418,7 +1483,13 @@ export function applyReuseDefaults(state = {}, inspection = {}) {
             fields.storageKind = text(storageCandidate.kind) || 'local-disk';
             fields.storageNamespace = lensNamespace;
             fields.storageNamespaceMode = 'existing';
-            fields.storageCapacity = text(storageCandidate.capacity) || state.storageCapacity;
+            // The backend requires a capacity for every planned volume; an
+            // auto-adopted claim whose size is unreadable still records the
+            // nominal default, and a valid measured size always wins.
+            const measuredCapacity = text(storageCandidate.capacity);
+            fields.storageCapacity = CAPACITY_PATTERN.test(measuredCapacity)
+                ? measuredCapacity
+                : STORAGE_DEFAULT_CAPACITY;
             if (text(storageCandidate.storageName)) fields.storageName = text(storageCandidate.storageName);
             if (storageCandidate.hostPath) fields.hostPath = storageCandidate.hostPath;
             if (storageCandidate.nfsServer) fields.nfsServer = storageCandidate.nfsServer;
@@ -1519,6 +1590,34 @@ export function reuseInspectionKey(clusterId, lensNamespace, gatewayNamespace = 
     if (!id || !lensTarget) return null;
     const gatewayTarget = text(gatewayNamespace) || lensTarget;
     return `${id}\u0000${lensTarget}\u0000${gatewayTarget}`;
+}
+
+/**
+ * Namespace facts to keep when the operator opts out of reuse defaults. The
+ * namespaces still predate Lens, so the plan must never try to create them,
+ * but their reusable contents are not adopted.
+ */
+export function reuseNamespaceFactFields(inspection) {
+    if (!inspection || typeof inspection !== 'object') return {};
+    const lensExists = inspection.exists === true;
+    const gatewayKnown = typeof inspection.gatewayExists === 'boolean';
+    if (typeof inspection.exists !== 'boolean' && !gatewayKnown) return {};
+    const gatewayExists = gatewayKnown ? inspection.gatewayExists : lensExists;
+    const fields = { gatewayNamespaceMode: gatewayExists ? 'existing' : 'create' };
+    if (lensExists) fields.lensNamespaceReused = true;
+    return fields;
+}
+
+/** Steps whose inputs reuse defaults filled in, in wizard order. */
+export function reuseAffectedScopes(reuse = {}) {
+    if (!reuse || typeof reuse !== 'object') return [];
+    const scopes = [];
+    if (reuse.gateway || reuse.authz) scopes.push('Gateway');
+    if (reuse.accelerators) scopes.push('Accelerator');
+    if (reuse.monitoring) scopes.push('Monitoring');
+    if (reuse.hfSecret) scopes.push('HF token');
+    if (reuse.storage) scopes.push('Model Storage');
+    return scopes;
 }
 
 /** True when the deletion preview warns that Lens did not create the Lens namespace. */
@@ -1900,6 +1999,30 @@ export function vllmImageValidationError(state = {}) {
 
 export function monitoringStepValid(state = {}) {
     return !monitoringValidationError(state);
+}
+
+/**
+ * Return the monitoring error only when the optional Custom fields alone cause
+ * it, so the collapsed header can flag those values instead of every error.
+ */
+export function monitoringCustomError(state = {}) {
+    const message = monitoringValidationError(state);
+    if (!message) return '';
+    const withoutCustom = { ...state, prometheusNodePort: '', grafanaNodePort: '', monitoringHost: '' };
+    return monitoringValidationError(withoutCustom) ? '' : message;
+}
+
+/** Summarize the optional Custom values shown on the collapsed monitoring header. */
+export function monitoringCustomSummary(state = {}) {
+    const host = text(state.monitoringHost);
+    const prometheusNodePort = text(state.prometheusNodePort);
+    const grafanaNodePort = text(state.grafanaNodePort);
+    return [
+        host && `Host ${host}`,
+        prometheusNodePort && `Prometheus NodePort ${prometheusNodePort}`,
+        grafanaNodePort && `Grafana NodePort ${grafanaNodePort}`,
+        state.installAcceleratorExporters === false && 'Accelerator exporters off',
+    ].filter(Boolean).join(' · ') || 'Using defaults';
 }
 
 export function storageStepValid(state = {}) {
@@ -2310,6 +2433,335 @@ export function executeDisabledReason({
 }
 
 /**
+ * Pick the one required next step for the Orchestration administrator handoff
+ * panel. The first matching row of the ladder wins, so the panel can render a
+ * single action line instead of a stack of banners. `help` carries the
+ * server-authored instructions (falling back to the same sentence) as data for
+ * the tooltip phase; the panel only renders `sentence` for now.
+ */
+export function permissionNextStep({
+    blocked = false,
+    blockedHf = false,
+    blockedHfReason = null,
+    blockedHfInLensNamespace = false,
+    blockedCount = 0,
+    hasBlockedLens = false,
+    hasHandoff = false,
+    adminReady = false,
+    markerUnconfirmed = false,
+    markerStale = false,
+    markerPartial = false,
+    markerFailed = false,
+    markerRunning = false,
+    hasToken = false,
+    userGateOpen = false,
+    executeAllowed = false,
+    hasScript = false,
+    canLoadScript = false,
+    hasAdminOps = false,
+    hasAdvisoryOps = false,
+    hasActionableAdvisory = false,
+    includeAdvisory = true,
+    adminDoneCount = 0,
+    adminTotal = 0,
+    userOperationCount = 0,
+    hfNamespace = 'the target namespace',
+    advisoryOnlyMode = false,
+    exportAction = null,
+    generatingScript = false,
+    instructions = '',
+} = {}) {
+    // A script can only be exported when the panel holds one or can generate
+    // it; ignore an inconsistent exportAction from a caller.
+    const action = exportAction && (hasScript || canLoadScript) ? exportAction : null;
+    // The script controls are shown exactly when the old inline administrator
+    // script card was visible, plus the optional-upgrade card, so the ladder is
+    // the one place that decides which actions exist.
+    const canExport = Boolean(action)
+        && !userGateOpen
+        && !adminReady
+        && ((!advisoryOnlyMode && hasAdminOps)
+            || (hasAdvisoryOps && hasActionableAdvisory));
+    const exportSecondary = canExport ? ['copy', 'recheck'] : [];
+    // One sentence replaces the old action line plus the paste-safe hint, so the
+    // panel never shows the same guidance twice.
+    const exportSentence = 'Send the script to an Orchestration administrator and have them run it with bash (use Copy to paste it safely into a child shell), then Re-check.';
+    // Without a script there is nothing to send, so the marker rows must not name
+    // an action the user cannot take.
+    const markerSentence = action
+        ? exportSentence
+        : 'Re-check to regenerate the Orchestration administrator script.';
+    // Never point at the Execute button unless the caller says execution is
+    // actually allowed in this state.
+    // The panel holds one generated script whose contents depend on whether
+    // optional advisory upgrades are included, so the copy must name that state.
+    const advisorySentences = executeAllowed
+        ? {
+            included: 'Optional: download the upgrade script and have an Orchestration administrator run it, or click Execute below to continue without upgrading.',
+            excluded: 'Optional prerequisite upgrades are left out of the administrator script. Click Execute below to continue without upgrading.',
+        }
+        : {
+            included: 'Optional: download the upgrade script and have an Orchestration administrator run it. You can also continue without upgrading.',
+            excluded: 'Optional prerequisite upgrades are left out of the administrator script.',
+        };
+    const advisorySentence = includeAdvisory ? advisorySentences.included : advisorySentences.excluded;
+
+    // `emphasis` names the single saturated control; `primary` is the semantic
+    // next action and may differ (Re-check can close the sentence while Download
+    // is the live work).
+    const finish = (row) => {
+        let sentence = row.sentence;
+        let suffix = false;
+        if (row.blockedRow && hasHandoff && !adminReady && (markerStale || markerFailed)) {
+            suffix = true;
+            sentence += markerStale
+                ? ' Send the current script as well: the marker is from an older plan.'
+                : ' Rerun the script as well: it stopped before finishing.';
+        }
+        const trimmedInstructions = String(instructions ?? '').trim();
+        return {
+            code: row.code,
+            tone: row.tone,
+            sentence,
+            suffix,
+            primary: row.primary,
+            secondary: row.secondary || [],
+            canExport,
+            emphasis: row.emphasis,
+            // Rows whose work is entirely finished keep their sentence but must
+            // not offer a refresh control that only repeats the same report.
+            showRecheck: row.showRecheck !== false,
+            help: trimmedInstructions || sentence,
+        };
+    };
+
+    if (blocked && blockedHf && blockedHfReason === 'admin_grant_missing') {
+        return finish({
+            code: 'hf-grant-missing',
+            tone: 'danger',
+            sentence: `The administrator script did not grant secrets access in ${hfNamespace}. Regenerate and re-run it, then Re-check.`,
+            primary: 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+            blockedRow: true,
+        });
+    }
+    if (blocked && blockedHf && blockedHfInLensNamespace) {
+        return finish({
+            code: 'hf-bind-required',
+            tone: 'danger',
+            sentence: 'An administrator must bind the lens-namespace-operator Role to your edit ServiceAccount.',
+            primary: 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+            blockedRow: true,
+        });
+    }
+    if (blocked && blockedHf) {
+        return finish({
+            code: 'hf-namespace-outside',
+            tone: 'danger',
+            sentence: `Lens needs secrets access in ${hfNamespace} to write the HF token Secret.`,
+            primary: 'recheck',
+            secondary: exportSecondary.concat('edit-namespace'),
+            emphasis: canExport ? 'export' : 'recheck',
+            blockedRow: true,
+        });
+    }
+    if (blocked && hasBlockedLens && blockedCount > 0) {
+        return finish({
+            code: 'blocked-lens',
+            tone: 'danger',
+            sentence: `Fix the ${blockedCount} blocked operation(s) or adjust the plan, then Re-check.`,
+            primary: 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+            blockedRow: true,
+        });
+    }
+    if (blocked && blockedCount > 0) {
+        return finish({
+            code: 'blocked-user-owned',
+            tone: 'danger',
+            sentence: `Fix the ${blockedCount} blocked user-owned operation(s), then Re-check.`,
+            primary: 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+            blockedRow: true,
+        });
+    }
+    if (blocked) {
+        return finish({
+            code: 'blocked-empty',
+            tone: 'danger',
+            sentence: 'This report lists no blocked operation. Re-check to refresh the permission check.',
+            primary: 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+            blockedRow: true,
+        });
+    }
+    const markerGuard = hasHandoff && !adminReady;
+    if (markerGuard && markerFailed) {
+        return finish({
+            code: 'marker-failed',
+            tone: 'danger',
+            sentence: markerSentence,
+            primary: action ? 'export' : 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+        });
+    }
+    if (markerGuard && markerStale) {
+        return finish({
+            code: 'marker-stale',
+            tone: 'danger',
+            sentence: markerSentence,
+            primary: action ? 'export' : 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+        });
+    }
+    if (markerGuard && markerUnconfirmed) {
+        return finish({
+            code: 'marker-unconfirmed',
+            tone: 'warning',
+            sentence: markerSentence,
+            primary: action ? 'export' : 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+        });
+    }
+    if (markerGuard && markerPartial) {
+        return finish({
+            code: 'marker-partial',
+            tone: 'warning',
+            sentence: markerSentence,
+            primary: action ? 'export' : 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+        });
+    }
+    if (markerGuard && markerRunning) {
+        return finish({
+            code: 'marker-running',
+            tone: 'info',
+            sentence: `The Orchestration administrator script is still running (${adminDoneCount}/${adminTotal} done). Re-check when it finishes.`,
+            primary: 'recheck',
+            secondary: [],
+            emphasis: 'recheck',
+        });
+    }
+    if (adminReady && !hasToken) {
+        return finish({
+            code: 'token-required',
+            tone: 'warning',
+            sentence: 'Orchestration administrator steps are verified. Re-check to get the execution token.',
+            primary: 'recheck',
+            secondary: [],
+            emphasis: 'recheck',
+        });
+    }
+    if (userGateOpen && executeAllowed) {
+        return finish({
+            code: 'ready-execute',
+            tone: 'success',
+            sentence: `Orchestration administrator marker verified (${adminDoneCount}/${adminTotal} done) and execution token ready. Click Execute below to continue.`,
+            primary: 'recheck',
+            secondary: [],
+            emphasis: 'none',
+        });
+    }
+    if (userGateOpen) {
+        return finish({
+            code: 'ready-no-execute',
+            tone: 'success',
+            sentence: `Orchestration administrator marker verified (${adminDoneCount}/${adminTotal} done) and execution token ready. Re-check to refresh execution readiness.`,
+            primary: 'recheck',
+            secondary: [],
+            emphasis: 'none',
+        });
+    }
+    if (hasAdvisoryOps && advisoryOnlyMode) {
+        return finish({
+            code: 'advisory-only',
+            tone: 'info',
+            sentence: advisorySentence,
+            primary: action ? 'export' : null,
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'none',
+            // The check passed and the remaining work is optional, so there is
+            // nothing a refresh could change.
+            showRecheck: false,
+        });
+    }
+    if (hasAdminOps && !adminReady && !hasScript && canLoadScript) {
+        return finish({
+            code: 'awaiting-generate',
+            tone: 'warning',
+            sentence: generatingScript
+                ? 'Generating the Orchestration administrator script.'
+                : 'Generate the script, then send it to an Orchestration administrator.',
+            primary: 'export',
+            secondary: ['recheck'],
+            emphasis: 'export',
+        });
+    }
+    if (hasAdminOps && !adminReady && !hasScript) {
+        return finish({
+            code: 'awaiting-script',
+            tone: 'warning',
+            sentence: 'Re-check to regenerate the Orchestration administrator script.',
+            primary: 'recheck',
+            secondary: [],
+            emphasis: 'recheck',
+        });
+    }
+    if (hasAdminOps && !adminReady) {
+        return finish({
+            code: 'awaiting-export',
+            tone: 'warning',
+            sentence: exportSentence,
+            primary: action ? 'export' : 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'recheck',
+        });
+    }
+    if (hasAdvisoryOps && !hasAdminOps) {
+        return finish({
+            code: 'advisory-unflagged',
+            tone: 'info',
+            sentence: advisorySentence,
+            primary: action ? 'export' : 'recheck',
+            secondary: exportSecondary,
+            emphasis: canExport ? 'export' : 'none',
+        });
+    }
+    if (userOperationCount > 0 && !hasAdminOps && !hasAdvisoryOps) {
+        return finish({
+            code: 'user-ops-only',
+            tone: 'success',
+            sentence: executeAllowed
+                ? 'Permissions are ready. Click Execute below to continue.'
+                : 'Permissions are ready for this plan.',
+            primary: null,
+            secondary: [],
+            emphasis: 'none',
+            showRecheck: false,
+        });
+    }
+    return finish({
+        code: 'no-operations',
+        tone: 'neutral',
+        sentence: 'No operations required.',
+        primary: null,
+        secondary: [],
+        emphasis: 'none',
+        showRecheck: false,
+    });
+}
+
+/**
  * Hide the Execute step's Setup progress panel until execution is active,
  * finished, failed, or a live resumed run has recorded user/Lens/failed progress.
  */
@@ -2590,4 +3042,37 @@ export function resolveStackRowStatus(
     }
 
     return null;
+}
+
+// The wizard's Gateway provider ids map onto the pinned profile's
+// `gateway_providers` keys (llm_d_stack.yaml); GKE Gateway is cloud-managed and
+// has no pinned version.
+const GATEWAY_PROVIDER_VERSION_KEY = {
+    istio: 'istio',
+    'envoy-ai-gateway': 'envoy_ai_gateway',
+    agentgateway: 'agentgateway',
+};
+
+/**
+ * Pinned version of every llm-d stack component the wizard will install, in the
+ * same order and with the same labels as the `llm-d stack` step table.
+ * Detection-only rows (image pre-pull, Gateway ext_authz) and `min_k8s_version`
+ * are not components and are omitted. Empty until the stack profile loads.
+ */
+export function stackVersionFacts(versions, gatewayProvider) {
+    if (!versions || typeof versions !== 'object') return [];
+    const providerKey = GATEWAY_PROVIDER_VERSION_KEY[gatewayProvider];
+    const providerLabel = GATEWAY_PROVIDERS.find((provider) => provider.id === gatewayProvider)?.label
+        || gatewayProvider;
+    return [
+        { label: 'llm-d', value: versions.llm_d },
+        { label: 'llm-d-router (chart / EPP / P/D sidecar)', value: versions.llm_d_router },
+        { label: 'llm-d-benchmark', value: versions.llm_d_lensmark },
+        { label: 'Inference Payload Processor', value: versions.llm_d_inference_payload_processor },
+        { label: 'Kubernetes Gateway API', value: versions.k8s_gateway_api },
+        { label: 'Gateway API Inference Extension', value: versions.k8s_gateway_api_inference_extension },
+        { label: 'llm-d Router CRDs', value: versions.llm_d_router },
+        { label: 'LeaderWorkerSet (LWS) controller', value: versions.k8s_lws },
+        { label: `Gateway — ${providerLabel}`, value: providerKey ? versions.gateway_providers?.[providerKey] : null },
+    ].filter((row) => Boolean(row.value));
 }

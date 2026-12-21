@@ -915,7 +915,9 @@ planned/adopted 的 model-cache
     advisory operation（例如未验证的版本化前置条件）时，该路由返回可选的前置条件
     升级脚本（状态 `200`），而不是 `409 admin_operations_not_required`；脚本头部
     用 `# adminOperations:` 与 `# advisoryOperations:` 区分，响应中的
-    `adminOperations` 列表包含 advisory id。只有不可执行的 advisory 条目时仍返回
+    `adminOperations` 列表包含 advisory id。可选请求体 `{includeAdvisory}`（默认
+    `true`）决定可选操作是否写入脚本；响应新增 `advisoryIncluded`。只有不可执行的
+    advisory 条目时仍返回
     `409 admin_operations_not_required`。管理员脚本使用管理员凭据检查版本化前置条件
     （LWS controller Deployment 标签 → 检测到的 controller 命名空间 Helm
     `appVersion` → 镜像 tag；Gateway/stack CRD bundle-version 注解）：较旧版本，或存在
