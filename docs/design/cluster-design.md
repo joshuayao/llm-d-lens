@@ -807,9 +807,10 @@ repo id      [meta-llama/Llama-3.1-8B-Instruct]
 revision     [main]
 
 ── Storage location (required) ────────────────────────────
-A new Storage volume is always created — the following is exactly the same as
-the Storage page's "New volume" form, with no default values; the user must fill
-out everything manually:
+A Storage volume is either reused as an adopted (`adoptExisting`) volume or
+created new — when created, the following is exactly the same as the Storage
+page's "New volume" form, with no default values; the user must fill out
+everything manually:
     kind          ( ) local-disk  ( ) nfs  ( ) ... (same as StorageVolumeCreateRequest)
     capacity      [__________]  (required, no default)
     hostPath      [__________]  (required when kind=local-disk, no default)
@@ -1522,14 +1523,33 @@ Gateway manifests/authz, IPP, storage, Secrets, cache Jobs and similar stay out.
 The wizard runs inspection after Basic Info. Later reused steps become compact
 **Reused from <namespace>** cards with a **Clear reuse defaults** action; Stack
 rows read **Reused (verified by administrator on …)** or **Reused (earlier admin
-handoff on …)**. Clearing keeps the inspection facts — the namespaces exist, so
-the namespace modes stay `existing` — but stops adopting the namespace's
-contents. The opt-out is recorded in browser storage under
+handoff on …)**. A reuse summary or notice state describes the reuse decision
+that produced the fields currently on screen, so Lens-scoped and Gateway-scoped
+reuse are tracked separately and a namespace-pair change cannot leave a notice
+asserting reuse whose fields were cleared. Clearing keeps the inspection facts —
+the namespaces exist, so the namespace modes stay `existing` — but stops adopting
+the namespace's contents. The opt-out is recorded in browser storage under
 `lens.createCluster.reuseOptOut`, keyed by cluster plus Lens and Gateway
 namespace; the cleared plan is saved immediately, and the banner is replaced by
 a cleared notice listing the affected field groups plus **Use reuse again**. An
 adopted-storage card asks for hostPath/NFS only when the retained PV's source is
-unreadable, and records whether the operator supplied it.
+unreadable, and records whether the operator supplied it. Its
+`adopt_existing.capacity` is evidence: it holds only a size the claim or its
+PersistentVolume reported, and is `null` when neither reported one; the
+applied size lives on `storage.capacity` (measured or nominal) and is never
+mirrored into the adopt block, so existing stored plans reload to the same
+canonical JSON and plan hash.
+Normalization requires `storage.capacity` for every kind other than `none`
+(`cluster/plan.py::_normalize_storage`, validated before the adopt branch), so a
+reused claim whose size is unreported still records the nominal `100Gi` on the
+applied field, while the adopt block's `capacity` carries only the size the
+claim or its PersistentVolume reported and is `null` otherwise. That requirement
+is why the nominal belongs on `storage.capacity` and can never be kept only in
+the adopt block.
+A plan saved before this provenance rule keeps a mirrored size in its adopt block
+and displays it as a known size on resume, suppressing the nominal-size note,
+until **Clear reuse defaults** is applied; the rule applies to plans saved after
+the change.
 
 `storage.adoptExisting` reuses a named PVC/PV by reference. Static
 `local-disk`/`nfs` Model Cache volumes mount inline Pod volumes directly at

@@ -263,6 +263,8 @@ HF token 和 **Model Storage** 的输入，但命名空间仍记录为已存在
 与 Gateway 命名空间记录在浏览器存储中（`lens.createCluster.reuseOptOut`），清除后的计划会
 立即保存，因此刷新不会恢复被复用的值。随后同一位置会显示清除通知并提供 **Use reuse again**。
 修改 Lens 或 Gateway 命名空间会改为检查新的组合，因此已清除的选择绝不会带到其他命名空间；
+Lens 范围与 Gateway 范围的复用分别跟踪，因此清除后只修改 Gateway 命名空间时，Gateway 范围
+会重新复用，而 Lens 范围的步骤保持已清除状态，复用通知只列出仍生效的范围。
 由于该选择保存在浏览器中，在不同浏览器中恢复 draft 会重新应用复用默认值。
 版本感知前置条件（Gateway API、Gateway API Inference Extension 与 llm-d Router CRD bundle、LeaderWorkerSet CRD，以及
 LeaderWorkerSet controller）只有在已安装版本与固定版本匹配时才复用；较旧的 bundle 显示
@@ -270,9 +272,10 @@ LeaderWorkerSet controller）只有在已安装版本与固定版本匹配时才
 **Reused**。无法验证的版本化前置条件是非阻塞的可选 advisory 条目：你可以在不升级它们的
 情况下继续并执行计划。保留的存储卷会作为 adopted volume 提供；此时
 **Configure storage** 会以只读摘要显示该卷的类型、名称、容量、访问模式和命名空间，而不是
-创建字段，并且只询问 claim 无法提供的信息：保留 PV 的源无法读取时询问 hostPath/NFS，
-claim 未报告容量时使用标称（nominal）capacity，并标注为标称、绝不作为实测容量展示。
-它会记录来源是否由你提供。
+创建字段，并且只询问 claim 无法提供的信息：保留 PV 的源无法读取时询问 hostPath/NFS。
+摘要显示的容量是 claim 或其 PersistentVolume 实际报告的大小（采用 `Gi`/`Mi`/`Ti` 形式）；
+无法获得可用容量时——两者都未报告，或报告的数值不是这种形式——摘要显示容量未知，并在说明
+中列出 Lens 记录的标称（nominal）capacity，绝不将其作为实测容量展示。它会记录来源是否由你提供。
 
 管理员准备的普通 llm-d 命名空间默认复用，不会再次要求安装。复用检查
 （`POST /clusters/{id}/inspect-lens-namespace`）接受可选的 `gatewayNamespace`；`exists`

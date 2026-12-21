@@ -220,6 +220,8 @@ class AdoptExistingStoragePlan(StrictModel):
     #: Preferred human name for the adopted volume; the wizard sends it so an
     #: adopted pair is not named after the ``storage-<kind>`` placeholder.
     storage_name: str | None = Field(default=None, alias="storageName")
+    #: The size the retained claim or its PersistentVolume actually reported;
+    #: absent when the size is unknown. Never the plan's nominal default.
     capacity: str | None = None
     access_mode: str | None = Field(default=None, alias="accessMode")
     #: The retained object's ``prism.ai/storage-volume-id`` label value, kept as
@@ -242,6 +244,8 @@ class StoragePlan(StrictModel):
     volume_id: str | None = Field(default=None, alias="volumeId")
     namespace: str | None = None
     namespace_mode: Literal["create", "existing"] | None = Field(default=None, alias="namespaceMode")
+    #: The recorded size the plan applies, measured or nominal. An adopted
+    #: volume's reported size lives in ``adopt_existing.capacity`` instead.
     capacity: str | None = None
     storage_class: str | None = Field(default=None, alias="storageClass")
     access_mode: str | None = Field(default=None, alias="accessMode")
@@ -681,7 +685,11 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str, lens_namespace:
                 validate_storage_volume_id(owner_id)
             except ValueError as exc:
                 raise PlanValidationError(str(exc)) from exc
-        capacity = _validate_capacity(adopt.capacity or storage.capacity or "100Gi")
+        # ``adopt.capacity`` is evidence: keep only a size the claim/PV actually
+        # reported. The recorded, possibly nominal, size below stays on
+        # ``storage.capacity`` and is never mirrored into the adopt block.
+        reported_capacity = _validate_capacity(adopt.capacity) if adopt.capacity else None
+        capacity = reported_capacity or _validate_capacity(storage.capacity or "100Gi")
         access_mode = adopt.access_mode or storage.access_mode or "ReadWriteMany"
         if access_mode not in ACCESS_MODES:
             raise PlanValidationError(f"storage.accessMode must be one of {', '.join(ACCESS_MODES)}")
@@ -728,7 +736,7 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str, lens_namespace:
                         "pvc_name": pvc_name,
                         "pv_name": pv_name,
                         "owner_id": owner_id,
-                        "capacity": capacity,
+                        "capacity": reported_capacity,
                         "access_mode": access_mode,
                     }
                 ),

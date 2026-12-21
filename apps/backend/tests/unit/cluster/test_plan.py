@@ -1900,11 +1900,93 @@ def test_adopted_storage_populates_the_source_when_the_pv_is_readable():
             "adoptExisting": {
                 "pvcName": "prism-storage-storage-07754e68",
                 "pvName": "prism-storage-storage-07754e68",
+                "capacity": "50Gi",
             },
         }
     )
     assert plan.storage.host_path == "/mnt/data/huggingface-cache"
+    # A size the claim reports stays evidence; normalization does not rewrite it.
     assert plan.storage.adopt_existing.capacity == "50Gi"
+    assert plan.storage.capacity == "50Gi"
+
+
+def test_adopted_storage_does_not_mirror_the_applied_capacity_into_the_adopt_block():
+    plan = _normalized(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "hostPath": "/mnt/data/huggingface-cache",
+            "capacity": "100Gi",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+            },
+        }
+    )
+    # The claim reported no size: the adopt block must not claim the applied
+    # (here nominal) size as a measurement, while the plan still records it.
+    assert plan.storage.capacity == "100Gi"
+    assert plan.storage.adopt_existing is not None
+    assert plan.storage.adopt_existing.capacity is None
+
+
+def test_reloading_a_stored_adopted_plan_keeps_its_plan_hash():
+    saved = _normalized(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "hostPath": "/mnt/data/huggingface-cache",
+            "capacity": "50Gi",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+                "ownerId": "storage-07754e68",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        }
+    )
+    # A plan saved before the adopt block stopped mirroring the recorded size
+    # carries that size there. ``guard.load_plan`` re-normalizes the stored
+    # document; the adopt capacity must survive as input so the canonical JSON,
+    # the plan hash and any permission report keyed on it stay unchanged.
+    stored_document = saved.model_dump(mode="json", by_alias=True)
+    assert stored_document["storage"]["adoptExisting"]["capacity"] == "50Gi"
+    reloaded = normalize_plan(stored_document, cluster_id=CLUSTER_ID)
+    assert canonical_plan_json(reloaded) == canonical_plan_json(saved)
+    assert plan_hash(reloaded) == plan_hash(saved)
+
+
+def test_reloading_a_stored_adopted_plan_without_a_reported_capacity_keeps_its_plan_hash():
+    saved = _normalized(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "hostPath": "/mnt/data/huggingface-cache",
+            "capacity": "100Gi",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+                "ownerId": "storage-07754e68",
+                "accessMode": "ReadWriteMany",
+            },
+        }
+    )
+    # The new default shape: the claim reported no size, so the stored adopt
+    # block carries ``capacity: null``. ``guard.load_plan`` re-normalizes the
+    # stored document without inventing a reported size, so the canonical JSON,
+    # the plan hash and any permission report keyed on it stay unchanged.
+    stored_document = saved.model_dump(mode="json", by_alias=True)
+    assert stored_document["storage"]["adoptExisting"]["capacity"] is None
+    reloaded = normalize_plan(stored_document, cluster_id=CLUSTER_ID)
+    assert reloaded.storage.adopt_existing is not None
+    assert reloaded.storage.adopt_existing.capacity is None
+    assert reloaded.storage.capacity == "100Gi"
+    assert canonical_plan_json(reloaded) == canonical_plan_json(saved)
+    assert plan_hash(reloaded) == plan_hash(saved)
 
 
 def test_gateway_namespace_rejects_surrounding_whitespace_and_newlines():

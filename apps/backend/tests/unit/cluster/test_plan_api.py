@@ -5501,6 +5501,9 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     assert body["suggestions"]["gateway"]["provider"] == "istio"
     assert body["suggestions"]["gateway"]["name"] == "lens-inference-gateway"
     assert body["suggestions"]["storage"]["adoptExisting"]["pvcName"] == "prism-storage-storage-07754e68"
+    # The suggestion reports only the claim's own 50Gi; a claim that reports no
+    # size now leaves this key null instead of asserting the nominal 100Gi.
+    assert body["suggestions"]["storage"]["adoptExisting"]["capacity"] == "50Gi"
     assert body["suggestions"]["hfTokenSecret"]["tokenSource"] == "existing-secret:hf-token-2651f5a3"
     assert body["suggestions"]["accelerators"] == [{"vendor": "intel", "mode": "dra"}]
     # Monitoring is suggested only because detection proved the stack exists.
@@ -5526,6 +5529,70 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     assert gateway_crds_component["metadata"]["versionVerified"] is False
     assert gateway_crds_component["metadata"]["versionSource"] == "api-discovery"
     assert gateway_crds_component["metadata"]["bundles"]["gateway_api"]["status"] == "unverified"
+
+
+def test_inspect_suggestion_keeps_an_unreported_capacity_out_of_the_adopt_block(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    namespace = "lens-system-no-capacity"
+    cluster = _cluster("inspect-no-capacity")
+    pvc_name = "prism-storage-storage-07754e68"
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+            if argv[:3] == ["kubectl", "get", "persistentvolumeclaims"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": pvc_name,
+                                        "labels": {"prism.ai/storage-volume-id": "storage-07754e68"},
+                                        "annotations": {
+                                            "prism.ai/storage-source-kind": "local-disk",
+                                            "prism.ai/storage-source-host-path": "/mnt/data/huggingface-cache",
+                                        },
+                                    },
+                                    "spec": {
+                                        "volumeName": pvc_name,
+                                        "accessModes": ["ReadWriteMany"],
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return ({}, None)
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: Runner())
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["storage"]["capacity"] is None
+    adopt = body["suggestions"]["storage"]["adoptExisting"]
+    # The claim reports no size, so the adopt block reports none. The probe
+    # plan still carries the nominal 100Gi as its applied ``storage.capacity``
+    # because normalization requires a size for every non-``none`` kind, so
+    # the endpoint keeps returning 200.
+    assert adopt["capacity"] is None
 
 
 def test_inspect_without_monitoring_evidence_suggests_no_existing_stack(monkeypatch):

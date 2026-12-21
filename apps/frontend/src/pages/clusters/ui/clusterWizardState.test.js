@@ -5,6 +5,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ExecutionProgressDetail, ReuseNoticeBanner, STEPS } from './CreateClusterWizard.jsx';
 import {
+    CAPACITY_PATTERN,
     DEFAULT_MODEL_SERVER,
     DEFAULT_ONBOARD_PROVIDER,
     defaultSelectedAccelerators,
@@ -104,6 +105,7 @@ import {
     REUSE_OPT_OUT_LIMIT,
     removeReuseOptOutKey,
     reuseAffectedScopes,
+    reuseDisplay,
     reuseNamespaceFactFields,
     saveReuseOptOuts,
     componentReused,
@@ -114,7 +116,9 @@ import {
     reuseInspectionKey,
     reuseResetFields,
     reuseSummaries,
+    reuseSummariesForAppliedScopes,
     shouldResetReuseForInspection,
+    storageReuseFields,
     validateContainerImageRef,
     verificationBlocksRun,
     verificationFailureAction,
@@ -166,7 +170,13 @@ const STORED_PLAN = {
         hostPath: '/data/models',
         nfsServer: null,
         nfsPath: null,
-        adoptExisting: { pvcName: 'prism-storage-storage-07754e68', pvName: 'prism-storage-storage-07754e68' },
+        // The plan API serializes the adopt block with every key, so a size the
+        // claim never reported arrives as `capacity: null`, not as a missing key.
+        adoptExisting: {
+            pvcName: 'prism-storage-storage-07754e68',
+            pvName: 'prism-storage-storage-07754e68',
+            capacity: null,
+        },
     },
     modelCache: {
         enabled: true,
@@ -283,6 +293,9 @@ test('planToWizardFields maps every stored plan section back to wizard state', (
     assert.deepEqual(fields.storageAdoptExisting, {
         pvcName: 'prism-storage-storage-07754e68',
         pvName: 'prism-storage-storage-07754e68',
+        // The wire keeps the key with a null size; the restored field set must
+        // carry it through so the Storage step still shows "size unknown".
+        capacity: null,
     });
     assert.equal(fields.storageVolumeId, 'storage-abc12345');
     assert.equal(fields.storageCapacity, '100Gi');
@@ -4686,10 +4699,6 @@ test('changing the Lens namespace resets every reuse-derived field', () => {
 test('the wizard renders reuse summaries in place of inputs and resets them on a namespace change', () => {
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
 
-    assert.match(
-        source,
-        /const reuse = useMemo\(\s*\(\) => reuseSummaries\(reuseOptOutInForce \? \{\} : reuseInspection\),\s*\[reuseInspection, reuseOptOutInForce\],\s*\);/,
-    );
     assert.match(source, /function ReuseSummary/);
     for (const item of ['gateway', 'authz', 'inotify', 'accelerators', 'monitoring']) {
         assert.match(source, new RegExp(`reuse\\.${item} \\?`), item);
@@ -4702,6 +4711,137 @@ test('the wizard renders reuse summaries in place of inputs and resets them on a
         /if \(namespaceChanged\) \{\s*resetReuseState\(currentLensNamespace\);\s*reuseInspectionKeyRef\.current = null;\s*\}/,
     );
     assert.match(source, /const reuseOptOutInForce = isReuseOptedOut\(reuseOptOutKeys, reuseOptOutKey\);/);
+});
+
+test('reuseSummariesForAppliedScopes empties only the scopes whose defaults are not applied', () => {
+    const all = reuseSummaries(REUSABLE_INSPECTION);
+    assert.ok(all.gateway && all.authz && all.monitoring && all.hfSecret && all.storage);
+
+    assert.deepEqual(reuseSummariesForAppliedScopes(all, { gateway: true, lens: true }), all);
+
+    const lensOnly = reuseSummariesForAppliedScopes(all, { gateway: false, lens: true });
+    assert.equal(lensOnly.gateway, null);
+    assert.deepEqual(lensOnly.gatewayCandidates, []);
+    assert.equal(lensOnly.gatewayProviderKnown, false);
+    assert.equal(lensOnly.authz, null);
+    assert.deepEqual(lensOnly.storage, all.storage);
+    assert.deepEqual(lensOnly.storageCandidates, all.storageCandidates);
+    assert.deepEqual(lensOnly.monitoring, all.monitoring);
+    assert.deepEqual(lensOnly.accelerators, all.accelerators);
+    assert.deepEqual(lensOnly.hfSecret, all.hfSecret);
+
+    const none = reuseSummariesForAppliedScopes(all, { gateway: false, lens: false });
+    assert.deepEqual(none, {
+        gateway: null,
+        gatewayCandidates: [],
+        gatewayProviderKnown: false,
+        authz: null,
+        inotify: null,
+        accelerators: null,
+        monitoring: null,
+        monitoringCandidates: [],
+        hfSecret: null,
+        storage: null,
+        storageCandidates: [],
+    });
+});
+
+test('reuseDisplay describes the applied decision, not the retained inspection', () => {
+    const evidence = reuseSummaries(REUSABLE_INSPECTION);
+    const lensKey = reuseInspectionKey('cluster-1', 'lens-system-josh-1');
+    const pairKey = reuseInspectionKey('cluster-1', 'lens-system-josh-1');
+    const sharedPairKey = reuseInspectionKey('cluster-1', 'lens-system-josh-1', 'shared-gateway');
+
+    // Full inspection applied defaults for the selected pair.
+    const full = reuseDisplay({
+        evidence,
+        applied: { lensKey, pairKey },
+        lensKey,
+        pairKey,
+        optedOut: false,
+        clearedScopes: [],
+    });
+    assert.deepEqual(full.summaries, evidence);
+    assert.equal(full.banner.state, 'reused');
+    assert.deepEqual(full.banner.scopes, ['Gateway', 'Accelerator', 'Monitoring', 'HF token', 'Model Storage']);
+    assert.equal(full.banner.remembered, false);
+
+    // A Gateway edit invalidates only the Gateway scope; Lens fields stay applied.
+    const gatewayEdit = reuseDisplay({
+        evidence,
+        applied: { lensKey, pairKey },
+        lensKey,
+        pairKey: sharedPairKey,
+        optedOut: false,
+        clearedScopes: [],
+    });
+    assert.equal(gatewayEdit.summaries.gateway, null);
+    assert.equal(gatewayEdit.summaries.authz, null);
+    assert.equal(gatewayEdit.summaries.storage?.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(gatewayEdit.banner.state, 'reused');
+    assert.deepEqual(gatewayEdit.banner.scopes, ['Accelerator', 'Monitoring', 'HF token', 'Model Storage']);
+
+    // Cleared defaults (a recorded opt-out for the old pair) followed by a
+    // Gateway namespace change: the retained inspection still proves reusable
+    // items, but no scope of the new pair is applied, so nothing is summarised.
+    const afterReset = reuseDisplay({
+        evidence,
+        applied: { lensKey: null, pairKey: null },
+        lensKey,
+        pairKey: sharedPairKey,
+        optedOut: false,
+        clearedScopes: ['Gateway', 'Model Storage'],
+    });
+    assert.ok(evidence.storage);
+    assert.equal(afterReset.summaries.storage, null);
+    assert.equal(afterReset.summaries.gateway, null);
+    assert.deepEqual(afterReset.summaries.storageCandidates, []);
+    assert.equal(afterReset.banner.state, 'cleared');
+    assert.deepEqual(afterReset.banner.scopes, ['Gateway', 'Model Storage']);
+    assert.equal(afterReset.banner.remembered, false);
+
+    // A Gateway-only re-inspection applies only the Gateway scope; the cleared
+    // Lens scope stays hidden although its evidence is present.
+    const gatewayOnly = reuseDisplay({
+        evidence,
+        applied: { lensKey: null, pairKey: sharedPairKey },
+        lensKey,
+        pairKey: sharedPairKey,
+        optedOut: false,
+        clearedScopes: ['Gateway', 'Model Storage'],
+    });
+    assert.equal(gatewayOnly.summaries.gateway?.provider, 'istio');
+    assert.equal(gatewayOnly.summaries.storage, null);
+    assert.equal(gatewayOnly.banner.state, 'reused');
+    assert.deepEqual(gatewayOnly.banner.scopes, ['Gateway']);
+
+    // A recorded opt-out is announced as remembered.
+    const optedOut = reuseDisplay({
+        evidence,
+        applied: { lensKey: null, pairKey: null },
+        lensKey,
+        pairKey,
+        optedOut: true,
+        clearedScopes: ['Gateway', 'Model Storage'],
+    });
+    assert.equal(optedOut.banner.state, 'cleared');
+    assert.equal(optedOut.banner.remembered, true);
+});
+
+test('reuse applied markers and the rewritten capacity wiring stay wired', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    // resetReuseState clears both markers; the Gateway input handler clears the pair.
+    assert.match(source, /setReuseApplied\(\{ lensKey: null, pairKey: null \}\);/);
+    assert.match(source, /setReuseApplied\(\(current\) => \(\{ \.\.\.current, pairKey: null \}\)\);/);
+    // runReuseInspection marks both scopes only for a full application, and
+    // keeps the Lens marker as-is for a Gateway-only re-inspection.
+    assert.match(
+        source,
+        /setReuseApplied\(\(current\) => \(optedOut\s*\?\s*\{ lensKey: null, pairKey: null \}\s*:\s*\{\s*lensKey: gatewayOnly \? current\.lensKey : reuseInspectionKey\(clusterId, target\),\s*pairKey: key,\s*\}\)\);/,
+    );
+    // The dead post-inspection capacity clamp is gone.
+    assert.doesNotMatch(source, /appliedFields\.storageCapacity = /);
+    assert.doesNotMatch(source, /function adoptedStorageCapacity/);
 });
 
 test('resetting reuse state restores the default accelerator selection', () => {
@@ -5290,27 +5430,149 @@ test('the storage reuse branch shows only the adopted volume and its missing sou
 });
 
 test('adopting a claim without a reported size records the nominal capacity', () => {
+    // A measured size is kept verbatim in both the evidence block and the plan.
+    const measured = storageReuseFields({
+        pvcName: 'data-pvc',
+        storageName: 'data',
+        kind: 'nfs',
+        capacity: '75Gi',
+        nfsServer: 'nfs.example.com',
+        nfsPath: '/export/models',
+    }, { lensNamespace: 'lens-system-josh-1' });
+    assert.equal(measured.storageAdoptExisting.capacity, '75Gi');
+    assert.equal(measured.storageCapacity, '75Gi');
+    assert.equal(measured.storageAdoptExisting.pvcName, 'data-pvc');
+    assert.equal(measured.storageKind, 'nfs');
+    assert.equal(measured.storageNamespace, 'lens-system-josh-1');
+    assert.equal(measured.storageNamespaceMode, 'existing');
+    assert.equal(measured.nfsServer, 'nfs.example.com');
+    assert.equal(measured.nfsPath, '/export/models');
+
+    // No reported size: the evidence omits it and the plan records the nominal.
+    const unmeasured = storageReuseFields({
+        pvcName: 'data-pvc',
+        storageName: 'data',
+        kind: 'local-disk',
+        capacity: '',
+        hostPath: '/mnt/models',
+    }, { lensNamespace: 'lens-system-josh-1' });
+    assert.equal('capacity' in unmeasured.storageAdoptExisting, false);
+    assert.equal(unmeasured.storageCapacity, '100Gi');
+
+    // An unmeasurable value is clamped to the nominal default.
+    const unreadable = storageReuseFields({
+        pvcName: 'data-pvc',
+        kind: 'local-disk',
+        capacity: 'unknown',
+    }, { lensNamespace: 'lens-system-josh-1' });
+    assert.equal(unreadable.storageCapacity, '100Gi');
+
+    // The auto-adoption path and the explicit picker share the same writer.
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: {
+            ...REUSABLE_INSPECTION.storage,
+            kind: null,
+            hostPath: null,
+            capacity: undefined,
+        },
+        suggestions: {
+            ...REUSABLE_INSPECTION.suggestions,
+            storage: {
+                adoptExisting: {
+                    ...REUSABLE_INSPECTION.suggestions.storage.adoptExisting,
+                    capacity: undefined,
+                },
+            },
+        },
+    };
+    const auto = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal('capacity' in auto.storageAdoptExisting, false);
+    assert.equal(auto.storageCapacity, '100Gi');
+
+    // Automatic adoption is exactly this helper applied to the chosen claim, so
+    // the picker and the inspection cannot drift apart.
+    const chosen = preferredStorageCandidate(REUSE_INSPECTION);
+    const viaHelper = storageReuseFields(chosen, { lensNamespace: 'lens-system-josh-1' });
+    const applied = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+    for (const key of [
+        'storageAdoptExisting',
+        'storageAdoptSourceUnknown',
+        'storageAdoptSourceOrigin',
+        'storageAdoptSourceVerified',
+        'storageKind',
+        'storageCapacity',
+        'storageNamespace',
+        'storageNamespaceMode',
+        'storageName',
+        'hostPath',
+        'nfsServer',
+        'nfsPath',
+    ]) {
+        assert.deepEqual(applied[key], viaHelper[key], key);
+    }
+
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
-    // The plan rejects an empty capacity, so the adopt path records the same
-    // nominal default the backend uses while the claim's own size stays unknown.
     assert.match(source, /const STORAGE_DEFAULT_CAPACITY = '100Gi';/);
-    assert.match(
-        source,
-        /function adoptedStorageCapacity\(capacity\) \{\s*const value = String\(capacity \|\| ''\)\.trim\(\);\s*return CAPACITY_PATTERN\.test\(value\) \? value : STORAGE_DEFAULT_CAPACITY;\s*\}/,
-    );
-    // Both explicit adoption and the auto-adoption from the namespace inspection.
-    assert.match(source, /storageCapacity: adoptedStorageCapacity\(candidate\.capacity\),/);
-    assert.match(
-        source,
-        /if \(!optedOut && appliedFields\.storageAdoptExisting\?\.pvcName\) \{\s*appliedFields\.storageCapacity = adoptedStorageCapacity\(appliedFields\.storageCapacity\);\s*\}/,
-    );
     // The summary reports an unmeasured capacity honestly instead of the default.
     assert.match(source, /storageCapacityKnown \? storageMeasuredCapacity : 'size unknown'/);
-    assert.match(source, /The plan records a nominal capacity because this claim does not report its size\./);
+    assert.match(
+        source,
+        /The plan records \$\{storageNominalCapacity\} because this claim does not report its size\./,
+    );
     // A reuse state never falls back to the create form when the capacity is unknown.
     const summaryVisible = source.match(/const storageSummaryVisible = ([^;]+);/);
     assert.ok(summaryVisible);
     assert.equal(summaryVisible[1].includes('CAPACITY_PATTERN'), false);
+});
+
+test('a reused volume that reports no size still counts as applied storage', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: { ...REUSABLE_INSPECTION.storage, capacity: undefined },
+        suggestions: {
+            ...REUSABLE_INSPECTION.suggestions,
+            storage: {
+                adoptExisting: {
+                    ...REUSABLE_INSPECTION.suggestions.storage.adoptExisting,
+                    capacity: undefined,
+                },
+            },
+        },
+    };
+    const reuse = reuseSummaries(inspection);
+    assert.equal(reuse.storage.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(reuse.storage.capacity, '');
+    // The summary renders "size unknown" because the recorded capacity is not usable.
+    assert.equal(CAPACITY_PATTERN.test(reuse.storage.capacity), false);
+    // The notice still names Model Storage among the scopes it filled in.
+    assert.ok(reuseAffectedScopes(reuse).includes('Model Storage'));
+
+    // A reloaded draft keeps the recorded size while the adopt block reports no
+    // usable size (the wire shape carries `capacity: null`), so the Storage step
+    // still prints "size unknown" after the round trip.
+    const resumed = planToWizardFields(STORED_PLAN);
+    const resumedAdoptCapacity = resumed.storageAdoptExisting.capacity;
+    assert.equal(resumed.storageCapacity, '100Gi');
+    assert.equal(CAPACITY_PATTERN.test(resumed.storageCapacity), true);
+    // The adopt block holds no usable size: absent, null and empty are equally
+    // unusable, so assert the value rather than the key's presence.
+    assert.equal(resumedAdoptCapacity ?? '', '');
+    assert.equal(CAPACITY_PATTERN.test(resumedAdoptCapacity), false);
+    // Mirrors the Storage step's own derivation (`storageSummary` /
+    // `storageCapacityKnown` in CreateClusterWizard.jsx): the adopted claim is
+    // active and its size unknown, so the nominal note is the visible state.
+    const adoptActive = Boolean(resumed.storageAdoptExisting?.pvcName);
+    const summaryCapacity = String(resumed.storageAdoptExisting.capacity || '').trim();
+    assert.equal(adoptActive, true);
+    assert.equal(adoptActive && !CAPACITY_PATTERN.test(summaryCapacity), true);
+
+    // A suggestion without a readable kind stays unadopted.
+    const unknownKind = {
+        ...inspection,
+        storage: { ...inspection.storage, kind: null },
+    };
+    assert.equal(reuseSummaries(unknownKind).storage, null);
 });
 
 test('several storage candidates prefer ReadWriteMany before capacity', () => {
@@ -6111,7 +6373,7 @@ test('the reuse banner covers gateway-only reuse and the opt-out keeps existing 
     assert.match(source, /reusedNamespaceDescriptions\.push\(`Lens namespace \$\{reuseInspection\.lensNamespace\}`\)/);
     assert.match(source, /reusedNamespaceDescriptions\.push\(`Gateway namespace \$\{reuseGatewayNamespace\}`\)/);
     assert.match(source, /<ReuseNoticeBanner/);
-    assert.match(source, /state=\{reuseOptOutInForce \? 'cleared' : 'reused'\}/);
+    assert.match(source, /state=\{reuseDisplayState\.banner\.state\}/);
     assert.match(source, /const factFields = reuseNamespaceFactFields\(reuseInspection\);/);
     assert.match(source, /await savePlan\(\{ \.\.\.wizardState, \.\.\.clearedFields, \.\.\.factFields \}\);/);
     assert.match(source, /gatewayReuseCheck\.inspected === true/);
@@ -6141,7 +6403,20 @@ test('ReuseNoticeBanner carries both reuse states in text, not colour alone', ()
     assert.match(cleared, /role="status"/);
     assert.match(cleared, /Reuse defaults cleared for Gateway and Model Storage\./);
     assert.match(cleared, /Lens namespace lens-system-josh-1 is still present, so the plan keeps it as already present\./);
+    assert.match(cleared, /remembered for these namespaces/);
     assert.match(cleared, /Use reuse again/);
+
+    // A reset (not a recorded opt-out) must not claim the choice is remembered.
+    const forgotten = renderToStaticMarkup(createElement(ReuseNoticeBanner, {
+        state: 'cleared',
+        namespaces: ['Lens namespace lens-system-josh-1'],
+        scopes: ['Gateway', 'Model Storage'],
+        remembered: false,
+    }));
+    assert.match(forgotten, /Reuse defaults cleared for Gateway and Model Storage\./);
+    assert.match(forgotten, /Each affected step asks for its values again\./);
+    assert.doesNotMatch(forgotten, /remembered for these namespaces/);
+    assert.match(forgotten, /Use reuse again/);
 });
 
 test('gateway namespace conflicts populate the conflict banner with the right label', () => {

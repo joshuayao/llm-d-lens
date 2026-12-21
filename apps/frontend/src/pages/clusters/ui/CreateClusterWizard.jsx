@@ -114,12 +114,14 @@ import {
     removeReuseOptOutKey,
     reuseAffectedScopes,
     reuseComponentLabel,
+    reuseDisplay,
     reuseInspectionKey,
     reuseNamespaceFactFields,
     reuseResetFields,
     reuseSummaries,
     saveReuseOptOuts,
     shouldResetReuseForInspection,
+    storageReuseFields,
     planToWizardFields,
     plannedStorageVolumeName,
     nextExecutionCompleted,
@@ -490,12 +492,6 @@ const STORAGE_KIND_LABEL = { 'local-disk': 'hostPath', nfs: 'NFS' };
 // its size records the same nominal value the backend uses.
 const STORAGE_DEFAULT_CAPACITY = '100Gi';
 
-/** Capacity to record for an adopted claim; the plan rejects an empty value. */
-function adoptedStorageCapacity(capacity) {
-    const value = String(capacity || '').trim();
-    return CAPACITY_PATTERN.test(value) ? value : STORAGE_DEFAULT_CAPACITY;
-}
-
 function ReviewRow({ icon: Icon, label, children }) {
     return (
         <div className="grid grid-cols-1 gap-1.5 py-3 first:pt-0 last:pb-0 sm:grid-cols-[10rem_minmax(0,1fr)] sm:gap-4">
@@ -577,7 +573,7 @@ function formatNameList(items = []) {
  * inspection adopts; `cleared` confirms an opt-out and offers to undo it, so the
  * state is never conveyed by colour alone.
  */
-export function ReuseNoticeBanner({ state = 'reused', namespaces = [], verifiedAt = '', evidenceSource = '', scopes = [], busy = false, onClear, onRestore }) {
+export function ReuseNoticeBanner({ state = 'reused', namespaces = [], verifiedAt = '', evidenceSource = '', scopes = [], busy = false, remembered = true, onClear, onRestore }) {
     const cleared = state === 'cleared';
     const scopeList = formatNameList(scopes);
     const text = cleared
@@ -586,7 +582,9 @@ export function ReuseNoticeBanner({ state = 'reused', namespaces = [], verifiedA
             namespaces.length
                 ? `${formatNameList(namespaces)} ${namespaces.length > 1 ? 'are' : 'is'} still present, so the plan keeps ${namespaces.length > 1 ? 'them' : 'it'} as already present.`
                 : '',
-            'Each affected step asks for its values again, and this choice is remembered for these namespaces.',
+            remembered
+                ? 'Each affected step asks for its values again, and this choice is remembered for these namespaces.'
+                : 'Each affected step asks for its values again.',
         ].filter(Boolean).join(' ')
         : [
             `Reused from ${namespaces.join(' and ')}`
@@ -1163,17 +1161,35 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const reuseOptOutKeysRef = useRef(reuseOptOutKeys);
     const [reuseClearedScopes, setReuseClearedScopes] = useState([]);
     const [reuseClearBusy, setReuseClearBusy] = useState(false);
+    // Which scope's reuse defaults are actually applied to the fields on screen.
+    // A scope is summarised only while its marker still matches the namespaces
+    // selected now; a reset or a namespace change clears its marker.
+    const [reuseApplied, setReuseApplied] = useState({ lensKey: null, pairKey: null });
     const reuseOptOutKey = reuseInspectionKey(cluster?.id, lensNamespace.trim(), gatewayNamespace);
+    const reuseLensKey = reuseInspectionKey(cluster?.id, lensNamespace.trim());
     const reuseOptOutInForce = isReuseOptedOut(reuseOptOutKeys, reuseOptOutKey);
     const [hfTokenExternalReuse, setHfTokenExternalReuse] = useState(false);
-    // Proven reusable items; each non-null entry replaces its inputs with a
-    // compact read-only summary. An opt-out clears the summaries while keeping
-    // the namespace facts in the plan.
-    const reuse = useMemo(
+    // Reuse evidence only describes what the last inspection proved. Whether it
+    // may be shown depends on the applied markers, not on the inspection alone.
+    const reuseEvidence = useMemo(
         () => reuseSummaries(reuseOptOutInForce ? {} : reuseInspection),
         [reuseInspection, reuseOptOutInForce],
     );
-    const reuseActiveScopes = useMemo(() => reuseAffectedScopes(reuse), [reuse]);
+    // Proven reusable items; each non-null entry replaces its inputs with a
+    // compact read-only summary. Only the scopes whose defaults are still applied
+    // are shown, so a reset or a namespace change cannot re-derive a summary.
+    const reuseDisplayState = useMemo(
+        () => reuseDisplay({
+            evidence: reuseEvidence,
+            applied: reuseApplied,
+            lensKey: reuseLensKey,
+            pairKey: reuseOptOutKey,
+            optedOut: reuseOptOutInForce,
+            clearedScopes: reuseClearedScopes,
+        }),
+        [reuseEvidence, reuseApplied, reuseLensKey, reuseOptOutKey, reuseOptOutInForce, reuseClearedScopes],
+    );
+    const reuse = reuseDisplayState.summaries;
     // Refs may only be written from handlers/effects, never during render.
     const applyReuseOptOutKeys = useCallback((nextKeys) => {
         reuseOptOutKeysRef.current = nextKeys;
@@ -1604,6 +1620,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             }),
             selectedAccelerators: defaultSelectedAccelerators(acceleratorVendors, accessModesForVendor),
         };
+        // No scope's defaults are applied over these fields any more, so no
+        // summary may describe them.
+        setReuseApplied({ lensKey: null, pairKey: null });
         applyWizardFields(fields);
         setImagePrepullEnabled(undefined);
         if (!keepInspection) {
@@ -1660,11 +1679,16 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 : applyReuseDefaults({ lensNamespace: target }, inspection)),
                             ...applyGatewayNamespaceReuseDefaults(inspection),
                         };
-                    // An auto-adopted claim without a readable size still needs
-                    // the capacity the plan requires.
-                    if (!optedOut && appliedFields.storageAdoptExisting?.pvcName) {
-                        appliedFields.storageCapacity = adoptedStorageCapacity(appliedFields.storageCapacity);
-                    }
+                    // Mark exactly the scopes whose defaults were just applied.
+                    // A Gateway-only inspection leaves the Lens marker alone: its
+                    // fields were not touched, so an existing Lens summary stays
+                    // and a cleared Lens scope is not resurrected.
+                    setReuseApplied((current) => (optedOut
+                        ? { lensKey: null, pairKey: null }
+                        : {
+                            lensKey: gatewayOnly ? current.lensKey : reuseInspectionKey(clusterId, target),
+                            pairKey: key,
+                        }));
                     if (optedOut) {
                         setReuseClearedScopes(reuseAffectedScopes(reuseSummaries(inspection)));
                     }
@@ -1700,6 +1724,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         setGatewayNamespaceMode('create');
         reuseInspectionKeyRef.current = null;
         setGatewayReuseCheck(null);
+        // The Gateway-scoped defaults belonged to the previous pair; their
+        // fields are reset below and their summary must not describe the new one.
+        setReuseApplied((current) => ({ ...current, pairKey: null }));
         // Reset every Gateway-scoped field auto-filled from the previous
         // namespace, even when the inspection could not produce a summary
         // (for example multiple Gateway candidates or an unverified object).
@@ -1759,27 +1786,13 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             return;
         }
         applyWizardFields({
-            storageAdoptExisting: {
-                pvcName: candidate.pvcName,
-                pvName: candidate.pvName,
-                ownerId: candidate.ownerId,
-                storageName: candidate.storageName,
-                capacity: candidate.capacity,
-                accessMode: candidate.accessMode,
-            },
-            storageAdoptSourceUnknown: !candidate.kind,
-            storageAdoptSourceOrigin: candidate.source,
-            storageAdoptSourceVerified: candidate.sourceVerified,
-            storageKind: candidate.kind || 'local-disk',
-            storageNamespace: lensNamespace,
-            storageNamespaceMode: 'existing',
-            // The plan requires a capacity for every real volume; a claim that
-            // does not report its size records the nominal default.
-            storageCapacity: adoptedStorageCapacity(candidate.capacity),
-            storageName: candidate.storageName,
-            hostPath: candidate.hostPath,
-            nfsServer: candidate.nfsServer,
-            nfsPath: candidate.nfsPath,
+            // A picker change clears coordinates the newly chosen claim does not
+            // provide; the inspection path instead keeps the operator's inputs.
+            hostPath: '',
+            nfsServer: '',
+            nfsPath: '',
+            storageName: '',
+            ...storageReuseFields(candidate, { lensNamespace }),
         });
     };
     const selectedStorageCandidate = reuse.storageCandidates.find(
@@ -1816,6 +1829,9 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const storageSummaryVisible = Boolean(storageSummary);
     const storageMeasuredCapacity = String(storageSummary?.capacity || '').trim();
     const storageCapacityKnown = CAPACITY_PATTERN.test(storageMeasuredCapacity);
+    // The recorded capacity when the claim does not report one: the nominal the
+    // plan will apply, which the storage summary labels "size unknown".
+    const storageNominalCapacity = String(storageCapacity || '').trim() || STORAGE_DEFAULT_CAPACITY;
     // The source kind is only truthful once the claim supplied it or the
     // operator entered the coordinates an unreadable claim could not provide.
     const storageSourceKnown = !storageAdoptSourceUnknown
@@ -3897,11 +3913,12 @@ export function CreateClusterWizard({ onClose, onCreated }) {
 
             {reuseBannerVisible && (
                 <ReuseNoticeBanner
-                    state={reuseOptOutInForce ? 'cleared' : 'reused'}
+                    state={reuseDisplayState.banner.state}
                     namespaces={reusedNamespaceDescriptions}
                     verifiedAt={reuseInspection?.verifiedAt || ''}
                     evidenceSource={reuseInspection?.evidenceSource || ''}
-                    scopes={reuseOptOutInForce ? reuseClearedScopes : reuseActiveScopes}
+                    scopes={reuseDisplayState.banner.scopes}
+                    remembered={reuseDisplayState.banner.remembered}
                     busy={reuseClearBusy || executionBlocked}
                     onClear={clearReuseDefaults}
                     onRestore={restoreReuseDefaults}
@@ -5038,7 +5055,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 </div>
                                 {storageAdoptActive && !storageCapacityKnown && (
                                     <p className="text-[11px] text-theme-muted">
-                                        The plan records a nominal capacity because this claim does not report its size.
+                                        {`The plan records ${storageNominalCapacity} because this claim does not report its size.`}
                                     </p>
                                 )}
                                 {selectedStorageCandidate?.bound === false && (

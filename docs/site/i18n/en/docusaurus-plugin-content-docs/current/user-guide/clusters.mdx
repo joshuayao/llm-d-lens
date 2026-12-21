@@ -303,8 +303,11 @@ Lens namespace and Gateway namespace in browser storage
 refresh does not restore the reused values. The same slot then shows a cleared
 notice with **Use reuse again**. Changing the Lens or Gateway namespace inspects
 the new pair instead, so a cleared choice never carries over to another
-namespace; because the choice lives in the browser, a resumed draft opened in a
-different browser re-applies reuse defaults. Version-aware prerequisites (the
+namespace; Lens-scoped and Gateway-scoped reuse are tracked separately, so after
+clearing, changing only the Gateway namespace leaves the Gateway scope reused
+while the Lens-scoped steps stay cleared, and the reused notice names only the
+scopes whose defaults are still applied. Because the choice lives in the browser, a
+resumed draft opened in a different browser re-applies reuse defaults. Version-aware prerequisites (the
 Gateway API, Gateway API Inference Extension and llm-d Router CRD bundles, the LeaderWorkerSet CRDs, and the LeaderWorkerSet
 controller) are reused only when the installed version matches the pinned
 release; an older bundle shows **Will upgrade**, and an unverifiable version
@@ -314,9 +317,11 @@ continue and execute the plan without upgrading them. A retained storage volume
 is offered as an adopted volume; **Configure storage** then shows that volume — kind, name, capacity, access mode,
 and namespace — instead of the creation fields, and asks only for a fact the
 claim cannot supply: hostPath/NFS when the retained PersistentVolume's source
-cannot be read, or a nominal capacity when the claim does not report its size
-(labelled as nominal, never presented as measured). It records whether you
-supplied the source.
+cannot be read. The size shown is the size the claim or its PersistentVolume
+reported, in `Gi`/`Mi`/`Ti` form; when no usable size is reported — because
+neither reports one, or the reported quantity is not in that form — the summary
+shows the size as unknown and the note names the nominal Lens records, so it is
+never presented as measured. It records whether you supplied the source.
 
 An administrator-prepared plain llm-d namespace is reused by default rather than
 re-prompted for installation. Reuse inspection (`POST /clusters/{id}/inspect-lens-namespace`)

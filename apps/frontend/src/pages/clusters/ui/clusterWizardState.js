@@ -1389,6 +1389,50 @@ export function applyGatewayNamespaceReuseDefaults(first = {}, second = undefine
 }
 
 /**
+ * Wizard fields for adopting one existing claim. This is the single writer of
+ * the adopt field set, shared by automatic inspection defaults and the explicit
+ * storage picker. `storageAdoptExisting.capacity` carries only a size the claim
+ * reported; `storageCapacity` always records the size the plan applies (the
+ * reported size when usable, otherwise the nominal default). Fields the claim
+ * does not provide stay absent so callers decide whether to keep or clear them.
+ */
+export function storageReuseFields(candidate = {}, { lensNamespace = '' } = {}) {
+    const pvcName = text(candidate?.pvcName);
+    if (!pvcName) return {};
+    const kind = text(candidate.kind);
+    const reportedCapacity = text(candidate.capacity);
+    const storageName = text(candidate.storageName);
+    return {
+        storageAdoptExisting: {
+            pvcName,
+            ...(text(candidate.pvName) ? { pvName: text(candidate.pvName) } : {}),
+            ...(text(candidate.ownerId) ? { ownerId: text(candidate.ownerId) } : {}),
+            ...(storageName ? { storageName } : {}),
+            ...(reportedCapacity ? { capacity: reportedCapacity } : {}),
+            ...(text(candidate.accessMode) ? { accessMode: text(candidate.accessMode) } : {}),
+        },
+        // The PV source is unreadable when the inspection could not determine
+        // the kind/hostPath; the Storage step then asks the operator for it.
+        storageAdoptSourceUnknown: !kind,
+        storageAdoptSourceOrigin: text(candidate.source) || 'unknown',
+        storageAdoptSourceVerified: candidate.sourceVerified === true,
+        storageKind: kind || 'local-disk',
+        storageNamespace: text(lensNamespace),
+        storageNamespaceMode: 'existing',
+        // The backend requires a capacity for every planned volume; an
+        // auto-adopted claim whose size is unreadable still records the
+        // nominal default, and a valid measured size always wins.
+        storageCapacity: CAPACITY_PATTERN.test(reportedCapacity)
+            ? reportedCapacity
+            : STORAGE_DEFAULT_CAPACITY,
+        ...(storageName ? { storageName } : {}),
+        ...(text(candidate.hostPath) ? { hostPath: text(candidate.hostPath) } : {}),
+        ...(text(candidate.nfsServer) ? { nfsServer: text(candidate.nfsServer) } : {}),
+        ...(text(candidate.nfsPath) ? { nfsPath: text(candidate.nfsPath) } : {}),
+    };
+}
+
+/**
  * Map an inspection response to wizard fields. Only proven values are applied;
  * the user can still change any of them afterwards. Lens-scoped fields follow
  * the Lens namespace evidence, while Gateway-scoped fields follow the Gateway
@@ -1466,34 +1510,7 @@ export function applyReuseDefaults(state = {}, inspection = {}) {
         // adoption, with the hostPath/NFS prompt left visible.
         const storageCandidate = preferredStorageCandidate(inspection);
         if (storageCandidate) {
-            fields.storageAdoptExisting = {
-                pvcName: storageCandidate.pvcName,
-                ...(storageCandidate.pvName ? { pvName: storageCandidate.pvName } : {}),
-                ...(storageCandidate.ownerId ? { ownerId: storageCandidate.ownerId } : {}),
-                ...(storageCandidate.storageName ? { storageName: storageCandidate.storageName } : {}),
-                ...(storageCandidate.capacity ? { capacity: storageCandidate.capacity } : {}),
-                ...(storageCandidate.accessMode ? { accessMode: storageCandidate.accessMode } : {}),
-            };
-            const sourceUnknown = !text(storageCandidate.kind);
-            // The PV source is unreadable when the inspection could not determine
-            // the kind/hostPath; the Storage step then asks the operator for it.
-            fields.storageAdoptSourceUnknown = sourceUnknown;
-            fields.storageAdoptSourceOrigin = text(storageCandidate.source) || 'unknown';
-            fields.storageAdoptSourceVerified = storageCandidate.sourceVerified === true;
-            fields.storageKind = text(storageCandidate.kind) || 'local-disk';
-            fields.storageNamespace = lensNamespace;
-            fields.storageNamespaceMode = 'existing';
-            // The backend requires a capacity for every planned volume; an
-            // auto-adopted claim whose size is unreadable still records the
-            // nominal default, and a valid measured size always wins.
-            const measuredCapacity = text(storageCandidate.capacity);
-            fields.storageCapacity = CAPACITY_PATTERN.test(measuredCapacity)
-                ? measuredCapacity
-                : STORAGE_DEFAULT_CAPACITY;
-            if (text(storageCandidate.storageName)) fields.storageName = text(storageCandidate.storageName);
-            if (storageCandidate.hostPath) fields.hostPath = storageCandidate.hostPath;
-            if (storageCandidate.nfsServer) fields.nfsServer = storageCandidate.nfsServer;
-            if (storageCandidate.nfsPath) fields.nfsPath = storageCandidate.nfsPath;
+            Object.assign(fields, storageReuseFields(storageCandidate, { lensNamespace }));
         }
     }
     return {
@@ -1639,13 +1656,11 @@ export function deletionKeepsGatewayNamespace(preview) {
 }
 
 /**
- * What a namespace inspection proves the wizard can reuse, and therefore show
- * as a compact read-only summary instead of its inputs. An item is null when it
- * is not proven reusable (missing, unhealthy, or unverifiable) and the wizard
- * must keep asking for it.
+ * Empty reuse summaries: every scope is either not proven reusable (`null`),
+ * has no candidates (`[]`) or no known provider (`false`).
  */
-export function reuseSummaries(inspection = {}) {
-    const empty = {
+export function emptyReuseSummaries() {
+    return {
         gateway: null,
         gatewayCandidates: [],
         gatewayProviderKnown: false,
@@ -1658,12 +1673,21 @@ export function reuseSummaries(inspection = {}) {
         storage: null,
         storageCandidates: [],
     };
-    if (!inspection || typeof inspection !== 'object') return empty;
+}
+
+/**
+ * What a namespace inspection proves the wizard can reuse, and therefore show
+ * as a compact read-only summary instead of its inputs. An item is null when it
+ * is not proven reusable (missing, unhealthy, or unverifiable) and the wizard
+ * must keep asking for it.
+ */
+export function reuseSummaries(inspection = {}) {
+    if (!inspection || typeof inspection !== 'object') return emptyReuseSummaries();
     const lensExists = inspection.exists === true;
     const gatewayExists = typeof inspection.gatewayExists === 'boolean'
         ? inspection.gatewayExists
         : lensExists;
-    if (!lensExists && !gatewayExists) return empty;
+    if (!lensExists && !gatewayExists) return emptyReuseSummaries();
     const suggestions = inspection.suggestions || {};
     const namespace = text(inspection.lensNamespace);
     const gatewayNamespace = text(inspection.gatewayNamespace) || namespace;
@@ -1754,12 +1778,11 @@ export function reuseSummaries(inspection = {}) {
         || (text(inspection.storage?.pvcName) ? inspection.storage : null);
     const storageSource = inspection.storage || {};
     const storageCapacity = text(adopt?.capacity) || text(storageSource.capacity);
-    // Only a readable source and a valid capacity can be carried by the plan
-    // without asking the operator again; an unknown source keeps its inputs.
+    // Only a readable source is required: a claim that reports no size is still
+    // adopted, and the summary prints "size unknown" plus the recorded nominal.
     const storage = lensExists
         && text(adopt?.pvcName)
         && text(storageSource.kind)
-        && CAPACITY_PATTERN.test(storageCapacity)
         ? {
             pvcName: adopt.pvcName,
             kind: storageSource.kind,
@@ -1786,6 +1809,76 @@ export function reuseSummaries(inspection = {}) {
         hfSecret,
         storage,
         storageCandidates,
+    };
+}
+
+// Reuse summaries are grouped by the namespace scope that produced them. The
+// Gateway group is identified by the full namespace pair; the Lens group only by
+// the Lens namespace, because a Gateway edit keeps Lens-scoped fields applied.
+const REUSE_GATEWAY_SCOPE_FIELDS = Object.freeze([
+    'gateway',
+    'gatewayCandidates',
+    'gatewayProviderKnown',
+    'authz',
+]);
+const REUSE_LENS_SCOPE_FIELDS = Object.freeze([
+    'inotify',
+    'accelerators',
+    'monitoring',
+    'monitoringCandidates',
+    'hfSecret',
+    'storage',
+    'storageCandidates',
+]);
+
+/**
+ * Hide the summary groups whose defaults are no longer applied, restoring that
+ * group's empty values so every `.length`, truthiness and `?.` call site keeps
+ * working. Applied groups are returned as inspected.
+ */
+export function reuseSummariesForAppliedScopes(summaries = {}, { gateway = false, lens = false } = {}) {
+    const empty = emptyReuseSummaries();
+    const result = { ...empty, ...(summaries || {}) };
+    if (!gateway) {
+        for (const key of REUSE_GATEWAY_SCOPE_FIELDS) result[key] = empty[key];
+    }
+    if (!lens) {
+        for (const key of REUSE_LENS_SCOPE_FIELDS) result[key] = empty[key];
+    }
+    return result;
+}
+
+/**
+ * The summaries and notice state that describe the reuse decision which produced
+ * the fields currently on screen. A scope is summarised only while the defaults
+ * applied for that scope still match the namespaces selected now: the Lens scope
+ * by Lens-namespace key, the Gateway scope by the full pair key. Evidence alone
+ * never re-derives a summary after a reset or a namespace change.
+ */
+export function reuseDisplay({
+    evidence = {},
+    applied = {},
+    lensKey = null,
+    pairKey = null,
+    optedOut = false,
+    clearedScopes = [],
+} = {}) {
+    const lensApplied = Boolean(lensKey) && applied?.lensKey === lensKey;
+    const gatewayApplied = Boolean(pairKey) && applied?.pairKey === pairKey;
+    const summaries = reuseSummariesForAppliedScopes(evidence, {
+        gateway: gatewayApplied,
+        lens: lensApplied,
+    });
+    const reused = lensApplied || gatewayApplied;
+    return {
+        summaries,
+        banner: {
+            state: reused ? 'reused' : 'cleared',
+            scopes: reused
+                ? reuseAffectedScopes(summaries)
+                : (Array.isArray(clearedScopes) ? clearedScopes : []),
+            remembered: optedOut === true,
+        },
     };
 }
 

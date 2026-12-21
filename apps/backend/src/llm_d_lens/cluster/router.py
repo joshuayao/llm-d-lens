@@ -4433,12 +4433,15 @@ def _inspect_synthetic_plan(
     storage_raw: dict[str, Any]
     storage_adopt: dict[str, Any] | None = None
     if storage is not None:
+        # Only a size the claim/PV actually reported goes into the adopt block;
+        # the suggestion must not assert a measurement that never happened.
+        reported_capacity = storage.get("capacity")
         storage_adopt = {
             "pvcName": storage.get("pvcName"),
             "pvName": storage.get("pvName"),
             "ownerId": storage.get("ownerId"),
             "storageName": storage.get("storageName"),
-            "capacity": storage.get("capacity") or "100Gi",
+            "capacity": reported_capacity,
             "accessMode": storage.get("accessMode") or "ReadWriteMany",
             "sourceOrigin": storage.get("source"),
             "sourceVerified": bool(storage.get("sourceVerified")),
@@ -4447,7 +4450,12 @@ def _inspect_synthetic_plan(
             storage_raw = {
                 "kind": storage.get("kind"),
                 "namespaceMode": "existing",
-                "capacity": storage.get("capacity") or "100Gi",
+                # ``_normalize_storage`` requires ``storage.capacity`` for
+                # every non-``none`` kind, so the probe plan carries the
+                # applied size: the nominal when the claim reports none. The
+                # adopted evidence stays on ``adoptExisting`` and the nominal
+                # is never mirrored into it.
+                "capacity": reported_capacity or "100Gi",
                 "accessMode": storage.get("accessMode") or "ReadWriteMany",
                 "readOnly": False,
                 "purposes": ["model-cache"],
