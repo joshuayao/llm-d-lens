@@ -559,6 +559,15 @@ export function PermissionHandoffPanel({
         generatingScript: generateState === 'running',
     });
 
+    const showDownload = showExportControls && exportAction === 'download';
+    const showGenerateAction = showExportControls && ['manual', 'retry'].includes(generateState);
+    const showCopy = showExportControls && nextStep.secondary.includes('copy');
+    const showChangeNamespace = nextStep.secondary.includes('edit-namespace') && Boolean(onEditSecretNamespace);
+    const showActionRow = showDownload || showGenerateAction || showCopy || showChangeNamespace || nextStep.showRecheck;
+    const showGeneratingScript = showExportControls && generateState === 'running';
+    const showWorking = busy && !loadingScript;
+    const showStatusLines = showGeneratingScript || showWorking;
+
     return (
         <Panel
             padding="sm"
@@ -583,22 +592,14 @@ export function PermissionHandoffPanel({
                     {handoffWarnings.map((item, index) => (
                         <p key={`${index}-${item}`} className="break-words text-sm text-orange-700 [overflow-wrap:anywhere]">{item}</p>
                     ))}
-                    {(nextStep.showRecheck
-                        || showExportControls
-                        || (nextStep.secondary.includes('edit-namespace') && onEditSecretNamespace)
-                        || (busy && !loadingScript)) && (
+                    {showActionRow && (
                         <div className="flex flex-wrap items-center gap-2">
-                            {showExportControls && exportAction === 'download' && (
+                            {showDownload && (
                                 <Button variant={nextStep.emphasis === 'export' ? 'sky' : 'outline'} size="sm" className="min-w-[8.5rem]" onClick={downloadScript} disabled={busy}>
                                     <Download size={13} aria-hidden="true" /> Download
                                 </Button>
                             )}
-                            {showExportControls && generateState === 'running' && (
-                                <span className="flex items-center gap-1.5 text-xs text-theme-muted">
-                                    <Spinner size="xs" />Generating script…
-                                </span>
-                            )}
-                            {showExportControls && (generateState === 'manual' || generateState === 'retry') && (
+                            {showGenerateAction && (
                                 <Button
                                     variant={nextStep.emphasis === 'export' ? 'sky' : 'outline'}
                                     size="sm"
@@ -610,7 +611,7 @@ export function PermissionHandoffPanel({
                                     Generate script
                                 </Button>
                             )}
-                            {showExportControls && nextStep.secondary.includes('copy') && (
+                            {showCopy && (
                                 <Button variant="outline" size="sm" className="min-w-[8.5rem]" onClick={copyScript} disabled={busy}>
                                     {copied
                                         ? <Check size={13} className="text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
@@ -618,7 +619,7 @@ export function PermissionHandoffPanel({
                                     {copied ? 'Copied' : 'Copy'}
                                 </Button>
                             )}
-                            {nextStep.secondary.includes('edit-namespace') && onEditSecretNamespace && (
+                            {showChangeNamespace && (
                                 <Button variant="outline" size="sm" onClick={onEditSecretNamespace} disabled={busy}>
                                     Change secret namespace
                                 </Button>
@@ -636,7 +637,16 @@ export function PermissionHandoffPanel({
                                     <RefreshCw size={13} aria-hidden="true" /> Re-check
                                 </Button>
                             )}
-                            {busy && !loadingScript && (
+                        </div>
+                    )}
+                    {showStatusLines && (
+                        <div className="flex flex-col gap-1">
+                            {showGeneratingScript && (
+                                <span className="flex items-center gap-1.5 text-xs text-theme-muted">
+                                    <Spinner size="xs" />Generating script…
+                                </span>
+                            )}
+                            {showWorking && (
                                 <span className="flex items-center gap-1.5 text-xs text-theme-muted">
                                     <Spinner size="xs" />Working…
                                 </span>

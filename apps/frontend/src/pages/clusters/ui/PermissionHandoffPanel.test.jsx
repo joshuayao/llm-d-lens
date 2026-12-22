@@ -11,6 +11,36 @@ import { MonitoringAdminScriptPanel } from './ClusterMonitoringStack/ClusterStac
 const RECHECK_BUTTON_RE = /<button\b[^>]*>(?:(?!<\/button>).)*Re-check<\/button>/g;
 const DOWNLOAD_BUTTON_RE = /<button\b[^>]*>(?:(?!<\/button>).)*Download<\/button>/g;
 
+const nextStepSectionHtml = (html) => (
+    html.match(/<section aria-label="Next step"[\s\S]*?<\/section>/) || ['']
+)[0];
+
+// Returns the full markup of the first <div> matching openTag, tracking nested
+// <div> depth so inner wrappers cannot truncate it; '' when the tag is absent.
+const divElementHtml = (html, openTag) => {
+    const start = html.indexOf(openTag);
+    if (start === -1) return '';
+    const tagRe = /<\/?div\b/g;
+    tagRe.lastIndex = start + openTag.length;
+    let depth = 1;
+    let match;
+    while ((match = tagRe.exec(html))) {
+        depth += match[0] === '</div' ? -1 : 1;
+        if (depth === 0) return html.slice(start, match.index + match[0].length);
+    }
+    return '';
+};
+
+const actionRowHtml = (html) => divElementHtml(
+    nextStepSectionHtml(html),
+    '<div class="flex flex-wrap items-center gap-2">',
+);
+
+const statusBlockHtml = (html) => divElementHtml(
+    nextStepSectionHtml(html),
+    '<div class="flex flex-col gap-1">',
+);
+
 const REPORT = {
     status: 'admin_required',
     sufficient: false,
@@ -140,6 +170,15 @@ test('autoGenerate reports the request instead of offering the Generate button',
     assert.match(html, /Generating the Orchestration administrator script\./);
     assert.doesNotMatch(html, /<Download/);
     assert.equal((html.match(/role="status"/g) || []).length, 1);
+    // The busy status lives after the action row, not inside it.
+    const section = nextStepSectionHtml(html);
+    assert.match(actionRowHtml(html), /Re-check<\/button>/);
+    assert.match(statusBlockHtml(html), /Generating script…/);
+    assert.doesNotMatch(actionRowHtml(html), /Generating script…/);
+    assert.doesNotMatch(statusBlockHtml(html), /<button\b/);
+    const actionRowStart = section.indexOf('flex flex-wrap items-center gap-2');
+    assert.ok(actionRowStart >= 0, 'expected an action row above the status line');
+    assert.ok(actionRowStart < section.indexOf('Generating script…'));
 });
 
 test('a failed auto-generation falls back to the Generate button and one alert', () => {
@@ -635,6 +674,69 @@ test('busy state disables Re-check, renders Working…, and avoids animate-spin 
     assert.match(buttons[0], /disabled=""/);
     assert.doesNotMatch(buttons[0], /animate-spin/);
     assert.match(html, /Working…/);
+    const section = nextStepSectionHtml(html);
+    assert.match(statusBlockHtml(html), /Working…/);
+    assert.match(actionRowHtml(html), /Re-check<\/button>/);
+    assert.doesNotMatch(actionRowHtml(html), /Working…/);
+    assert.doesNotMatch(statusBlockHtml(html), /<button\b/);
+    assert.ok(section.indexOf('flex flex-wrap items-center gap-2') < section.indexOf('Working…'));
+});
+
+test('busy status lines render on their own line below the action buttons', () => {
+    const busyHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel report={REPORT} script="script" busy onRecheck={() => {}} />,
+    );
+    const busySection = nextStepSectionHtml(busyHtml);
+    assert.match(actionRowHtml(busyHtml), /Re-check<\/button>/);
+    assert.doesNotMatch(actionRowHtml(busyHtml), /Working…/);
+    assert.match(statusBlockHtml(busyHtml), /class="flex flex-col gap-1"/);
+    assert.match(statusBlockHtml(busyHtml), /class="flex items-center gap-1\.5 text-xs text-theme-muted"/);
+    assert.match(statusBlockHtml(busyHtml), /Working…/);
+    assert.doesNotMatch(statusBlockHtml(busyHtml), /<button\b/);
+    assert.ok(busySection.indexOf('flex flex-wrap items-center gap-2') < busySection.indexOf('Working…'));
+
+    const generatingHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel report={REPORT} autoGenerate onLoadScript={() => {}} onRecheck={() => {}} />,
+    );
+    assert.match(actionRowHtml(generatingHtml), /Re-check<\/button>/);
+    assert.doesNotMatch(actionRowHtml(generatingHtml), /Generating script…/);
+    assert.match(statusBlockHtml(generatingHtml), /class="flex flex-col gap-1"/);
+    assert.match(statusBlockHtml(generatingHtml), /class="flex items-center gap-1\.5 text-xs text-theme-muted"/);
+    assert.match(statusBlockHtml(generatingHtml), /Generating script…/);
+    assert.doesNotMatch(statusBlockHtml(generatingHtml), /<button\b/);
+    // The script-generation path never shows both statuses at once.
+    assert.doesNotMatch(nextStepSectionHtml(generatingHtml), /Working…/);
+});
+
+test('a status line can render without a button row, and an empty action row is never rendered', () => {
+    const statusOnlyHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{
+                ...REPORT,
+                status: 'ready',
+                sufficient: true,
+                adminOperations: [],
+                userOperations: [{ id: 'storage.pvc', title: 'Create the storage claim' }],
+                blockedOperations: [],
+            }}
+            busy
+        />,
+    );
+    const statusOnlySection = nextStepSectionHtml(statusOnlyHtml);
+    assert.match(statusOnlySection, /Working…/);
+    assert.match(statusBlockHtml(statusOnlyHtml), /Working…/);
+    assert.doesNotMatch(statusOnlySection, /flex flex-wrap items-center gap-2/);
+    assert.doesNotMatch(statusOnlySection, /<button\b/);
+
+    const emptyHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel report={{ status: 'ready', adminOperations: [], userOperations: [], blockedOperations: [] }} />,
+    );
+    const emptySection = nextStepSectionHtml(emptyHtml);
+    assert.match(emptySection, /No operations required\./);
+    assert.doesNotMatch(emptySection, /flex flex-wrap items-center gap-2/);
+    assert.doesNotMatch(emptySection, /flex flex-col gap-1/);
+    assert.doesNotMatch(emptySection, /Working…|Generating script…/);
+    assert.equal(statusBlockHtml(emptyHtml), '');
 });
 
 test('blockedHfNamespace uses cache.hf-secret missing rule namespace instead of earlier gateway secrets rule', () => {
@@ -1622,7 +1724,11 @@ test('the panel wires the advisory toggle, an icon-free Generate button, and a g
     assert.match(source, /busy && !loadingScript/);
     assert.match(source, /label="Include these upgrades in the administrator script"/);
     assert.match(source, /className="accent-\[var\(--brand-accent\)\] focus-visible:ring-\[var\(--brand-accent\)\]\/40"/);
-    const generateStart = source.indexOf("generateState === 'manual' || generateState === 'retry'");
+    // One gate decides both the action row and the Generate button, and it is
+    // only true for the manual/retry states the button handles.
+    assert.match(source, /const showGenerateAction = showExportControls && \['manual', 'retry'\]\.includes\(generateState\);/);
+    assert.match(source, /const showActionRow = showDownload \|\| showGenerateAction \|\| showCopy \|\| showChangeNamespace \|\| nextStep\.showRecheck;/);
+    const generateStart = source.indexOf('{showGenerateAction && (');
     assert.ok(generateStart !== -1);
     const generateEnd = source.indexOf('</Button>', generateStart);
     assert.ok(generateEnd > generateStart);
