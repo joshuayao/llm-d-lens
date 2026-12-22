@@ -3,10 +3,11 @@ title: 模型目录
 description: 根据需求创建 Manual 或 Agentic 部署，在审批前审阅同一份配置。
 ---
 
-打开 **Model Catalog（模型目录）**选择模型。搜索与分类筛选共同生效，不区分大小写，
-每个搜索词都必须匹配模型元数据。**Clear filters** 同时清空两种筛选。
+打开 **Model Catalog（模型目录）**选择模型。工具栏左侧依次是 **Search**、**Publisher** 和 **Tasks** 筛选，右侧是 **All filters** 和模型数量。**Tasks** 按模型类型筛选（例如 `text-generation` 或 `image-text-to-text`）。任何搜索或筛选生效时，模型数量显示 `X of Y models`，否则显示目录中的模型总数。搜索不区分大小写，要求每个词都匹配，并匹配模型名称、发布方、仓库、模型类型、模态标签、精度及其他模型元数据。
 
-每个分类内可按 **Publisher / organization（发布方 / 组织）**筛选。**Sort by（排序）**默认按发布时间从新到旧，也支持从旧到新和名称排序。缺少发布日期的模型在两种日期排序中均置于末尾。搜索、分类和发布方筛选同时生效，**Clear filters（清除筛选）**会重置三项筛选。
+每个 **Publisher** 选项显示匹配的模型数量（例如 `Qwen (17 models)`），统计时应用当前搜索、任务筛选和高级筛选，但不包含发布方筛选本身。**All filters** 打开抽屉。**Input type** 和 **Output type** 是多选下拉框（默认全部类型），**Precision** 是单选下拉框，**Context window**、**Token limits** 和 **Parameters** 各自使用双柄范围滑块选择分桶范围；完整默认范围不应用筛选，缩窄范围会排除缺少该值的模型。**Sort** 默认按发布时间从新到旧（也支持从旧到新和名称排序）；缺少发布日期的模型在两种日期排序中均置于末尾。**Clear all** 重置搜索、发布方、任务和所有筛选条件，但保留已选排序。点击 **Done** 关闭抽屉。
+
+模型卡片显示内联 SVG 发布方图标（识别到发布方时显示其标志，否则显示字母标记），图标中不显示发布方文字，也不发起外部图片请求；同时显示模型名称，名称下方以小字显示模型类型。属性按两列标签 / 值排列：Input type、Output type、Context window、Token limits、Precision 和 Parameters（例如 `6B`、`70B`）。Token limits 显示模型公布的输出上限（例如 `128K output`），未公布时显示 `Not listed`；不会从上下文窗口推断。
 
 ## 管理自定义模型
 
@@ -14,6 +15,12 @@ description: 根据需求创建 Manual 或 Agentic 部署，在审批前审阅�
 内置模型只读，使用 **Copy & customize（复制并自定义）**创建副本；自定义条目使用 **Edit defaults（编辑默认值）**修改。
 删除目录条目会保留缓存权重和已有部署。自定义模型保存到服务端，也会出现在 Model Cache 的目录选择器中。
 缓存匹配同时检查仓库和 revision。自定义模型表单要求填写规划所需的权重大小，上下文信息为可选项；模型兼容性与资源可行性在规划时检查。
+
+三个表单共用可选的 **Model capabilities（模型能力）**区域：**Input type** 和 **Output type** 复选框、
+**Maximum output tokens** 和 **Parameters (B)**。模态组留空时按模型类型推导；**Reset to model type**
+清除已选内容。**Copy & customize** 会用内置模型的解析值预填这些字段。自定义条目会保留你保存的显式值，
+即使仓库与内置模型匹配，也不会继承内置元数据。**Maximum output tokens** 不能超过
+**Maximum context (tokens)**；**Parameters (B)** 必须大于 `0`。
 
 每个新方案保存模型条目版本和最终参数。多人同时编辑目录时，需要重新加载并核对默认值再生成方案。
 后续修改目录不会影响已有方案或部署。

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Database, HardDrive, Layers, Network, Rocket, Search, Server, SlidersHorizontal, Sparkles, Tag, Wrench } from 'lucide-react';
-import { MODELS, defaultServing, filterCatalogModels } from '@repo/shared/catalog';
+import { ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Copy, Database, HardDrive, Layers, Network, Pencil, Rocket, Search, Server, SlidersHorizontal, Sparkles, Tag, Wrench } from 'lucide-react';
+import { MODELS, CONTEXT_BUCKETS, PARAMETER_BUCKETS, TOKEN_LIMIT_BUCKETS, INPUT_MODALITIES, OUTPUT_MODALITIES, defaultServing, filterCatalogModels, formatParameterCount, formatTokenCount, modalityLabel, normalizePrecision, publisherFacets, taskLabel } from '@repo/shared/catalog';
 import { useModelCatalog } from '../../../shared/lib/useModelCatalog';
 import CatalogModelEditor from './CatalogModelEditor';
 import ModelParametersForm from './ModelParametersForm';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { Badge, Button, Checkbox, EmptyState, Input, ModuleHeader, ModulePage, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
+import { Badge, Button, Checkbox, EmptyState, Input, Modal, ModuleHeader, ModulePage, MultiSelectDropdown, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
 import { cn } from '../../../shared/lib/cn';
 import { PickerSelect } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
@@ -51,25 +51,228 @@ function deploymentName(model) {
     return `${String(model.id || 'model').slice(0, 54)}-${suffix}`;
 }
 
-export function ModelCard({ model, onSelect }) {
-    return (
-        <Button type="button" variant="catalogCard" onClick={() => onSelect(model)}
-            className="group flex h-auto min-h-52 flex-col items-stretch justify-start gap-0 whitespace-normal rounded-lg p-5 text-left font-normal">
-            <div className="flex items-start justify-between gap-4">
-                <div>
-                    <p className="text-xs font-medium uppercase text-[var(--brand-accent)] dark:text-cyan-300">{model.family}</p>
-                    <h2 className="mt-2 text-lg font-semibold text-slate-900 dark:text-white">{model.name}</h2>
-                </div>
-                <Box size={19} className="shrink-0 text-[var(--brand-accent)] transition dark:text-slate-500 dark:group-hover:text-cyan-300" aria-hidden="true" />
+function emptyFilters() {
+    return {
+        inputTypes: [], outputTypes: [], precision: '',
+        contextWindow: [0, CONTEXT_BUCKETS.length - 1],
+        tokenLimits: [0, TOKEN_LIMIT_BUCKETS.length - 1],
+        parameters: [0, PARAMETER_BUCKETS.length - 1],
+    };
+}
+
+function isRangeRestricted(range, length) {
+    return Array.isArray(range) && range.length === 2
+        && Number.isFinite(range[0]) && Number.isFinite(range[1])
+        && (range[0] > 0 || range[1] < length - 1);
+}
+
+function advancedFilterCount(filters) {
+    let count = 0;
+    if ((filters.inputTypes || []).length > 0) count += 1;
+    if ((filters.outputTypes || []).length > 0) count += 1;
+    if (String(filters.precision || '').trim()) count += 1;
+    if (isRangeRestricted(filters.contextWindow, CONTEXT_BUCKETS.length)) count += 1;
+    if (isRangeRestricted(filters.tokenLimits, TOKEN_LIMIT_BUCKETS.length)) count += 1;
+    if (isRangeRestricted(filters.parameters, PARAMETER_BUCKETS.length)) count += 1;
+    return count;
+}
+
+function FilterGroup({ title, children }) {
+    return <fieldset className="space-y-2">
+        <legend className="text-xs font-semibold uppercase tracking-wider text-theme-muted">{title}</legend>
+        {children}
+    </fieldset>;
+}
+
+function BucketRangeSlider({ label, buckets, value, onChange }) {
+    const last = buckets.length - 1;
+    const numeric = Array.isArray(value) && value.length === 2 && Number.isFinite(value[0]) && Number.isFinite(value[1]);
+    let min = numeric ? Math.min(Math.max(Math.trunc(value[0]), 0), last) : 0;
+    let max = numeric ? Math.min(Math.max(Math.trunc(value[1]), 0), last) : last;
+    if (min > max) min = max;
+    const percent = index => (last > 0 ? (index / last) * 100 : 0);
+    const inRange = index => index >= min && index <= max;
+    const minOnTop = min === max && min * 2 >= last;
+    return <div className="space-y-1">
+        <div className="relative h-5">
+            <div className="absolute inset-x-2 top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-slate-200 dark:bg-slate-700/70">
+                <div className="absolute inset-y-0 rounded-full bg-[var(--brand-accent)]" style={{ left: `${percent(min)}%`, right: `${100 - percent(max)}%` }} />
             </div>
-            <dl className="mt-5 grid grid-cols-2 gap-x-3 gap-y-4 text-xs">
-                <div><dt className="text-slate-500">Released</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.releaseDate || 'Not listed'}</dd></div>
-                <div><dt className="text-slate-500">Precision</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.dtype}</dd></div>
-                <div><dt className="text-slate-500">Weights</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.weightGiB ? `${model.weightGiB} GiB` : 'Not listed'}</dd></div>
-                <div><dt className="text-slate-500">Context</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.contextLength ? model.contextLength.toLocaleString() : 'Not listed'}</dd></div>
-                <div className="col-span-2"><dt className="text-slate-500">Model type</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.modelType}</dd></div>
-            </dl>
-        </Button>
+            <input type="range" min="0" max={last} step="1" value={min} aria-label={`Minimum ${label}`} aria-valuetext={buckets[min].label}
+                onChange={event => onChange([Math.min(Number(event.target.value), max), max])}
+                className={cn('slice-span-range absolute inset-0 w-full focus:z-30', minOnTop ? 'z-20' : 'z-10')} />
+            <input type="range" min="0" max={last} step="1" value={max} aria-label={`Maximum ${label}`} aria-valuetext={buckets[max].label}
+                onChange={event => onChange([min, Math.max(Number(event.target.value), min)])}
+                className={cn('slice-span-range absolute inset-0 w-full focus:z-30', minOnTop ? 'z-10' : 'z-20')} />
+        </div>
+        <div aria-hidden="true">
+            <div className="relative mx-2 h-1">
+                {buckets.map((bucket, index) => (
+                    <span key={bucket.id}
+                        className={cn('absolute top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full',
+                            inRange(index) ? 'bg-[var(--brand-accent)]' : 'bg-slate-300 dark:bg-slate-600')}
+                        style={{ left: `${percent(index)}%` }} />
+                ))}
+            </div>
+            <div className="relative mx-2 mt-0.5 h-3 text-[10px] leading-[12px] text-theme-muted max-[359px]:hidden">
+                {buckets.map((bucket, index) => (
+                    <span key={bucket.id}
+                        className={cn('absolute top-0 -translate-x-1/2 whitespace-nowrap',
+                            inRange(index) ? 'text-theme-text' : 'text-theme-muted')}
+                        style={{ left: `${percent(index)}%` }}>
+                        {bucket.tick || bucket.label}
+                    </span>
+                ))}
+            </div>
+        </div>
+    </div>;
+}
+
+export function AllFiltersPanel({ value, onChange, models = [], sort, onSortChange, onClearAll, resultCount }) {
+    const update = patch => onChange({ ...value, ...patch });
+    const toggleMulti = (key, item) => {
+        if (item === '') { update({ [key]: [] }); return; }
+        const current = value[key] || [];
+        update({ [key]: current.includes(item) ? current.filter(entry => entry !== item) : [...current, item] });
+    };
+    const precisions = [...new Set(models.map(model => normalizePrecision(model.precision || model.dtype)).filter(Boolean))].sort();
+    const currentPrecision = normalizePrecision(value.precision || '');
+    if (currentPrecision && !precisions.includes(currentPrecision)) precisions.push(currentPrecision);
+    precisions.sort();
+    const shownCount = resultCount ?? 0;
+    return <div className="space-y-5">
+        <p role="status" className="text-xs text-theme-muted">{shownCount} model{shownCount === 1 ? '' : 's'}</p>
+        <FilterGroup title="Input type">
+            <MultiSelectDropdown variant="field" label="Input type" options={INPUT_MODALITIES} selected={new Set(value.inputTypes || [])} formatLabel={modalityLabel} emptyLabel="All input types" clearLabel="All input types" onChange={item => toggleMulti('inputTypes', item)} />
+        </FilterGroup>
+        <FilterGroup title="Output type">
+            <MultiSelectDropdown variant="field" label="Output type" options={OUTPUT_MODALITIES} selected={new Set(value.outputTypes || [])} formatLabel={modalityLabel} emptyLabel="All output types" clearLabel="All output types" onChange={item => toggleMulti('outputTypes', item)} />
+        </FilterGroup>
+        <FilterGroup title="Context window">
+            <BucketRangeSlider label="context window" buckets={CONTEXT_BUCKETS} value={value.contextWindow} onChange={contextWindow => update({ contextWindow })} />
+        </FilterGroup>
+        <FilterGroup title="Token limits">
+            <BucketRangeSlider label="token limits" buckets={TOKEN_LIMIT_BUCKETS} value={value.tokenLimits} onChange={tokenLimits => update({ tokenLimits })} />
+        </FilterGroup>
+        <FilterGroup title="Precision">
+            <div className="space-y-2">
+                <Select aria-label="Filter by precision" value={currentPrecision} onChange={event => update({ precision: event.target.value })}>
+                    <option value="">All precisions</option>
+                    {precisions.map(precision => <option key={precision} value={precision}>{precision}</option>)}
+                </Select>
+                {!precisions.length && <p className="text-xs text-theme-muted">No precision values listed.</p>}
+            </div>
+        </FilterGroup>
+        <FilterGroup title="Parameters">
+            <BucketRangeSlider label="parameters" buckets={PARAMETER_BUCKETS} value={value.parameters} onChange={parameters => update({ parameters })} />
+        </FilterGroup>
+        <FilterGroup title="Sort">
+            <Select aria-label="Sort models" value={sort} onChange={event => onSortChange(event.target.value)}>
+                <option value="newest">Release date: newest first</option>
+                <option value="oldest">Release date: oldest first</option>
+                <option value="name">Name: A–Z</option>
+            </Select>
+        </FilterGroup>
+        <Button type="button" variant="secondary" size="sm" onClick={onClearAll}>Clear all</Button>
+    </div>;
+}
+
+export function PublisherFilter({ value = '', onChange, options = [], placeholder = 'publishers', defaultOpen = false, className }) {
+    const [open, setOpen] = useState(Boolean(defaultOpen));
+    const rootRef = useRef(null);
+    const triggerRef = useRef(null);
+    const listRef = useRef(null);
+    const selected = options.find(option => option.value === value);
+    const label = value ? selected?.label ?? value : placeholder;
+    const choose = nextValue => {
+        onChange?.(nextValue);
+        setOpen(false);
+        triggerRef.current?.focus();
+    };
+    useEffect(() => {
+        if (!open) return undefined;
+        const items = [...(listRef.current?.querySelectorAll('[role="option"]:not(:disabled)') || [])];
+        (items.find(item => item.getAttribute('aria-selected') === 'true') || items[0])?.focus();
+        const onPointerDown = event => { if (!rootRef.current?.contains(event.target)) setOpen(false); };
+        const onKeyDown = event => { if (event.key === 'Escape') { setOpen(false); triggerRef.current?.focus(); } };
+        document.addEventListener('pointerdown', onPointerDown);
+        document.addEventListener('keydown', onKeyDown);
+        return () => {
+            document.removeEventListener('pointerdown', onPointerDown);
+            document.removeEventListener('keydown', onKeyDown);
+        };
+    }, [open]);
+    const onListKeyDown = event => {
+        const items = [...(listRef.current?.querySelectorAll('[role="option"]:not(:disabled)') || [])];
+        const index = items.indexOf(document.activeElement);
+        const target = { ArrowDown: items[Math.min(index + 1, items.length - 1)], ArrowUp: items[Math.max(index - 1, 0)], Home: items[0], End: items.at(-1) }[event.key];
+        if (target) { event.preventDefault(); target.focus(); } else if (event.key === 'Tab') setOpen(false);
+    };
+    const optionClass = active => cn('flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors', active ? 'bg-theme-bg font-medium text-theme-text' : 'text-theme-text hover:bg-theme-bg');
+    return (
+        <div ref={rootRef} className={cn('relative min-w-0 w-48 shrink', className)}>
+            <Button ref={triggerRef} type="button" variant="secondary" size="sm" aria-label="Filter by publisher" aria-haspopup="listbox" aria-expanded={open}
+                onClick={() => setOpen(current => !current)}
+                onKeyDown={event => { if (!open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) { event.preventDefault(); setOpen(true); } }}
+                className="h-9 w-full min-w-0 justify-between gap-2 py-0 font-sans text-sm font-normal">
+                <span className="truncate">{label}</span>
+                <ChevronDown size={14} className={cn('shrink-0 transition', open && 'rotate-180')} aria-hidden="true" />
+            </Button>
+            {open && (
+                <div ref={listRef} role="listbox" aria-label="Publishers" onKeyDown={onListKeyDown}
+                    className="absolute left-0 z-30 mt-1 max-h-64 w-max min-w-full max-w-[min(24rem,calc(100vw-2rem))] overflow-auto rounded-lg border border-theme-border bg-theme-card py-1 shadow-lg">
+                    <button type="button" role="option" aria-selected={value === ''} onClick={() => choose('')} className={optionClass(value === '')}>
+                        <span className="min-w-0 flex-1 truncate">{placeholder}</span>
+                    </button>
+                    {options.map(option => (
+                        <button key={option.value} type="button" role="option" aria-selected={option.value === value} onClick={() => choose(option.value)} className={optionClass(option.value === value)}>
+                            <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                            <span className="ml-auto inline-flex min-w-6 shrink-0 items-center justify-center rounded-md border border-theme-border bg-theme-bg px-1.5 py-0.5 text-[11px] font-medium text-theme-muted">{option.count}</span>
+                        </button>
+                    ))}
+                </div>
+            )}
+        </div>
+    );
+}
+
+export function ModelCard({ model, onSelect, onEdit }) {
+    const inputTypes = (model.inputTypes || []).map(modalityLabel).join(', ') || 'Not listed';
+    const outputTypes = (model.outputTypes || []).map(modalityLabel).join(', ') || 'Not listed';
+    const tokenLimits = typeof model.maxOutputTokens === 'number' && model.maxOutputTokens > 0
+        ? `${formatTokenCount(model.maxOutputTokens)} output`
+        : 'Not listed';
+    const custom = model.source === 'custom';
+    const actionLabel = custom ? 'Edit defaults' : 'Copy & customize';
+    const ActionIcon = custom ? Pencil : Copy;
+    return (
+        <div className="relative flex flex-col">
+            <Button type="button" variant="catalogCard" onClick={() => onSelect(model)}
+                className="group flex h-auto min-h-52 flex-col items-stretch justify-start gap-0 whitespace-normal rounded-lg p-5 text-left font-normal">
+                <div className={cn('flex items-start gap-3', onEdit && 'pr-10')}>
+                    <img src={model.publisherIcon} alt={model.publisherName} title={model.publisherName} width={40} height={40} className="h-10 w-10 shrink-0 rounded-lg" />
+                    <div className="min-w-0 flex-1">
+                        <h2 className="truncate text-lg font-semibold text-slate-900 dark:text-white" title={model.name}>{model.name}</h2>
+                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{model.taskLabel || taskLabel(model.modelType)}</p>
+                    </div>
+                </div>
+                <dl className="mt-5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs">
+                    <dt className="font-semibold text-slate-500">Input type</dt><dd className="text-slate-700 dark:text-slate-200">{inputTypes}</dd>
+                    <dt className="font-semibold text-slate-500">Output type</dt><dd className="text-slate-700 dark:text-slate-200">{outputTypes}</dd>
+                    <dt className="font-semibold text-slate-500">Context window</dt><dd className="text-slate-700 dark:text-slate-200">{formatTokenCount(model.contextLength)}</dd>
+                    <dt className="font-semibold text-slate-500">Token limits</dt><dd className="text-slate-700 dark:text-slate-200">{tokenLimits}</dd>
+                    <dt className="font-semibold text-slate-500">Precision</dt><dd className="text-slate-700 dark:text-slate-200">{normalizePrecision(model.precision || model.dtype) || 'Not listed'}</dd>
+                    <dt className="font-semibold text-slate-500">Parameters</dt><dd className="text-slate-700 dark:text-slate-200">{formatParameterCount(model.parametersB)}</dd>
+                </dl>
+                <span className="mt-auto flex justify-end pt-3"><Badge tone="neutral">{custom ? 'Custom' : 'Built-in'}</Badge></span>
+            </Button>
+            {onEdit && (
+                <Button type="button" size="icon" variant="ghost" aria-label={actionLabel} title={actionLabel} onClick={onEdit}
+                    className="absolute right-3 top-3 z-10 h-8 w-8">
+                    <ActionIcon size={14} aria-hidden="true" />
+                </Button>
+            )}
+        </div>
     );
 }
 
@@ -83,8 +286,9 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         try { return MODELS.find(model => model.repository === JSON.parse(saved)?.model) || null; }
         catch { return null; }
     });
-    const [category, setCategory] = useState('All'), [search, setSearch] = useState('');
-    const [publisher, setPublisher] = useState(''), [sort, setSort] = useState('newest');
+    const [search, setSearch] = useState(''), [publisher, setPublisher] = useState('');
+    const [task, setTask] = useState(''), [sort, setSort] = useState('newest');
+    const [filters, setFilters] = useState(emptyFilters), [filtersOpen, setFiltersOpen] = useState(false);
     const [name, setName] = useState(''), [description, setDescription] = useState('');
     const [cluster, setCluster] = useState(''), [clusters, setClusters] = useState([]);
     const [storage, setStorage] = useState(''), [volumes, setVolumes] = useState([]);
@@ -250,28 +454,50 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             },
         });
     };
-    const publishers = [...new Set(catalog.models.filter(model => category === 'All' || model.category === category).map(model => model.family))].sort((a, b) => a.localeCompare(b));
-    const models = filterCatalogModels(catalog.models, { category, publisher, search, sort });
+    const activeAdvancedCount = advancedFilterCount(filters);
+    const { options: publisherOptions } = publisherFacets(catalog.models, { search, task, sort, ...filters }, publisher);
+    const taskValues = [...new Set(catalog.models.map(model => model.modelType).filter(Boolean))].sort((a, b) => taskLabel(a).localeCompare(taskLabel(b)));
+    const models = filterCatalogModels(catalog.models, { search, publisher, task, sort, ...filters });
+    const totalModels = catalog.models.length;
+    const hasAnyFilter = Boolean(search.trim() || publisher || task || activeAdvancedCount);
+    const modelCountLabel = hasAnyFilter
+        ? `${models.length} of ${totalModels} model${totalModels === 1 ? '' : 's'}`
+        : `${totalModels} model${totalModels === 1 ? '' : 's'}`;
+    const clearAllFilters = () => { setSearch(''); setPublisher(''); setTask(''); setFilters(emptyFilters()); };
     if (!selected) return <ModulePage contentClassName="flex flex-col gap-4 py-4 lg:py-5">
         <ModuleHeader icon={Database} title="Model Catalog" actions={can('model-catalog:entry:create') ? <Button onClick={() => setEditingModel(null)}>Add custom model</Button> : undefined} />
         <FormError message={catalog.error} />
         {editingModel !== undefined && <CatalogModelEditor model={editingModel} canDelete={can('model-catalog:entry:delete')} onClose={() => setEditingModel(undefined)} onSaved={() => { setEditingModel(undefined); catalog.reload(); }} />}
         <p className="text-sm text-theme-muted">Choose a model to deploy.</p>
-        <div className="flex flex-wrap items-center gap-3">
-            <div className="flex min-w-0 w-full flex-wrap gap-2 lg:w-auto lg:flex-1" role="tablist" aria-label="Model categories">{catalog.categories.map(item => <Button type="button" key={item} role="tab" size="sm" variant="catalogTab" className="h-auto rounded-md px-3 py-1.5 font-normal" aria-selected={category === item} onClick={() => { setCategory(item); setPublisher(''); }}>{item}</Button>)}</div>
-            <div className="ml-auto flex max-w-full flex-wrap items-center gap-2">
-                <label className="text-xs text-theme-muted"><Select aria-label="Filter by publisher" value={publisher} onChange={event => setPublisher(event.target.value)}><option value="">All publishers</option>{publishers.map(value => <option key={value} value={value}>{value}</option>)}</Select></label>
-                <label className="text-xs text-theme-muted"><Select aria-label="Sort models" value={sort} onChange={event => setSort(event.target.value)}><option value="newest">Release date: newest first</option><option value="oldest">Release date: oldest first</option><option value="name">Name: A–Z</option></Select></label>
-                <span role="status" className="text-xs text-theme-muted">{models.length} models</span>
-                <div className="w-52 sm:w-64">
-                    <Input type="search" icon={Search} aria-label="Search models" value={search} onChange={event => setSearch(event.target.value)} placeholder="Search models, publishers, repositories, types, or precision..." />
+        <div className="flex flex-nowrap items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+                <div className="w-56 min-w-0 shrink">
+                    <Input className="h-9 min-w-0 py-0 font-sans text-sm font-normal" type="search" icon={Search} aria-label="Search models" value={search} onChange={event => setSearch(event.target.value)} placeholder="search" />
                 </div>
-                {(search || publisher || category !== 'All') && <Button type="button" size="sm" variant="secondary" onClick={() => { setSearch(''); setPublisher(''); setCategory('All'); }}>Clear filters</Button>}
+                <PublisherFilter value={publisher} onChange={setPublisher} options={publisherOptions} />
+                <div className="w-44 min-w-0 shrink">
+                    <Select className="h-9 w-full min-w-0 py-0 font-sans text-sm font-normal" aria-label="Filter by task" value={task} onChange={event => setTask(event.target.value)}>
+                        <option value="">tasks</option>
+                        {taskValues.map(value => <option key={value} value={value}>{taskLabel(value)}</option>)}
+                    </Select>
+                </div>
+            </div>
+            <div className="ml-auto flex shrink-0 items-center gap-2 whitespace-nowrap">
+                <Button type="button" variant="secondary" size="sm" className="h-9 py-0" onClick={() => setFiltersOpen(true)}>
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    {activeAdvancedCount > 0 ? `All filters (${activeAdvancedCount})` : 'All filters'}
+                </Button>
+                <span role="status" className="text-xs text-theme-muted">{modelCountLabel}</span>
             </div>
         </div>
-        <section className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">{models.map(model => <div key={model.id} className="flex flex-col gap-2"><ModelCard model={model} onSelect={choose} />
-            <div className="flex items-center justify-between gap-2"><Badge tone="neutral">{model.source === 'custom' ? 'Custom' : 'Built-in'}</Badge>
-            {(model.source === 'custom' ? can('model-catalog:entry:update') : can('model-catalog:entry:create')) && <Button size="xs" variant="ghost" onClick={() => setEditingModel(model)}>{model.source === 'custom' ? 'Edit defaults' : 'Copy & customize'}</Button>}</div></div>)}{!models.length && <EmptyState className="col-span-full" icon={<Search size={22} aria-hidden="true" />} title="No matching models" message="Try another search, publisher, or model category." />}</section>
+        <section className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))]">{models.map(model => {
+            const canEdit = model.source === 'custom' ? can('model-catalog:entry:update') : can('model-catalog:entry:create');
+            return <ModelCard key={model.id} model={model} onSelect={choose} onEdit={canEdit ? () => setEditingModel(model) : undefined} />;
+        })}{!models.length && <EmptyState className="col-span-full" icon={<Search size={22} aria-hidden="true" />} title="No matching models" message="Try changing the search, publisher, task, or filters." />}</section>
+        {filtersOpen && <Modal isOpen={filtersOpen} onClose={() => setFiltersOpen(false)} title="All filters" variant="drawer" size="md"
+            footer={<Button type="button" onClick={() => setFiltersOpen(false)}>Done</Button>}>
+            <AllFiltersPanel value={filters} onChange={setFilters} models={catalog.models} sort={sort} onSortChange={setSort} onClearAll={clearAllFilters} resultCount={models.length} />
+        </Modal>}
     </ModulePage>;
     const allowed = can('deployment:run:create');
     // Swap with the current plan so users can move back and forth without losing either.

@@ -31,6 +31,10 @@ end-user permissions are unchanged. Entries are global configuration, like exter
   "dtype": "BF16",
   "weightGiB": 16,
   "contextLength": 32768,
+  "inputTypes": ["text"],
+  "outputTypes": ["text"],
+  "maxOutputTokens": 8192,
+  "parametersB": 8,
   "servingDefaults": {
     "toolCalling": true,
     "toolParser": "hermes",
@@ -44,6 +48,14 @@ end-user permissions are unchanged. Entries are global configuration, like exter
 
 Responses also include `id`, `version`, `source`, `createdAt` and `updatedAt`.
 Stale update/delete versions return 409. Invalid settings and built-in mutations return 422.
+
+Capability fields are optional. `inputTypes` accepts `text`, `image`, `audio`, and
+`video`; `outputTypes` accepts those plus `embedding` and `score`. `maxOutputTokens`
+ranges from `1` to `1048576` and must not exceed `contextLength` when both are set.
+`parametersB` must be greater than `0` and at most `100000`. Empty arrays and blank
+numbers are sent as `null`, so modalities derive from `modelType` and numeric fields
+remain unlisted. Custom entries store these fields as explicit values and do not
+inherit built-in metadata for a matching repository.
 
   </TabItem>
   <TabItem value="python" label="Python">

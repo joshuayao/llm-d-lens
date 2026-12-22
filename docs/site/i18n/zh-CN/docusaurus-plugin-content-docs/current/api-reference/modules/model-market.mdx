@@ -31,6 +31,10 @@ import TabItem from '@theme/TabItem';
   "dtype": "BF16",
   "weightGiB": 16,
   "contextLength": 32768,
+  "inputTypes": ["text"],
+  "outputTypes": ["text"],
+  "maxOutputTokens": 8192,
+  "parametersB": 8,
   "servingDefaults": {
     "toolCalling": true,
     "toolParser": "hermes",
@@ -44,6 +48,12 @@ import TabItem from '@theme/TabItem';
 
 响应还包含 `id`、`version`、`source`、`createdAt` 和 `updatedAt`。
 更新或删除时版本过期返回 409；无效参数和修改内置条目返回 422。
+
+能力字段均为可选。`inputTypes` 接受 `text`、`image`、`audio` 和 `video`；`outputTypes`
+在此基础上还接受 `embedding` 和 `score`。`maxOutputTokens` 范围为 `1` 到 `1048576`，
+与 `contextLength` 同时设置时不能超过后者。`parametersB` 必须大于 `0` 且不超过
+`100000`。空数组和空白数值会以 `null` 发送，因此模态按 `modelType` 推导，数值字段保持
+未列出。自定义条目将这些字段保存为显式值，即使仓库匹配内置模型也不会继承内置元数据。
 
   </TabItem>
   <TabItem value="python" label="Python">

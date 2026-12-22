@@ -1736,6 +1736,7 @@ html:not(.dark) .simulation-rate-range::-moz-range-thumb {
 .slice-span-range::-webkit-slider-thumb {
   appearance: none;
   -webkit-appearance: none;
+  box-sizing: border-box;
   pointer-events: auto;
   width: 16px;
   height: 16px;
@@ -1747,9 +1748,10 @@ html:not(.dark) .simulation-rate-range::-moz-range-thumb {
   cursor: grab;
 }
 .slice-span-range::-moz-range-thumb {
+  box-sizing: border-box;
   pointer-events: auto;
-  width: 12px;
-  height: 12px;
+  width: 16px;
+  height: 16px;
   border: 2px solid #6ee7b7;
   border-radius: 9999px;
   background: #ffffff;

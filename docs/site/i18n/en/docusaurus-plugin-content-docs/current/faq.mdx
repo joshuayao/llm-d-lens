@@ -20,7 +20,7 @@ Yes:
 
 ### Can I add custom models and serving defaults to the Model Catalog?
 
-Yes. Users with `model-catalog:entry:create/update/delete` (`admin` and `maintainer` roles) can add custom entries on the **Model Catalog** page or via `/api/v1/model-catalog` with repository, revision, dtype, weight, context length, and `servingDefaults` (`toolCalling`, `toolParser`, `reasoningParser`, `chatTemplate`, `dtype`, `extra`). Deployments resolve system defaults, catalog defaults, and per-deployment overrides in order, and store a `model_catalog_snapshot` on each request so later catalog updates or deletions never change existing deployments.
+Yes. Users with `model-catalog:entry:create/update/delete` (`admin` and `maintainer` roles) can add custom entries on the **Model Catalog** page or via `/api/v1/model-catalog` with repository, revision, model type, dtype, weight, context length, optional capability fields (`inputTypes`, `outputTypes`, `maxOutputTokens`, `parametersB`), and `servingDefaults` (`toolCalling`, `toolParser`, `reasoningParser`, `chatTemplate`, `dtype`, `extra`). Deployments resolve system defaults, catalog defaults, and per-deployment overrides in order, and store a `model_catalog_snapshot` on each request so later catalog updates or deletions never change existing deployments.
 
 ### What roles exist, and what can each one do?
 

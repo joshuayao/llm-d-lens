@@ -3,11 +3,34 @@ title: Model Catalog
 description: Create a requirements-driven Manual or Agentic deployment and review one configuration before approval.
 ---
 
-Open **Model Catalog** and choose a model. Search combines with category filters,
-ignores case, and requires every search word to match the model metadata.
-**Clear filters** resets the active filters.
+Open **Model Catalog** and choose a model. The toolbar places **Search**, **Publisher**
+and **Tasks** filters on the left, with **All filters** and the model count on the
+right. **Tasks** filters by model type (such as `text-generation` or
+`image-text-to-text`). The model count shows `X of Y models` while any search or
+filter is active, and the total catalog count otherwise. Search ignores case,
+requires every word to match, and matches model name, publisher, repository, model
+type, modality labels, precision and other model metadata.
 
-Filter by **Publisher / organization** within each category. **Sort by** defaults to newest release first; oldest first and name order are also available. Models without a release date appear last in either date order. Search, category and publisher filters combine; **Clear filters** resets all three.
+Each **Publisher** option shows the matching model count (for example
+`Qwen (17 models)`), counting the current search, task and advanced filters but
+excluding the publisher filter itself. **All filters** opens a drawer. **Input type** and **Output type** are
+multi-select dropdowns (default all types), **Precision** is a single-select
+dropdown, and **Context window**, **Token limits**, and **Parameters** each use
+a two-handle range slider over bucket ranges; the full default range applies no
+filter, and a narrowed range excludes models missing that value. **Sort**
+defaults to newest release first (oldest first and name order are also available);
+models without a release date appear last in either date order. **Clear all**
+resets Search, Publisher, Tasks and all filter facets while keeping the selected
+sort. **Done** closes the drawer.
+
+Model cards show an inline SVG publisher icon — the publisher's logo where recognized,
+otherwise a lettermark — without visible publisher text or external image requests, and
+the model name, with the model type in small text underneath. Attribute rows
+appear in two columns as label and value: Input type, Output type, Context window,
+Token limits, Precision, and Parameters (for example `6B` or `70B`). Token limits
+shows the model's published output limit (for example `128K output`), or
+`Not listed` when no output limit is published; it is not derived from the context
+window.
 
 ## Manage custom models
 
@@ -18,6 +41,15 @@ custom entry; deleting it retains cached weights and existing deployments.
 Custom entries are stored on the server and appear in Model Cache's catalog picker.
 Cache selection matches both repository and revision. The custom-model form requires weight size for planning; context metadata is optional.
 Model support and resource feasibility are checked during planning.
+
+All three forms share an optional **Model capabilities** section: **Input type** and
+**Output type** checkboxes, **Maximum output tokens**, and **Parameters (B)**. Leave a
+modality group empty to derive it from the model type; **Reset to model type** clears
+the selection. **Copy & customize** prefills these fields from the built-in model's
+resolved values. Custom entries keep the values you save as explicit edits instead of
+inheriting built-in metadata, even when the repository matches a built-in model.
+**Maximum output tokens** cannot exceed **Maximum context (tokens)**; **Parameters (B)**
+must be greater than `0`.
 
 Every new plan saves the model entry version and resolved parameters. Concurrent
 catalog edits require reloading and reviewing the defaults before creating a plan.

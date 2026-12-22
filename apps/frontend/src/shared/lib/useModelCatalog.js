@@ -40,5 +40,5 @@ export function useModelCatalog(enabled = true) {
         return () => controller.current?.abort();
     }, [enabled, reload]);
     usePolling(reload, { enabled, intervalMs: 15000 });
-    return { models, categories: ['All', ...new Set(models.map(model => model.category))], loading, error, reload };
+    return { models, loading, error, reload };
 }

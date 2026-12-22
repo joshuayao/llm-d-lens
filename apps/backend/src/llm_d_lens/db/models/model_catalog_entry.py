@@ -23,6 +23,10 @@ class ModelCatalogEntryRow(Base, DeclarativeDtoMixin):
             "dtype",
             "weight_gib",
             "context_length",
+            "input_types",
+            "output_types",
+            "max_output_tokens",
+            "parameters_b",
             "serving_defaults",
             "version",
             "created_at",
@@ -38,6 +42,10 @@ class ModelCatalogEntryRow(Base, DeclarativeDtoMixin):
     dtype: Mapped[str] = mapped_column(String(40), nullable=False)
     weight_gib: Mapped[float | None] = mapped_column(Float, nullable=True)
     context_length: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    input_types: Mapped[list[str] | None] = mapped_column(JSONVariant, nullable=True)
+    output_types: Mapped[list[str] | None] = mapped_column(JSONVariant, nullable=True)
+    max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parameters_b: Mapped[float | None] = mapped_column(Float, nullable=True)
     serving_defaults: Mapped[dict] = mapped_column(JSONVariant, nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)

@@ -41,16 +41,93 @@ def test_builtin_seeds_and_custom_round_trip():
     assert entry.serving_defaults.tool_parser == "hermes"
 
 
+def test_builtin_capability_fields_come_from_metadata():
+    deepseek = service.get_entry("deepseek-ai-deepseek-v4-flash")
+    assert deepseek.source == "builtin"
+    assert deepseek.parameters_b == 290.94
+    assert deepseek.max_output_tokens == 128000
+    audiovisual = service.get_entry("openbmb-minicpm-o-2-6")
+    assert audiovisual.input_types == ["text", "image", "audio", "video"]
+    assert audiovisual.output_types == ["text", "audio"]
+    assert service.get_entry("qwen-qwen3-8b").parameters_b == 8.19
+
+
+def test_capability_fields_round_trip_and_update():
+    entry = custom(
+        contextLength=32768,
+        maxOutputTokens=8192,
+        parametersB=7.5,
+        inputTypes=[" Text ", "image", "text"],
+        outputTypes=["text", "embedding"],
+    )
+    assert entry.input_types == ["text", "image"]
+    assert entry.output_types == ["text", "embedding"]
+    assert entry.max_output_tokens == 8192
+    assert entry.parameters_b == 7.5
+    assert service.get_entry(entry.id) == entry
+    update = CatalogUpdate(**entry.model_dump(exclude={"id", "source", "release_date", "created_at", "updated_at"}))
+    update.input_types = ["audio"]
+    update.output_types = ["text"]
+    update.max_output_tokens = 4096
+    update.parameters_b = 8.25
+    saved = service.update_entry(entry.id, update)
+    assert saved.input_types == ["audio"]
+    assert saved.output_types == ["text"]
+    assert saved.max_output_tokens == 4096
+    assert saved.parameters_b == 8.25
+    assert service.get_entry(entry.id) == saved
+
+
+def test_legacy_payload_without_capabilities_uses_none():
+    entry = custom()
+    assert entry.input_types is None
+    assert entry.output_types is None
+    assert entry.max_output_tokens is None
+    assert entry.parameters_b is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"inputTypes": ["hologram"]},
+        {"outputTypes": ["video-game"]},
+        {"inputTypes": []},
+        {"outputTypes": []},
+        {"contextLength": 4096, "maxOutputTokens": 8192},
+        {"parametersB": 0},
+        {"parametersB": -1},
+        {"maxOutputTokens": 0},
+    ],
+)
+def test_invalid_capabilities_rejected(payload):
+    with pytest.raises(ValueError):
+        CatalogInput(name="Custom", repository="example/custom", **payload)
+
+
 def test_update_delete_versions_and_immutable_deployment_snapshot():
-    entry = custom(servingDefaults={"toolCalling": True, "toolParser": "hermes"})
+    entry = custom(
+        contextLength=8192,
+        maxOutputTokens=4096,
+        parametersB=7.5,
+        inputTypes=["text"],
+        outputTypes=["text"],
+        servingDefaults={"toolCalling": True, "toolParser": "hermes"},
+    )
     request = service.resolve_deployment_model(
         deployment(model_catalog_id=entry.id, model_catalog_version=entry.version)
     )
     update = CatalogUpdate(**entry.model_dump(exclude={"id", "source", "release_date", "created_at", "updated_at"}))
     update.name = "Renamed model"
+    update.max_output_tokens = 2048
+    update.parameters_b = 8.5
     saved = service.update_entry(entry.id, update)
     assert saved.version == 2
+    assert saved.max_output_tokens == 2048
+    assert saved.parameters_b == 8.5
     assert request.model_catalog_snapshot["name"] == "Custom model"
+    assert request.model_catalog_snapshot["maxOutputTokens"] == 4096
+    assert request.model_catalog_snapshot["parametersB"] == 7.5
+    assert request.model_catalog_snapshot["inputTypes"] == ["text"]
     assert request.model_catalog_version == 1
     with pytest.raises(ConcurrentUpdateError):
         service.update_entry(entry.id, update)
@@ -159,6 +236,61 @@ def test_http_crud_and_builtin_protection():
     assert client.put(f"/api/v1/model-catalog/{builtin.id}", json=body).status_code == 422
     assert client.delete(f"/api/v1/model-catalog/{builtin.id}?version=1").status_code == 422
     assert len(client.get("/api/v1/model-catalog").json()["items"]) == 101
+
+
+def test_http_capability_fields_use_camel_case_and_validate_bounds():
+    from llm_d_lens.model_catalog.router import router
+
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    response = client.post(
+        "/api/v1/model-catalog",
+        json={
+            "name": "Custom",
+            "repository": "custom/repo",
+            "contextLength": 32768,
+            "inputTypes": ["Text", "image"],
+            "outputTypes": ["text"],
+            "maxOutputTokens": 4096,
+            "parametersB": 1.5,
+        },
+    )
+    assert response.status_code == 201
+    record = response.json()
+    assert record["inputTypes"] == ["text", "image"]
+    assert record["outputTypes"] == ["text"]
+    assert record["maxOutputTokens"] == 4096
+    assert record["parametersB"] == 1.5
+    items = client.get("/api/v1/model-catalog").json()["items"]
+    fetched = next(item for item in items if item["id"] == record["id"])
+    assert fetched["inputTypes"] == ["text", "image"]
+    assert fetched["parametersB"] == 1.5
+    body = {
+        "name": "Updated",
+        "repository": "custom/repo",
+        "version": record["version"],
+        "contextLength": 32768,
+        "inputTypes": ["text"],
+        "outputTypes": ["image"],
+        "maxOutputTokens": 2048,
+        "parametersB": 2.5,
+    }
+    updated = client.put(f"/api/v1/model-catalog/{record['id']}", json=body)
+    assert updated.status_code == 200
+    assert updated.json()["inputTypes"] == ["text"]
+    assert updated.json()["outputTypes"] == ["image"]
+    assert updated.json()["maxOutputTokens"] == 2048
+    assert updated.json()["parametersB"] == 2.5
+    bad_bounds = {**body, "maxOutputTokens": 65536}
+    assert client.put(f"/api/v1/model-catalog/{record['id']}", json=bad_bounds).status_code == 422
+    bad_post = {
+        "name": "Bad",
+        "repository": "custom/repo",
+        "contextLength": 4096,
+        "maxOutputTokens": 8192,
+    }
+    assert client.post("/api/v1/model-catalog", json=bad_post).status_code == 422
 
 
 def test_catalog_permission_registration_and_role_boundary():

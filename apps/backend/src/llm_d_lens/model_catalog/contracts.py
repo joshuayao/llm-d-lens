@@ -2,9 +2,13 @@
 
 import re
 from datetime import UTC, datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
+
+InputModality = Literal["text", "image", "audio", "video"]
+OutputModality = Literal["text", "image", "audio", "video", "embedding", "score"]
 
 MANAGED_ARGUMENTS = {
     "model",
@@ -93,7 +97,34 @@ class CatalogInput(CatalogContract):
     dtype: str = Field(default="BF16", min_length=1, max_length=40)
     weight_gib: float | None = Field(default=None, alias="weightGiB", gt=0, allow_inf_nan=False)
     context_length: int | None = Field(default=None, ge=256, le=1_048_576)
+    input_types: list[InputModality] | None = Field(default=None, min_length=1)
+    output_types: list[OutputModality] | None = Field(default=None, min_length=1)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=1_048_576)
+    parameters_b: float | None = Field(default=None, gt=0, le=100_000, allow_inf_nan=False)
     serving_defaults: ServingDefaults = Field(default_factory=ServingDefaults)
+
+    @field_validator("input_types", "output_types", mode="before")
+    @classmethod
+    def normalize_modalities(cls, value):
+        if not isinstance(value, (list, tuple)):
+            return value
+        normalized = []
+        for item in value:
+            if isinstance(item, str):
+                item = item.strip().lower()
+            if item not in normalized:
+                normalized.append(item)
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_output_limit(self):
+        if (
+            self.max_output_tokens is not None
+            and self.context_length is not None
+            and self.max_output_tokens > self.context_length
+        ):
+            raise ValueError("maxOutputTokens must not exceed contextLength.")
+        return self
 
 
 class CatalogEntry(CatalogInput):

@@ -29,6 +29,10 @@ def builtin_entries() -> tuple[CatalogEntry, ...]:
                     "source": "builtin",
                     "weightGiB": details.get("weightGiB"),
                     "contextLength": details.get("contextLength"),
+                    "parametersB": details.get("parametersB"),
+                    "inputTypes": details.get("inputTypes"),
+                    "outputTypes": details.get("outputTypes"),
+                    "maxOutputTokens": details.get("maxOutputTokens"),
                     "createdAt": "1970-01-01T00:00:00Z",
                     "updatedAt": "1970-01-01T00:00:00Z",
                 }

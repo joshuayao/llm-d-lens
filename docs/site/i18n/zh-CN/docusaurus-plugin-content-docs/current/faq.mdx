@@ -20,7 +20,7 @@ Lens 支持三种操作 llm-d 的方式（此外 OpenAI/Anthropic 模型客户�
 
 ### 可以向模型目录（Model Catalog）添加自定义模型和服务默认值吗？
 
-可以。拥有 `model-catalog:entry:create/update/delete` 权限的用户（`admin` 和 `maintainer` 角色）可在**模型目录（Model Catalog）**页面或通过 `/api/v1/model-catalog` 添加自定义条目，配置仓库、revision、dtype、权重、上下文长度和 `servingDefaults`（`toolCalling`、`toolParser`、`reasoningParser`、`chatTemplate`、`dtype`、`extra`）。部署时会依次解析系统默认值、目录默认值和单次部署覆盖，并在每次请求中保存 `model_catalog_snapshot`，因此后续更新或删除目录条目不会影响已有部署。
+可以。拥有 `model-catalog:entry:create/update/delete` 权限的用户（`admin` 和 `maintainer` 角色）可在**模型目录（Model Catalog）**页面或通过 `/api/v1/model-catalog` 添加自定义条目，配置仓库、revision、模型类型、dtype、权重、上下文长度、可选能力字段（`inputTypes`、`outputTypes`、`maxOutputTokens`、`parametersB`）和 `servingDefaults`（`toolCalling`、`toolParser`、`reasoningParser`、`chatTemplate`、`dtype`、`extra`）。部署时会依次解析系统默认值、目录默认值和单次部署覆盖，并在每次请求中保存 `model_catalog_snapshot`，因此后续更新或删除目录条目不会影响已有部署。
 
 ### 存在哪些角色，各自能做什么？
 
