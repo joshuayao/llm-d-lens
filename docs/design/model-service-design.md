@@ -266,8 +266,12 @@ versions step:
   namespace differs from the Lens namespace, provider control-plane releases,
   monitoring, the `lens-admin-verification` administrator record (read and
   written in the Lens namespace), storage, HF token Secret, and handoff markers
-  stay in the Lens namespace. Route RBAC uses the per-cluster gateway Role in the
-  Gateway namespace and NodePort discovery follows the Gateway namespace.
+  stay in the Lens namespace. Provider Helm/istioctl releases target the Lens
+  namespace on both the wizard and Model Service `install_inference_gateway`
+  paths; only the Gateway, provider companion objects, ext_authz, IPP, routes,
+  and model maps use the Gateway namespace. Route RBAC uses the per-cluster
+  gateway Role in the Gateway namespace and NodePort discovery follows the
+  Gateway namespace.
 - **New deployments retain a standalone proxy:** direct deployment testing and
   independent access do not require a shared Gateway or publication.
 - **Deployments retain their EPP + InferencePool:** EPP:pool is 1:1. Pool
@@ -1158,6 +1162,17 @@ New cluster fields (migration `c1f7a2b9d4e6`):
 
 - **Wizard:** choose provider and optional IPP version in **Gateway**.
   After saving, the backend calls `install_inference_gateway` in the background.
+  `install_inference_gateway` installs provider Helm/istioctl releases in the
+  cluster's Lens namespace on both the wizard and Model Service paths, while the
+  Gateway resource and IPP stay in the Gateway namespace. Capability probing
+  checks only the Gateway namespace; when the Lens namespace is separate,
+  provider-install permissions there are enforced when the install commands run.
+  A `403` from a provider install command invalidates the capability cache and
+  returns a `gateway_repair` handoff instead of failing immediately. The repair
+  script re-renders the Gateway, authz, IPP, and route resources but does not
+  re-run provider Helm/istioctl installation, so installing the provider into a
+  separate Lens namespace still requires provider-install permissions there (or
+  an already-installed or reused provider).
 
 - **API:** `POST /api/v1/model-service/admin/gateway/install` with `cluster_id`
   and optional `provider`, or PATCH cluster `gatewayProvider`.
@@ -1170,12 +1185,20 @@ New cluster fields (migration `c1f7a2b9d4e6`):
 - Deleting the cluster registration uses the separate `deleteGatewayNamespace`
   option (default `false`) for a Gateway namespace that differs from the Lens
   namespace: it removes Lens-owned resources in the Gateway namespace (the
-  Gateway only when Lens-managed via its `managed-by` label, authz companions
+  Gateway only when Lens-managed via its
+  `app.kubernetes.io/part-of=lens-inference-gateway` label, authz companions
   only when Lens installed them, and the IPP Helm release) and deletes the
   Gateway namespace only when Lens created it and it is not protected; a reused
   or administrator-owned namespace is kept. When the namespaces are equal the
   option is a no-op and forced `false`, and the Lens namespace option controls
-  cleanup. Failed namespace cleanup keeps the registration for retry. Deletion,
+  cleanup. Deleting the Lens namespace while keeping a separate Gateway
+  namespace returns the `provider_controller_removed` warning only when the
+  selected operations include a Lens-owned `gateway.release.*` provider
+  controller Helm release installed there (Istio, Envoy AI Gateway, or
+  Agentgateway); deleting that release leaves the remaining Gateway without its
+  controller. A reused provider release (not a Lens-owned selected operation) or
+  GKE (no Lens-namespace provider-controller release) does not emit the warning.
+  Failed namespace cleanup keeps the registration for retry. Deletion,
   reconciliation and auto-healing share an in-process cluster lock; this is not
   cross-process database isolation. Legacy unsuffixed namespaces and shared
   controllers are not removed by this cleanup.

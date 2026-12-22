@@ -324,7 +324,9 @@ shows the size as unknown and the note names the nominal Lens records, so it is
 never presented as measured. It records whether you supplied the source.
 
 An administrator-prepared plain llm-d namespace is reused by default rather than
-re-prompted for installation. Reuse inspection (`POST /clusters/{id}/inspect-lens-namespace`)
+re-prompted for installation. Reuse inspection is read-only and writes no
+database state (no component-detection records, namespace ownership proof,
+legacy authz IDs, or Gateway UID). Reuse inspection (`POST /clusters/{id}/inspect-lens-namespace`)
 accepts an optional `gatewayNamespace`; `exists` reports Lens namespace
 existence while `gatewayExists` reports Gateway namespace existence (the
 response returns the effective `gatewayNamespace`). Gateway candidates, Gateway
@@ -974,6 +976,11 @@ uses the normal delete flow.
    sentence; focusing or selecting it shows each message. When the
    namespaces are separate, the Lens namespace option's help icon notes that
    Gateway-namespace resources are controlled by the Gateway namespace option.
+   When the namespaces are separate, deleting the Lens namespace while keeping
+   the Gateway namespace warns with `provider_controller_removed` only when the
+   selected cleanup contains a Lens-owned provider-controller Helm release in
+   the Lens namespace (Istio, Envoy AI Gateway, or Agentgateway); reused releases
+   and GKE's managed controller do not emit it.
 3. The counts appear next to the options — each option's status line, plus a
    group header reading `none selected` or `N of 4 selected` — and the collapsed
    **Preview** disclosure opens the detail under a summary count such as
@@ -1015,7 +1022,10 @@ and excludes Gateway-namespace-targeted operations when option 4 is not
 selected. `POST /cleanup` selects both groups. Lens deletes only components it installed; components that
 already existed at detection time are kept. Deployment pool namespaces are never
 deleted, model-service member rows for this cluster are removed, and the Envoy
-AI Gateway filter-config Secret is deleted only when it is unowned. For a cluster
+AI Gateway filter-config Secret is deleted only when the associated shared
+Gateway is Lens-managed (installed by Lens or proven by its
+`app.kubernetes.io/part-of=lens-inference-gateway` label) and the Secret is
+unowned; a reused administrator-owned Gateway's Secret is never touched. For a cluster
 you are still registering, any storage volume created during the wizard is
 removed together with its PVC and PV, while model files on NFS or hostPath are
 kept. A fully registered cluster that still has storage volumes cannot be deleted

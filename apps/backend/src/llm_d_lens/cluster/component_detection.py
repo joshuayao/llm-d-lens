@@ -47,6 +47,8 @@ from llm_d_lens.model_service.gateway_providers import (
     AUTHZ_SERVICE_NAME,
     AUTHZ_SERVICE_PORT,
     AUTHZ_TLS_DR_NAME,
+    MANAGED_LABEL,
+    MANAGED_VALUE,
     authz_destination_rule_matches,
     authz_endpoints_match,
     authz_path_cluster_id,
@@ -98,6 +100,7 @@ __all__ = [
     "merge_namespace_ownership",
     "namespace_ownership",
     "persist_admin_namespace_ownership",
+    "persist_detected_namespace_ownership",
     "render_admin_detection_lines",
     "lens_namespace_read_resources",
     "namespace_read_resources",
@@ -3606,8 +3609,6 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
     metadata = item.get("metadata") or {}
     namespace = str(metadata.get("namespace") or spec.namespace)
     name = str(metadata.get("name") or "") or spec.title
-    from llm_d_lens.model_service.gateway_providers import MANAGED_LABEL, MANAGED_VALUE  # noqa: PLC0415
-
     lens_owned = str((metadata.get("labels") or {}).get(MANAGED_LABEL) or "") == MANAGED_VALUE
     live_class = str((item.get("spec") or {}).get("gatewayClassName") or "") or None
     class_matches = _gateway_matches_expected(item, spec.preferred_name)
@@ -3647,6 +3648,7 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
                 title=spec.title,
                 state=COMPONENT_STATE_VERSION_MISMATCH,
                 namespace=namespace,
+                metadata={"lensOwned": False},
                 detail=(
                     f"Existing Gateway {namespace}/{name} uses GatewayClass {live_class or '<unknown>'} "
                     f"with controller {live_controller or '<unknown>'}, "
@@ -3665,6 +3667,7 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
             title=spec.title,
             state=COMPONENT_STATE_SKIPPED,
             namespace=namespace,
+            metadata={"lensOwned": False},
             detail=(
                 f"Existing Gateway {namespace}/{name} was not created by Lens; Lens leaves it untouched."
                 f"{class_note}{mismatch}"
@@ -3676,6 +3679,7 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
             title=spec.title,
             state=COMPONENT_STATE_ABSENT,
             namespace=namespace,
+            metadata={"lensOwned": True},
             detail=(
                 f"Gateway {namespace}/{name} exists but its GatewayClass is not the expected "
                 f"{spec.preferred_name}; Lens reapplies the shared Gateway."
@@ -3687,6 +3691,7 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
             title=spec.title,
             state=COMPONENT_STATE_ABSENT,
             namespace=namespace,
+            metadata={"lensOwned": True},
             detail=(
                 f"Gateway {namespace}/{name} exists but is not Accepted and Programmed; "
                 "Lens reapplies the shared Gateway."
@@ -3697,6 +3702,7 @@ async def _detect_gateway(inventory: _Inventory, spec: DetectionSpec) -> Compone
         title=spec.title,
         state=COMPONENT_STATE_SKIPPED,
         namespace=namespace,
+        metadata={"lensOwned": True},
         detail=f"Existing shared Gateway {namespace}/{name} is Accepted and Programmed; Lens reuses it.",
     )
 
@@ -4055,8 +4061,17 @@ async def detect_component(
     return await _detect_workload(inventory, spec, daemonset=False)
 
 
-async def detect_components(runner: Any, plan: Any, *, cluster_id: str | None = None) -> dict[str, ComponentDetection]:
-    """Detect every component the plan may install."""
+async def detect_components(
+    runner: Any,
+    plan: Any,
+    *,
+    cluster_id: str | None = None,
+    persist_state: bool = True,
+) -> dict[str, ComponentDetection]:
+    """Detect every component the plan may install.
+
+    ``persist_state=False`` keeps discovery read-only by skipping DB writes.
+    """
     inventory = _Inventory(runner=runner)
     gateway_uid = None
     if cluster_id:
@@ -4074,7 +4089,8 @@ async def detect_components(runner: Any, plan: Any, *, cluster_id: str | None = 
             cluster_id=cluster_id,
             gateway_uid=gateway_uid,
         )
-    persist_detected_legacy_authz_ids(cluster_id, results)
+    if persist_state:
+        persist_detected_legacy_authz_ids(cluster_id, results)
     return results
 
 
@@ -4317,6 +4333,45 @@ def persist_admin_namespace_ownership(cluster_id: str | None, data: Mapping[str,
         ClusterDao().mutate_component_detections(
             cluster_id,
             lambda stored: merge_namespace_ownership(stored, namespaces),
+        )
+    except Exception:  # noqa: BLE001 - ownership caching must not fail detection
+        logger.warning("Could not record namespace ownership for %s", cluster_id, exc_info=True)
+
+
+def persist_detected_namespace_ownership(
+    cluster_id: str | None,
+    results: Mapping[str, ComponentDetection],
+) -> None:
+    """Record live ``namespace:<ns>`` reuse observations as not Lens-created.
+
+    A skipped namespace was already present when Lens read it. Persisting
+    ``createdByLens: false`` keeps a later plan mode or default from being
+    mistaken for proof of creation; :func:`merge_namespace_ownership` keeps an
+    earlier ``true`` proof sticky.
+    """
+    if not cluster_id:
+        return
+    entries: dict[str, dict[str, Any]] = {}
+    for key, result in results.items():
+        match = re.fullmatch(r"namespace:(.+)", str(key))
+        if match is None or result.state != COMPONENT_STATE_SKIPPED:
+            continue
+        namespace = str(result.namespace or match.group(1)).strip()
+        if not namespace:
+            continue
+        entries[namespace] = {
+            "createdByLens": False,
+            "source": "detection",
+            "updatedAt": datetime.now(UTC).isoformat(),
+        }
+    if not entries:
+        return
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        ClusterDao().mutate_component_detections(
+            cluster_id,
+            lambda stored: merge_namespace_ownership(stored, entries),
         )
     except Exception:  # noqa: BLE001 - ownership caching must not fail detection
         logger.warning("Could not record namespace ownership for %s", cluster_id, exc_info=True)
@@ -5209,14 +5264,19 @@ async def detect_components_with_admin_record_and_record(
     plan_hash: str = "",
     cluster_id: str | None = None,
     persist_record: bool = False,
+    persist_state: bool = True,
     handoff_namespaces: Sequence[str] = (),
 ) -> tuple[dict[str, ComponentDetection], Mapping[str, Any] | None]:
     """Live detection, merged administrator evidence, and the evidence used.
 
     Precedence is live detection, then ``lens-admin-verification``, then the
-    newest matching completed legacy handoff marker.
+    newest matching completed legacy handoff marker. ``persist_state=False``
+    skips DB state writes (legacy aliases and namespace ownership); callers
+    that must stay read-only also keep ``persist_record=False``.
     """
-    results = await detect_components(runner, plan, cluster_id=cluster_id)
+    results = await detect_components(runner, plan, cluster_id=cluster_id, persist_state=persist_state)
+    if persist_state:
+        persist_detected_namespace_ownership(cluster_id, results)
     if persist_record:
         if all(result.state != COMPONENT_STATE_UNKNOWN for result in results.values()):
             await persist_admin_verification_record(
@@ -5237,7 +5297,7 @@ async def detect_components_with_admin_record_and_record(
     # Only the administrator verification record (or Lens's own DB) may prove
     # namespace creation. A legacy handoff marker is writable by the edit
     # identity, so it must never claim createdByLens.
-    if source == ADMIN_VERIFICATION_SOURCE:
+    if persist_state and source == ADMIN_VERIFICATION_SOURCE:
         persist_admin_namespace_ownership(cluster_id, evidence)
     gateway_uid = None
     if cluster_id:
@@ -5257,7 +5317,8 @@ async def detect_components_with_admin_record_and_record(
         cluster_id=cluster_id,
         gateway_uid=gateway_uid,
     )
-    persist_detected_legacy_authz_ids(cluster_id, merged)
+    if persist_state:
+        persist_detected_legacy_authz_ids(cluster_id, merged)
     return merged, evidence
 
 
@@ -5268,6 +5329,7 @@ async def detect_components_with_admin_record(
     plan_hash: str = "",
     cluster_id: str | None = None,
     persist_record: bool = False,
+    persist_state: bool = True,
     handoff_namespaces: Sequence[str] = (),
 ) -> dict[str, ComponentDetection]:
     """Live detection, then administrator evidence, then unknown."""
@@ -5277,6 +5339,7 @@ async def detect_components_with_admin_record(
         plan_hash=plan_hash,
         cluster_id=cluster_id,
         persist_record=persist_record,
+        persist_state=persist_state,
         handoff_namespaces=handoff_namespaces,
     )
     return merged
@@ -5748,6 +5811,10 @@ def marker_component_data(results: Mapping[str, ComponentDetection]) -> dict[str
         metadata = result.metadata if isinstance(result.metadata, Mapping) else {}
         if _is_crd_version_metadata(metadata):
             _append_crd_record_fields(data, safe, metadata)
+        if "lensOwned" in metadata:
+            raw_lens_owned = metadata.get("lensOwned")
+            lens_owned = raw_lens_owned is True or str(raw_lens_owned).strip().lower() == "true"
+            data[f"component.{safe}.lensOwned"] = "true" if lens_owned else "false"
         monitor_labels = metadata.get("monitorLabels")
         if isinstance(monitor_labels, Mapping) and monitor_labels:
             data[f"component.{safe}.monitorLabels"] = ",".join(
@@ -5824,6 +5891,12 @@ def read_marker_components(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]
             crd_metadata["versionSource"] = raw_source
         if crd_metadata:
             parsed["metadata"] = {**(parsed.get("metadata") or {}), **crd_metadata}
+        raw_lens_owned = parsed.pop("lensOwned", None)
+        if raw_lens_owned is not None:
+            parsed["metadata"] = {
+                **(parsed.get("metadata") or {}),
+                "lensOwned": str(raw_lens_owned).strip().lower() == "true",
+            }
         components[original] = parsed
     return components
 
@@ -5884,9 +5957,10 @@ def read_marker_namespaces(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]
 def read_storage_sources(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Parse per-PVC storage sources out of an admin verification record.
 
-    The administrator script records ``storage.<safe>.pvcName`` and
-    ``storage.<safe>.sourceKind`` (+ ``hostPath`` or ``nfsServer``/``nfsPath``)
-    after reading each Lens-labelled home PVC's PersistentVolume.
+    The administrator script records ``storage.<safe>.pvcName``,
+    ``storage.<safe>.ownerId``, and ``storage.<safe>.sourceKind`` (+
+    ``hostPath`` or ``nfsServer``/``nfsPath``) after reading each
+    Lens-labelled home PVC's PersistentVolume.
     """
     raw: dict[str, dict[str, str]] = {}
     for raw_key, raw_value in (data or {}).items():
@@ -5900,10 +5974,11 @@ def read_storage_sources(data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     sources: dict[str, dict[str, Any]] = {}
     for entry in raw.values():
         pvc_name = str(entry.get("pvcName") or "").strip()
+        owner_id = str(entry.get("ownerId") or "").strip()
         kind = str(entry.get("sourceKind") or "").strip()
-        if not pvc_name or kind not in {"local-disk", "nfs"}:
+        if not pvc_name or not owner_id or kind not in {"local-disk", "nfs"}:
             continue
-        source: dict[str, Any] = {"kind": kind}
+        source: dict[str, Any] = {"kind": kind, "ownerId": owner_id}
         if kind == "local-disk":
             host_path = str(entry.get("hostPath") or "").strip()
             if not host_path:
@@ -7015,6 +7090,8 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
     elif spec.kind == "gateway":
         object_name = _bash_quote(spec.object_name or "")
         expected_class = _bash_quote(spec.preferred_name or "")
+        managed_value = _bash_quote(MANAGED_VALUE)
+        jsonpath_label = MANAGED_LABEL.replace(".", "\\.")
         lines.extend(
             [
                 f"  local gateway_name={object_name} expected_class={expected_class}",
@@ -7026,13 +7103,17 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                 '    LENS_DETECT_STATE="absent"',
                 '    lens_detect_record "$key" "$LENS_DETECT_STATE" "$ns" "" "$required"; return 0',
                 "  fi",
-                "  local class_name accepted programmed",
+                "  local class_name accepted programmed part_of lens_owned='false'",
                 '  class_name="$(kubectl get gateway "$gateway_name" -n "$ns" '
                 "-o jsonpath='{.spec.gatewayClassName}' 2>/dev/null || true)\"",
                 '  accepted="$(kubectl get gateway "$gateway_name" -n "$ns" '
                 '-o jsonpath=\'{.status.conditions[?(@.type=="Accepted")].status}\' 2>/dev/null || true)"',
                 '  programmed="$(kubectl get gateway "$gateway_name" -n "$ns" '
                 '-o jsonpath=\'{.status.conditions[?(@.type=="Programmed")].status}\' 2>/dev/null || true)"',
+                '  part_of="$(kubectl get gateway "$gateway_name" -n "$ns" '
+                f"-o jsonpath='{{.metadata.labels.{jsonpath_label}}}' 2>/dev/null || true)\"",
+                f'  if [[ "$part_of" == {managed_value} ]]; then lens_owned=\'true\'; fi',
+                '  LENS_DETECT_META="lensOwned=${lens_owned};"',
                 '  if [[ ( -z "$expected_class" || "$class_name" == "$expected_class" ) '
                 '&& "$accepted" == "True" && "$programmed" == "True" ]]; then',
                 '    LENS_DETECT_STATE="skipped-existing"',

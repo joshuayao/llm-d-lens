@@ -166,6 +166,8 @@ def _record_data(
     for pvc_name, source in (storage_sources or {}).items():
         data[f"storage.{pvc_name}.pvcName"] = pvc_name
         data[f"storage.{pvc_name}.sourceKind"] = str(source["kind"])
+        if source.get("ownerId"):
+            data[f"storage.{pvc_name}.ownerId"] = str(source["ownerId"])
         for field in ("hostPath", "nfsServer", "nfsPath"):
             if source.get(field):
                 data[f"storage.{pvc_name}.{field}"] = str(source[field])
@@ -685,9 +687,10 @@ def _inspect(monkeypatch, cluster, runner, record, namespace: str):
     return response.json()
 
 
-def test_inspect_does_not_record_a_gateway_uid_for_a_draft(monkeypatch):
+@pytest.mark.parametrize("draft", [True, False])
+def test_inspect_does_not_record_a_gateway_uid(monkeypatch, draft):
     namespace = "lens-inspect-draft"
-    cluster = _inspect_cluster("inspect-draft-gateway-uid")
+    cluster = registry.create_cluster("inspect-gateway-uid", "", "kubeconfig: {}", draft=draft)
 
     class _Runner:
         async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
@@ -721,7 +724,7 @@ def test_inspect_does_not_record_a_gateway_uid_for_a_draft(monkeypatch):
 
     def reject(cluster_id, uid):
         recorded.append((cluster_id, uid))
-        raise AssertionError("a draft must never record a Gateway UID")
+        raise AssertionError("inspection must never record a Gateway UID")
 
     async def fake_detect(_runner, _plan, **_kwargs):
         return {}, {}
@@ -1437,11 +1440,12 @@ def test_storage_source_resolves_from_the_admin_record_when_the_pv_is_unreadable
     namespace = "lens-system-record-source"
     cluster = _inspect_cluster("inspect-record-source")
     record = _record_data(
-        CLUSTER_A,
+        cluster.id,
         {},
         storage_sources={
             "prism-storage-storage-record": {
                 "kind": "nfs",
+                "ownerId": "storage-record",
                 "nfsServer": "nfs.example.test",
                 "nfsPath": "/exports/models",
             }

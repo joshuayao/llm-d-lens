@@ -1755,6 +1755,7 @@ def _marker_lines(
         "    fi",
         "    safe=\"$(printf '%s' \"$pvc\" | sed -E 's/[^A-Za-z0-9_.-]+/-/g')\"",
         '    lens_marker_line "storage.$safe.pvcName" "$pvc"',
+        '    lens_marker_line "storage.$safe.ownerId" "$owner"',
         '    lens_marker_line "storage.$safe.sourceKind" "$kind"',
         '    [[ -n "$host" ]] && lens_marker_line "storage.$safe.hostPath" "$host"',
         '    [[ -n "$server" ]] && lens_marker_line "storage.$safe.nfsServer" "$server"',

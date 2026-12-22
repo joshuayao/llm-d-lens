@@ -1289,7 +1289,14 @@ namespace, the Gateway resource, provider companion objects, ext_authz
 Service/Endpoints and policies, exposure discovery targets, and IPP release stay
 in the Gateway namespace while provider control-plane releases, monitoring,
 storage, the HF token Secret, the `lens-admin-verification` administrator record
-and handoff markers stay in the Lens namespace.
+and handoff markers stay in the Lens namespace. Capability probing checks only
+the Gateway namespace. When the Lens namespace is separate, provider-install
+permissions there are enforced when installation runs; a `403` from a provider
+install command invalidates the capability cache and returns a `gateway_repair`
+handoff. The repair script re-renders Gateway/authz/IPP/route resources but does
+not re-run provider Helm/istioctl installation, so provider installation into a
+separate Lens namespace still requires provider-install permissions there (or an
+already-installed or reused provider).
 
 Existing unsuffixed resources are not adopted or removed. A NodePort owned by
 the old Gateway remains a conflict until an operator selects an available port

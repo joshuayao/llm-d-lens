@@ -1293,6 +1293,11 @@ model-service 流量预检调用 traffic blocker，在 authz stale/unknown 时�
 对象、ext_authz Service/Endpoints 与策略、exposure 发现目标和 IPP release 位于 Gateway
 命名空间，而 provider 控制面 release、监控、存储、HF token Secret、
 `lens-admin-verification` 管理员记录和 handoff marker 位于 Lens 命名空间。
+能力探测只检查 Gateway 命名空间。Lens 命名空间独立时，其中的 provider 安装权限在安装命令
+运行时才强制校验；provider 安装命令收到 `403` 会清空能力缓存并返回 `gateway_repair` 交接。
+修复脚本会重新渲染 Gateway/authz/IPP/route 资源，但不会重新执行 provider 的 Helm/istioctl
+安装，因此向独立 Lens 命名空间安装 provider 仍需要该命名空间中的 provider 安装权限（或
+已安装/复用的 provider）。
 不接管或删除旧无后缀资源；旧 Gateway 占用 NodePort 时仍视为冲突，
 需要选择空闲端口或主动退役旧 Gateway。操作流中的卸载只删除本注册带标签的
 命名空间内资源，不删除其他命名空间、共享 GatewayClass 或部署所属的 InferencePool。

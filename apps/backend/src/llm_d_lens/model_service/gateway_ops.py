@@ -3139,6 +3139,7 @@ class GatewayOpsService:
                 gateway_namespace_for(cluster_id, namespace or getattr(cluster, "gateway_namespace", None)),
                 "namespace",
             )
+            lens_namespace = _validate_dns1123_label(lens_namespace_for(cluster_id), "namespace")
             name = _validate_dns1123_subdomain(name, "name")
         except GatewayValidationError as error:
             return self._finish(operation, ok=False, message=str(error))
@@ -3198,12 +3199,17 @@ class GatewayOpsService:
                 install_commands = [(istioctl, *command[1:]) for command in install_commands]
             from llm_d_lens.cluster.operations import _rewrite_provider_namespace  # noqa: PLC0415
 
-            install_commands = [_rewrite_provider_namespace(tuple(command), namespace) for command in install_commands]
+            # Provider control planes live in the Lens namespace on both the
+            # wizard and Model Service paths; only the Gateway and IPP use the
+            # Gateway namespace.
+            install_commands = [
+                _rewrite_provider_namespace(tuple(command), lens_namespace) for command in install_commands
+            ]
             for raw_argv in install_commands:
                 base_argv = list(raw_argv)
                 helm_target = extract_helm_upgrade_target(base_argv)
                 argv, temp_values_path = self._prepare_provider_helm_argv(
-                    base_argv, cluster_static_tolerations, namespace=namespace
+                    base_argv, cluster_static_tolerations, namespace=lens_namespace
                 )
                 try:
                     if helm_target is not None:

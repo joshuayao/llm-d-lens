@@ -105,6 +105,7 @@ def _post_cleanup(client: TestClient, cluster_id: str, *, kubeconfig: str | None
 
 def test_cleanup_uses_the_stored_kubeconfig_and_retains_the_record(monkeypatch):
     cluster = _cluster(draft=True)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     runner = _CleanupRunner(existing=_target_namespaces(cluster))
     _install_stored_runner(monkeypatch, runner)
 
@@ -124,6 +125,7 @@ def test_cleanup_uses_the_stored_kubeconfig_and_retains_the_record(monkeypatch):
 
 def test_cleanup_uses_a_temporary_admin_kubeconfig_and_removes_it(monkeypatch):
     cluster = _cluster(draft=True)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     runner = _CleanupRunner(existing=_target_namespaces(cluster))
     captured: dict[str, object] = {}
 
@@ -454,6 +456,7 @@ def test_delete_api_two_phase_admin_handoff_and_marker_verification(monkeypatch)
         cluster_id=cluster.id,
     )
     ClusterDao().set_provisioning_plan(cluster.id, plan.model_dump(mode="json", by_alias=True))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: "lens-edit")
@@ -634,6 +637,7 @@ def test_delete_and_cleanup_block_stored_kubeconfig_ssrf_egress_before_dialing(m
         _kubeconfig(METADATA_SERVER),
         draft=False,
     )
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
 
@@ -664,6 +668,7 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
     from llm_d_lens.cluster.plan import normalize_plan
     from llm_d_lens.db.dao.cluster import ClusterDao
 
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, ns: ns.startswith("lens-system-"))
     monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: "lens-edit")
@@ -855,6 +860,7 @@ def test_delete_started_draft_requires_admin_cleanup_not_silent_204(monkeypatch)
     )
     ClusterDao().set_provisioning_plan(cluster.id, plan.model_dump(mode="json", by_alias=True))
     ClusterDao().set_execution_operations(cluster.id, {"gateway.namespace": "admin_done"})
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: "lens-edit")

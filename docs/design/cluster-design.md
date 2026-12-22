@@ -1398,10 +1398,22 @@ Additional rules:
   them so a fixed cluster is not stuck with an old failure.
 - The administrator script snapshots the cluster-scoped CRDs before an install
   and records only CRDs it actually created. Cluster deletion uses that record as
-  ownership proof, together with the namespace creation proof recorded in the
-  handoff marker.
+  ownership proof.
+- Namespace-creation proof is stored evidence only. Lens records
+  `createdByLens: true` when it creates a namespace and `createdByLens: false`
+  when it observes a skipped existing namespace or skips a create-if-absent
+  operation. Deletion deletes a namespace only when stored proof says Lens
+  created it; a plan `create` mode, a default Lens-generated name, or a missing
+  record is a request rather than proof. An explicit `namespaceMode: existing`
+  on the plan, raw plan, or administrator record proves the namespace is
+  operator-supplied and prevents deletion.
 - When a reused GatewayClass already exists, Lens does not install a second
   provider copy; it records the namespace/controller location and reuses it.
+- Gateway detection records `metadata.lensOwned` in both live detection and
+  the administrator script/kubectl-marker path (`true` only when the Gateway
+  carries Lens's `app.kubernetes.io/part-of=lens-inference-gateway` label,
+  `false` for an administrator-owned or unlabelled Gateway) so cleanup can
+  gate per-Gateway resources on ownership.
 
 An edit identity is expected to read its own Lens namespace and Gateway
 namespace, not the whole cluster. Detection reads Deployments, StatefulSets,
@@ -1480,7 +1492,10 @@ unmodeled limitation.
 ### Reusing a kept Lens namespace
 
 `POST /clusters/{cluster_id}/inspect-lens-namespace` is read-only and
-plan-agnostic. Given `lensNamespace` and an optional `gatewayNamespace` it
+plan-agnostic, performing no database writes: inspection does not persist
+component-detection state, namespace ownership proof, legacy authz IDs, or a
+Gateway UID; execution and finalized-registration paths record them. Given
+`lensNamespace` and an optional `gatewayNamespace` it
 returns `lensNamespace`, `gatewayNamespace`, `exists`, `gatewayExists`,
 `gateway`, `accelerators`, `monitoring`, `hfSecret`,
 `storage`/`storageCandidates`, `components`, `suggestions`, `evidenceSource`,
@@ -1515,8 +1530,13 @@ Evidence precedence is live detection, then `lens-admin-verification`, then the
 newest completed legacy `lens-admin-handoff-*` marker for the namespace. The
 legacy marker is a read-only fallback: it is never written back into the
 verification record and can never prove `createdByLens` because the edit identity
-can write it. Only `lens-admin-verification` may persist namespace-creation
-proof. A record or marker may prove only `record_component_allowed` keys
+can write it. Only `lens-admin-verification` or Lens's own execution record may
+persist positive namespace-creation proof. Live detection that finds a namespace
+already existing records `createdByLens: false`; a later plan `namespaceMode` or
+deterministic default name never upgrades that observation or a missing record
+to proof, while an explicit `existing` mode proves the namespace is not
+Lens-created. Deletion deletes a namespace only when the stored proof is
+`createdByLens: true`. A record or marker may prove only `record_component_allowed` keys
 (cluster-wide/namespace-stable installs plus `exporter:*`); per-cluster monitors,
 Gateway manifests/authz, IPP, storage, Secrets, cache Jobs and similar stay out.
 
@@ -1560,10 +1580,14 @@ needs no storage binding or administrator. `dynamic-pvc` remains rejected for
 model-cache. Lens keeps one home PV/PVC per storage volume as the identity,
 reuse, cleanup, and Model Cache Job anchor; serving Pods do not mount it.
 
-Storage source discovery reads the live home PV first, then the same-cluster
-administrator record, then the retained Lens storage record. The home PVC's
-source annotation is prefill/UI metadata only and is never authoritative for a
-mount. Every render path shares one tri-state resolver returning
+Storage source discovery reads the live home PV first, then an administrator
+record only when the record's `clusterId` matches this cluster and the live home
+PVC's `prism.ai/storage-volume-id` label matches the recorded `ownerId`, then a
+retained Lens storage record only when its identity is proven for this PVC
+(matching stored volume id, matching cluster plus PV/PVC name, or matching
+recorded namespace with the same PV/PVC name). Unrelated records are never used
+as fallback. The home PVC's source annotation is prefill/UI metadata only and is
+never authoritative for a mount. Every render path shares one tri-state resolver returning
 `verified_match`, `verified_mismatch`, or `unverifiable` with the source origin
 (`persistent-volume` or `storage-record`). A live readable PV that differs from
 the recorded source fails closed; `401` propagates as an authentication error;
@@ -1776,7 +1800,8 @@ Cluster deletion offers independent options, all unchecked by default:
 4. `deleteGatewayNamespace` (separate deletion-time option, default `false`):
    when the Gateway namespace differs from the Lens namespace, remove Lens-owned
    resources there — the shared Gateway only when Lens-managed
-   (`gateway-if-owned`, matched by the `lens.llm-d.ai/managed-by` label), authz
+   (`gateway-if-owned`, matched by the
+   `app.kubernetes.io/part-of=lens-inference-gateway` label), authz
    companion objects only when Lens installed them, and the IPP Helm release —
    and delete the Gateway namespace only when Lens created it and it is not
    protected. A reused or administrator-owned namespace is kept with
@@ -1804,10 +1829,21 @@ risky combinations: keeping
 deployments while deleting the lens namespace, the Gateway namespace, or the CRDs;
 `lens_namespace_preexisting` / `lens_namespace_protected`;
 `gateway_namespace_kept`; `gateway_namespace_preexisting` /
-`gateway_namespace_protected`; and `deployments_kept_gateway_namespace`. Pool namespaces
-are never deleted by any option. Model-service membership rows for this cluster
-are removed, and the Envoy AI Gateway per-Gateway filter Secret is deleted only
-when it is unowned. Cleanup that the stored kubeconfig cannot perform produces one
+`gateway_namespace_protected`; `deployments_kept_gateway_namespace`; and
+`provider_controller_removed` when `deleteLensNamespace` is selected while a
+separate Gateway namespace is kept and the selected operations contain a
+Lens-owned `gateway.release.*` provider-controller Helm release (Istio
+`istiod`, Envoy AI Gateway `aieg`/`eg`, or Agentgateway `agentgateway` installed
+by Lens), because deleting the Lens namespace then uninstalls that controller
+and leaves the remaining Gateway without it. A reused provider release (whose
+selected operation is not Lens-owned) or GKE, which has no Lens-namespace
+provider-controller release, does not emit this warning. Pool namespaces are never deleted by
+any option. Model-service membership rows for this cluster are removed. The
+Envoy AI Gateway per-Gateway filter-config Secret is deleted only when the
+associated shared Gateway is Lens-managed (`gateway.manifests` installed or
+stored detection metadata `lensOwned: true` from live detection or an
+administrator marker); a reused administrator-owned Gateway's filter Secret is
+never touched. Cleanup that the stored kubeconfig cannot perform produces one
 idempotent administrator script whose marker is verified before the record is
 removed. A `partial` cleanup marker covers invisible namespace-scoped operations
 when its digest matches and its completed operations include deleting their

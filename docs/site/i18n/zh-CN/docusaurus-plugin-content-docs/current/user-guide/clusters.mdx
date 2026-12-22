@@ -277,8 +277,9 @@ LeaderWorkerSet controller）只有在已安装版本与固定版本匹配时才
 无法获得可用容量时——两者都未报告，或报告的数值不是这种形式——摘要显示容量未知，并在说明
 中列出 Lens 记录的标称（nominal）capacity，绝不将其作为实测容量展示。它会记录来源是否由你提供。
 
-管理员准备的普通 llm-d 命名空间默认复用，不会再次要求安装。复用检查
-（`POST /clusters/{id}/inspect-lens-namespace`）接受可选的 `gatewayNamespace`；`exists`
+管理员准备的普通 llm-d 命名空间默认复用，不会再次要求安装。复用检查是只读的，不会写入
+任何数据库状态（不会持久化组件检测记录、命名空间归属证明、旧 authz ID 或 Gateway UID）。
+复用检查（`POST /clusters/{id}/inspect-lens-namespace`）接受可选的 `gatewayNamespace`；`exists`
 表示 Lens 命名空间是否存在，`gatewayExists` 表示 Gateway 命名空间是否存在（响应返回实际
 生效的 `gatewayNamespace`）。Gateway 候选、Gateway 组件和 authz 来自 Gateway 命名空间；
 加速器、监控、HF Secret、存储和 inotify 仍来自 Lens 命名空间。Lens 接受 controller 匹配计划
@@ -738,7 +739,10 @@ draft 可以丢弃；活动集群使用正常删除流程。
    Lens 拥有资源会被保留。保留部署同时删除 Lens 命名空间、Gateway 命名空间或 CRD 时会收到
    警告，因为这些部署会停止工作。这些警告以带数量的琥珀色警告图标显示在弹窗开头说明旁；
    聚焦或选中该图标即可查看每条消息。命名空间独立时，Lens 命名空间选项的帮助图标会说明
-   Gateway 命名空间资源由 Gateway 命名空间选项控制。
+   Gateway 命名空间资源由 Gateway 命名空间选项控制。命名空间独立且保留 Gateway 命名空间同时
+   删除 Lens 命名空间时，只有选中的清理操作包含 Lens 命名空间中由 Lens 拥有的 provider 控制面
+   Helm release（Istio、Envoy AI Gateway 或 Agentgateway）才会警告
+   `provider_controller_removed`；复用的 release 与 GKE 的托管 controller 不会触发该警告。
 3. 选项旁显示数量——每个选项的状态行，以及显示 `none selected` 或
    `N of 4 selected` 的分组标题——折叠的 **Preview** 以摘要计数（例如
    `3 to delete · 4 kept`）打开明细：选项 1 会清理的部署、Lens 与 Gateway
@@ -770,7 +774,9 @@ Lens 拥有的资源：仅当共享 Gateway 由 Lens 管理时才删除它，仅
 命名空间组和 HF/监控，并在选项 4 未选中时排除以 Gateway 命名空间为目标的 operation。
 `POST /cleanup` 会同时选择这两个组。Lens 只删除自己安装的组件；检测时已存在的组件会保留。部署池
 命名空间永远不会删除，该集群的模型服务成员记录会被移除，Envoy AI Gateway 的
-filter-config Secret 仅在无归属时删除。对于仍在注册过程中的集群，向导期间创建的
+filter-config Secret 仅在关联共享 Gateway 由 Lens 管理（由 Lens 安装或通过
+`app.kubernetes.io/part-of=lens-inference-gateway` 标签证明）且该 Secret 无归属时删除；
+复用的管理员拥有 Gateway 的 Secret 绝不被触碰。对于仍在注册过程中的集群，向导期间创建的
 存储卷会连同其 PVC 和 PV 一起删除，而 NFS 或 hostPath 上的模型文件会保留。已完成
 注册且仍存在存储卷的集群必须先删除这些卷才能删除（`409 cluster_has_storage_volumes`）。
 部署不会阻止删除：勾选**清理部署资源**时 Lens 会清理它们，否则保留运行并给出警告。

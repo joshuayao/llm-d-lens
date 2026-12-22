@@ -7869,6 +7869,7 @@ def test_full_admin_chain_upgrades_lws_without_satellite_operations_in_real_bash
     assert data["component.gateway.crds.state"] == "installed"
     assert data["component.gateway.crds.versionVerified"] == "true"
     assert data[f"storage.{pvc_name}.sourceKind"] == "local-disk"
+    assert data[f"storage.{pvc_name}.ownerId"] == "storage-c37cec8b"
     assert data[f"storage.{pvc_name}.hostPath"] == "/data/models"
 
     record = final_state["configmaps"][f"{plan.lens_namespace}/lens-admin-verification"]

@@ -9375,19 +9375,40 @@ async def test_install_inference_gateway_rewrites_provider_commands_into_the_len
     monkeypatch.setattr(
         gateway_ops_module,
         "get_cluster",
-        lambda _: SimpleNamespace(gateway_namespace="lens-gateway", gateway_authz_host=None),
+        lambda _: SimpleNamespace(
+            gateway_namespace="lens-gateway",
+            lens_namespace="lens-control-plane",
+            gateway_authz_host=None,
+        ),
     )
+    monkeypatch.setattr(gateway_ops_module, "lens_namespace_for", lambda _cid: "lens-control-plane")
     monkeypatch.setattr(gateway_ops_module, "apply_gateway_crds", AsyncMock(return_value={}))
 
     operation = await _service(calls=calls).install_inference_gateway("cluster-a", "envoy-ai-gateway")
     assert operation.status == "succeeded"
-    helm = [argv for argv, _ in calls if argv[0] == "helm" and "upgrade" in argv]
-    assert helm
-    for argv in helm:
+    provider_helm = [
+        argv
+        for argv, _ in calls
+        if argv[0] == "helm" and "upgrade" in argv and any("gateway-helm" in str(arg) for arg in argv)
+    ]
+    assert provider_helm
+    for argv in provider_helm:
         assert "envoy-gateway-system" not in argv
         assert "envoy-ai-gateway-system" not in argv
         namespace_flag = "-n" if "-n" in argv else "--namespace"
+        assert argv[argv.index(namespace_flag) + 1] == "lens-control-plane"
+    ipp_helm = [argv for argv, _ in calls if argv[0] == "helm" and "upgrade" in argv and "lens-ipp" in argv]
+    assert ipp_helm
+    for argv in ipp_helm:
+        namespace_flag = "-n" if "-n" in argv else "--namespace"
         assert argv[argv.index(namespace_flag) + 1] == "lens-gateway"
+    gateway_applies = [
+        body
+        for argv, body in calls
+        if list(argv[:4]) == ["kubectl", "apply", "-f", "-"] and body and "kind: Gateway" in body
+    ]
+    assert gateway_applies
+    assert "namespace: lens-gateway" in gateway_applies[-1]
 
 
 def test_provider_values_render_the_lens_namespace_for_eg():

@@ -1488,6 +1488,35 @@ def test_executor_create_if_absent_skips_existing_namespace(monkeypatch):
 
     assert [call["argv"][:3] for call in runner.calls] == [("kubectl", "get", "namespace")]
     assert yaml.safe_load(manifest["metadata"]["name"]) == "team-a"
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert stored["namespaces"]["team-a"]["createdByLens"] is False
+
+
+def test_executor_skips_detected_existing_namespace_and_records_reuse():
+    import asyncio
+    from dataclasses import replace
+
+    cluster = _cluster("executor-detected-existing-namespace")
+    manifest = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "team-b"}}
+    operation = _custom_operation(
+        "namespace.op",
+        apply=OperationApply(kind="manifests", manifests=(manifest,), namespace="team-b", create_if_absent=True),
+    )
+    operation = replace(operation, component_key="namespace:team-b")
+    runner = _OperationRunner(namespace_exists=True)
+
+    asyncio.run(
+        execution.execute_user_operation(
+            cluster.id,
+            operation,
+            runner=runner,
+            detections={"namespace:team-b": {"state": "skipped-existing"}},
+        )
+    )
+
+    assert runner.calls == []
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert stored["namespaces"]["team-b"]["createdByLens"] is False
 
 
 def test_executor_create_if_absent_applies_when_namespace_is_missing():

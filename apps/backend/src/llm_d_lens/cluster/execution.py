@@ -1492,6 +1492,22 @@ async def _execute_operation_apply(
         _record_namespace_ownership(cluster_id, check_namespace, created_by_lens=True)
 
 
+def _create_if_absent_namespace(operation: Any) -> str | None:
+    """The namespace a create-if-absent operation targets, if any."""
+    apply = getattr(operation, "apply", None)
+    if not getattr(apply, "create_if_absent", False):
+        return None
+    namespace = str(getattr(apply, "namespace", "") or "").strip()
+    if namespace:
+        return namespace
+    for document in getattr(apply, "manifests", ()) or ():
+        if isinstance(document, Mapping) and document.get("kind") == "Namespace":
+            name = str((document.get("metadata") or {}).get("name") or "").strip()
+            if name:
+                return name
+    return None
+
+
 def _record_namespace_ownership(cluster_id: str, namespace: str, *, created_by_lens: bool) -> None:
     """Persist whether Lens created a namespace, for deletion ownership proof."""
     try:
@@ -1860,6 +1876,10 @@ async def execute_user_operation(
         detected = detections.get(component_key) or {}
         detection_state = str(detected.get("state") or "")
         if detection_state in {"running", "skipped-existing", "installed"}:
+            if detection_state == "skipped-existing":
+                namespace = _create_if_absent_namespace(operation)
+                if namespace:
+                    _record_namespace_ownership(cluster_id, namespace, created_by_lens=False)
             return
         if detection_state in {"", "unknown"}:
             # Undeterminable components must never fall through to a blind install.

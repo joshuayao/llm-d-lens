@@ -5859,7 +5859,9 @@ def test_inspect_reads_storage_source_from_the_admin_record(monkeypatch):
     pvc_name = "prism-storage-storage-record"
     record = {
         "status": "complete",
+        "clusterId": cluster.id,
         f"storage.{pvc_name}.pvcName": pvc_name,
+        f"storage.{pvc_name}.ownerId": "storage-record",
         f"storage.{pvc_name}.sourceKind": "nfs",
         f"storage.{pvc_name}.nfsServer": "nfs.example.test",
         f"storage.{pvc_name}.nfsPath": "/exports/models",
@@ -5934,7 +5936,9 @@ def test_inspect_prefers_the_admin_record_over_a_conflicting_pvc_annotation(monk
     pvc_name = "prism-storage-storage-precedence"
     record = {
         "status": "complete",
+        "clusterId": cluster.id,
         f"storage.{pvc_name}.pvcName": pvc_name,
+        f"storage.{pvc_name}.ownerId": "storage-precedence",
         f"storage.{pvc_name}.sourceKind": "nfs",
         f"storage.{pvc_name}.nfsServer": "nfs.example.test",
         f"storage.{pvc_name}.nfsPath": "/exports/models",
@@ -5999,6 +6003,91 @@ def test_inspect_prefers_the_admin_record_over_a_conflicting_pvc_annotation(monk
     assert "spoofed" not in json.dumps(storage)
     assert body["suggestions"]["storage"]["adoptExisting"]["sourceOrigin"] == "admin-record"
     assert body["suggestions"]["storage"]["adoptExisting"]["sourceVerified"] is True
+
+
+@pytest.mark.parametrize(
+    ("cluster_id_override", "storage_owner"),
+    [
+        ("other-cluster-id", "storage-precedence"),
+        (None, "storage-someone-else"),
+    ],
+)
+def test_inspect_rejects_admin_storage_source_without_matching_identity(
+    monkeypatch,
+    cluster_id_override,
+    storage_owner,
+):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    namespace = "lens-system-record-identity"
+    cluster = _cluster("inspect-record-identity")
+    pvc_name = "prism-storage-storage-precedence"
+    record = {
+        "status": "complete",
+        "clusterId": cluster_id_override or cluster.id,
+        f"storage.{pvc_name}.pvcName": pvc_name,
+        f"storage.{pvc_name}.ownerId": storage_owner,
+        f"storage.{pvc_name}.sourceKind": "nfs",
+        f"storage.{pvc_name}.nfsServer": "nfs.example.test",
+        f"storage.{pvc_name}.nfsPath": "/exports/models",
+    }
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+            if argv[:3] == ["kubectl", "get", "persistentvolumeclaims"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": pvc_name,
+                                        "labels": {"prism.ai/storage-volume-id": "storage-precedence"},
+                                        "annotations": {
+                                            "prism.ai/storage-source-kind": "local-disk",
+                                            "prism.ai/storage-source-host-path": "/fallback",
+                                        },
+                                    },
+                                    "spec": {"volumeName": "prism-storage-storage-precedence"},
+                                    "status": {"capacity": {"storage": "50Gi"}},
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:4] == ["kubectl", "get", "configmap", "lens-admin-verification"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"data": record}), "")
+            if argv[:3] == ["kubectl", "get", "pv"]:
+                return CommandResult(tuple(argv), 1, "", "Forbidden")
+            if argv[:3] == ["kubectl", "get", "secrets"]:
+                return CommandResult(tuple(argv), 1, "", "Forbidden")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return ({}, record)
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: Runner())
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    storage = response.json()["storage"]
+    assert storage["source"] == "pvc-annotation"
+    assert storage["sourceVerified"] is False
+    assert storage["kind"] == "local-disk"
+    assert "nfs.example.test" not in json.dumps(storage)
 
 
 def test_inspect_hf_secret_uses_the_recorded_cluster_name_when_listing_is_forbidden(monkeypatch):

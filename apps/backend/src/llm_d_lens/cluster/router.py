@@ -4154,6 +4154,7 @@ async def _inspect_storage(
         if not pvc_name:
             continue
         pv_name = str(spec.get("volumeName") or "") or None
+        owner_id = str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "").strip() or None
         capacity = ((item.get("status") or {}).get("capacity") or {}).get("storage") or (
             (spec.get("resources") or {}).get("requests") or {}
         ).get("storage")
@@ -4180,19 +4181,43 @@ async def _inspect_storage(
         if not kind and admin_sources:
             recorded = admin_sources.get(pvc_name)
             if isinstance(recorded, Mapping):
-                kind = str(recorded.get("kind") or "") or None
-                host_path = str(recorded.get("hostPath") or "") or None
-                nfs_server = str(recorded.get("nfsServer") or "") or None
-                nfs_path = str(recorded.get("nfsPath") or "") or None
-                if kind:
-                    source = "admin-record"
-        matching_records = [
-            stored for stored in retained_records if stored.pv_name == pv_name or stored.pvc_name == pvc_name
-        ]
-        matched_record = next(
-            (stored for stored in matching_records if cluster_id is None or stored.cluster_id == cluster_id),
-            matching_records[0] if matching_records else None,
-        )
+                recorded_owner = str(recorded.get("ownerId") or "").strip()
+                if owner_id and recorded_owner == owner_id:
+                    kind = str(recorded.get("kind") or "") or None
+                    host_path = str(recorded.get("hostPath") or "") or None
+                    nfs_server = str(recorded.get("nfsServer") or "") or None
+                    nfs_path = str(recorded.get("nfsPath") or "") or None
+                    if kind:
+                        source = "admin-record"
+        # A retained record may name the source only when its identity is
+        # proven for this live PVC: the record is the labelled volume, it
+        # belongs to this cluster with the same claim name, or its recorded
+        # namespace is the inspected namespace.
+        matched_index: int | None = None
+        matched_rank = 3
+        for index, stored in enumerate(retained_records):
+            name_matches = bool(
+                (pv_name and stored.pv_name == pv_name) or (pvc_name and stored.pvc_name == pvc_name)
+            )
+            if owner_id and stored.id == owner_id:
+                rank = 0
+            elif name_matches and cluster_id is not None and stored.cluster_id == cluster_id:
+                rank = 1
+            elif name_matches:
+                stored_namespace = ""
+                for stored_spec in (stored.dynamic_pvc, stored.local_disk, stored.nfs):
+                    stored_namespace = str(getattr(stored_spec, "namespace", None) or "").strip()
+                    if stored_namespace:
+                        break
+                if not stored_namespace or stored_namespace != namespace:
+                    continue
+                rank = 2
+            else:
+                continue
+            if rank < matched_rank:
+                matched_rank = rank
+                matched_index = index
+        matched_record = retained_records[matched_index] if matched_index is not None else None
         if not kind and matched_record is not None:
             # A retained Lens storage record may still hold the source.
             if matched_record.local_disk is not None and matched_record.local_disk.host_path:
@@ -4212,7 +4237,6 @@ async def _inspect_storage(
             if annotated is not None:
                 kind, host_path, nfs_server, nfs_path = annotated
                 source = "pvc-annotation"
-        owner_id = str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "") or None
         storage_name = (matched_record.name if matched_record is not None else None) or pvc_name
         phase = str((item.get("status") or {}).get("phase") or "") or None
         access_mode = (access_modes or [None])[0]
@@ -4629,19 +4653,6 @@ async def inspect_lens_namespace(
             )
             gateway_exists = isinstance(gateway_listing, Mapping)
     gateway = await _inspect_gateway(runner, gateway_namespace) if gateway_exists else None
-    if gateway is not None and gateway.get("uid"):
-        if cluster.draft:
-            # Drafts are disposable scratch state; execution records the UID
-            # once the record is real, so a cancelled wizard never blocks
-            # another record from owning the same live Gateway.
-            pass
-        else:
-            try:
-                registry.record_gateway_uid(cluster.id, str(gateway["uid"]))
-            except ClusterOverviewError as error:
-                # Inspection is read-only guidance; a UID owned by another
-                # record must not make the wizard fail.
-                warnings.append(f"The Gateway UID could not be recorded: {error.message}")
     if gateway is not None and not gateway.get("provider"):
         warnings.append("The shared Gateway provider could not be determined; pick it manually.")
     gateway_candidates = list((gateway or {}).get("candidates") or [])
@@ -4664,8 +4675,11 @@ async def inspect_lens_namespace(
         handoff_namespaces=(kubeconfig_namespace, namespace),
     )
     admin_record = evidence_source == component_detection.ADMIN_VERIFICATION_SOURCE
+    record_cluster_id = str((evidence or {}).get("clusterId") or "").strip()
     admin_storage_sources = (
-        component_detection.read_storage_sources(evidence or {}) if admin_record and evidence else None
+        component_detection.read_storage_sources(evidence or {})
+        if admin_record and evidence and record_cluster_id == cluster.id
+        else None
     )
     storage_candidates = (
         await _inspect_storage(runner, namespace, admin_sources=admin_storage_sources, cluster_id=cluster.id)
@@ -4776,6 +4790,7 @@ async def inspect_lens_namespace(
         plan,
         cluster_id=cluster.id,
         persist_record=False,
+        persist_state=False,
         handoff_namespaces=(kubeconfig_namespace, namespace),
     )
     # Only suggest reusing an existing monitoring stack when live detection or

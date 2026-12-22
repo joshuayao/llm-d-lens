@@ -637,7 +637,7 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 
 ### 检查可复用的 Lens 命名空间
 
-只读、与计划无关地检查已有 Lens 命名空间内容，供向导预填复用默认值。绝不返回 Secret 值，只返回名称和命名空间。
+只读、与计划无关地检查已有 Lens 命名空间内容，供向导预填复用默认值。绝不返回 Secret 值，只返回名称和命名空间。检查不会写入数据库：不会持久化组件检测状态、命名空间归属证明、旧 authz ID 或 Gateway UID。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -1352,8 +1352,11 @@ planned/adopted 的 model-cache
     时的 Gateway 命名空间，以及 Gateway 命名空间 RBAC 的保留决策），`crdsNotDeleted` 列出
     Lens 不会删除的已知 CRD 候选及原因，`warnings` 覆盖风险组合，包括
     `lens_namespace_preexisting`、`lens_namespace_protected`、`gateway_namespace_kept`、
-    `gateway_namespace_preexisting`、`gateway_namespace_protected` 和
-    `deployments_kept_gateway_namespace`。两个命名空间相等时，`deleteGatewayNamespace`
+    `gateway_namespace_preexisting`、`gateway_namespace_protected`、`provider_controller_removed`
+    和 `deployments_kept_gateway_namespace`。只有在选中 `deleteLensNamespace`、保留独立 Gateway
+    命名空间，且选中的操作包含安装在 Lens 命名空间中的 Lens 拥有的 `gateway.release.*` provider
+    控制面 release 时才返回 `provider_controller_removed`；复用的 release 与 GKE 的托管 controller
+    不会触发它。两个命名空间相等时，`deleteGatewayNamespace`
     是空操作，`options.deleteGatewayNamespace` 强制为 `false`。部署池命名空间永远不会被删除。
   </TabItem>
   <TabItem value="python-api" label="Python API">
@@ -1377,7 +1380,7 @@ planned/adopted 的 model-cache
 
 删除采用两阶段清理流程，使仅拥有命名空间级 `edit` kubeconfig 的用户在遇到需要编排平台管理员权限的集群级或跨命名空间清理时不会被阻塞：
 
-- **相互独立的选项（默认均为 `false`）**：`cleanDeployments` 清理池命名空间中的部署资源并保留命名空间、其 RBAC 和标记；`deleteLensNamespace` 删除 Lens 命名空间及其中所有组件，但若 Lens 未创建该命名空间，则只移除 Lens 拥有的资源并保留命名空间，同时给出 `lens_namespace_preexisting` 警告；`deleteGatewayNamespace` 清理独立 Gateway 命名空间中 Lens 拥有的资源，并仅当该命名空间由 Lens 创建时才删除它（Gateway 命名空间与 Lens 命名空间相等时为空操作并强制为 `false`）；`deleteCrds` 仅删除 Lens 能够证明由自己创建的集群级 CRD。检测时已存在的 CRD 和被跳过的组件永远不会删除。任何选项都不会删除部署池命名空间（`lens-deploy-*`）。受保护命名空间（`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、kubeconfig/handoff 命名空间以及 `existing-secret:*` Secret 永远不会被删除。该集群的模型服务成员记录会被移除，Envoy AI Gateway 的 per-Gateway filter-config Secret 仅在无归属时删除。对于草稿集群，仍挂在其上的存储卷也会连同其 `PersistentVolumeClaim` 和 `PersistentVolume` 对象一起删除（底层 NFS 或主机路径文件因 `Retain` 回收策略而保留）。
+- **相互独立的选项（默认均为 `false`）**：`cleanDeployments` 清理池命名空间中的部署资源并保留命名空间、其 RBAC 和标记；`deleteLensNamespace` 删除 Lens 命名空间及其中所有组件，但若 Lens 未创建该命名空间，则只移除 Lens 拥有的资源并保留命名空间，同时给出 `lens_namespace_preexisting` 警告；`deleteGatewayNamespace` 清理独立 Gateway 命名空间中 Lens 拥有的资源，并仅当该命名空间由 Lens 创建时才删除它（Gateway 命名空间与 Lens 命名空间相等时为空操作并强制为 `false`）；`deleteCrds` 仅删除 Lens 能够证明由自己创建的集群级 CRD。检测时已存在的 CRD 和被跳过的组件永远不会删除。任何选项都不会删除部署池命名空间（`lens-deploy-*`）。受保护命名空间（`default`、`kube-system`、`kube-public`、`kube-node-lease`、`istio-system`、`envoy-gateway-system`、`envoy-ai-gateway-system`、`agentgateway-system`）、kubeconfig/handoff 命名空间以及 `existing-secret:*` Secret 永远不会被删除。该集群的模型服务成员记录会被移除，Envoy AI Gateway 的 per-Gateway filter-config Secret 仅在关联共享 Gateway 由 Lens 管理（由 Lens 安装或通过 `app.kubernetes.io/part-of=lens-inference-gateway` 标签证明）且该 Secret 无归属时删除；复用的管理员拥有 Gateway 的 Secret 绝不被触碰。对于草稿集群，仍挂在其上的存储卷也会连同其 `PersistentVolumeClaim` 和 `PersistentVolume` 对象一起删除（底层 NFS 或主机路径文件因 `Retain` 回收策略而保留）。
 - **阶段 B（编排平台管理员交接）**：如果任何必需的清理操作因 `403`/RBAC 权限不足而失败，Lens 会在 `marker.namespace` 中检查完成标记 `ConfigMap`（`lens-admin-cleanup-<cluster_id>`），验证其 `clusterId`、`status: "completed"`、`cleanupDigest` 及所有未验证操作。若尚未完成，Lens 返回 `409 cluster_admin_cleanup_required`（RFC-7807），并在响应中包含幂等清理脚本 `script`、`cleanupDigest`、`operations`、`completedOperations`、`marker`、`canVerifyMarker` 和 `confirmRequired`，供编排平台管理员执行脚本后重试删除。`partial` marker 在 digest 匹配且已完成 operation 包含命名空间删除时，证明命名空间级清理；该命名空间中的所有命名空间级对象都视为已移除，即使已无法探测。
 - **离线/不可达回退**：如果删除时集群不可达，Lens 返回 `502 cluster_gateway_cleanup_failed`，并在错误载荷中附带幂等 `script` 和 `cleanupDigest`。传入 `confirmAdminCleanup=true` 可确认已完成手动清理并移除 Lens 注册记录。
 
@@ -1385,7 +1388,7 @@ planned/adopted 的 model-cache
 
 删除 Lens 命名空间时，Lens 会先卸载自己安装在该命名空间中的 Helm release。release 带有 `lens.llm-d.ai/managed-by=lens`；复用的 release 只有在 Helm release Secret 仍带该归属标签（能证明由 Lens 安装）时才会卸载。仅 CRD 的 chart 不会在此步骤卸载——CRD 由 `deleteCrds` 和持久化创建证明控制。命名空间级 `lens-namespace-operator` 与 `lens-storage-operator` 随 Lens 命名空间删除。`lens-gateway-operator-<cluster8>` 随 Gateway 命名空间保留：`deleteGatewayNamespace` 删除该命名空间时一并移除它，保留 Gateway 命名空间时 Role 留下供复用。Lens 还会删除按集群 RBAC 与集群级残留（`lens-monitoring-operator-<sha256(lens namespace)[:8]>`、`lens-marker-reader-<cluster8>`、`lens-cleanup-marker-reader-<cluster8>`、`llm-d-prism-metrics-reader-<cluster8>` 绑定——共享 ClusterRole 保留——以及 `lens-<provider>-exporter-monitor`/`-<sha8>`），RBAC 最后删除。仅删除记录的路径会尽力执行并列出遗留项。移交与清理 marker ConfigMap 会在每条删除路径上尽力删除；预览会报告可能遗留的项。
 
-命名空间不同时，`deleteGatewayNamespace` 默认为 `false`，因此 Gateway 命名空间及其中的 Lens 拥有资源会被保留（`gateway_namespace_kept`）。选中它会移除 Gateway 命名空间中 Lens 拥有的资源：仅当共享 Gateway 由 Lens 管理（`gateway-if-owned`，通过 `lens.llm-d.ai/managed-by` 标签匹配）时才删除它，仅当 authz 配套对象由 Lens 安装时才删除它们，并删除 IPP Helm release。该命名空间本身仅在由 Lens 创建且不受保护时才删除；已存在或复用的命名空间会保留并给出 `gateway_namespace_preexisting`，受保护命名空间会保留并给出 `gateway_namespace_protected`。`deleteLensNamespace` 控制 Lens 命名空间组（包括 HF/监控），并在 `deleteGatewayNamespace` 为 false 时排除以 Gateway 命名空间为目标的 operation。保留部署同时选中 `deleteGatewayNamespace` 时会给出 `deployments_kept_gateway_namespace`，警告这些部署的路由和 IPP 会停止。
+命名空间不同时，`deleteGatewayNamespace` 默认为 `false`，因此 Gateway 命名空间及其中的 Lens 拥有资源会被保留（`gateway_namespace_kept`）。选中它会移除 Gateway 命名空间中 Lens 拥有的资源：仅当共享 Gateway 由 Lens 管理（`gateway-if-owned`，通过 `app.kubernetes.io/part-of=lens-inference-gateway` 标签匹配）时才删除它，仅当 authz 配套对象由 Lens 安装时才删除它们，并删除 IPP Helm release。该命名空间本身仅在由 Lens 创建且不受保护时才删除；已存在或复用的命名空间会保留并给出 `gateway_namespace_preexisting`，受保护命名空间会保留并给出 `gateway_namespace_protected`。`deleteLensNamespace` 控制 Lens 命名空间组（包括 HF/监控），并在 `deleteGatewayNamespace` 为 false 时排除以 Gateway 命名空间为目标的 operation。保留部署同时选中 `deleteGatewayNamespace` 时会给出 `deployments_kept_gateway_namespace`，警告这些部署的路由和 IPP 会停止。选中 `deleteLensNamespace` 且保留独立 Gateway 命名空间时，只有选中的操作包含 Lens 命名空间中的 Lens 拥有的 `gateway.release.*` provider 控制面 release（Istio、Envoy AI Gateway 或 Agentgateway）才会返回 `provider_controller_removed`；复用的 release 和 GKE 不会触发它。
 
 如果可以直接提供临时编排平台管理员 kubeconfig，仍可使用 `POST /api/cluster/clusters/{cluster_id}/cleanup` 作为替代方案；它会同时选择 Lens 命名空间组与 Gateway 命名空间组。
 
