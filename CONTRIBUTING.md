@@ -57,6 +57,16 @@ into main; main/PR checks require `main`. Tag checks require the exact tag name.
 This workflow validates tags but does not create releases or enforce tag protection.
 Older tags without the online entry point are not retroactively supported.
 
+Pushing the release tag also triggers the **Deploy docs to GitHub Pages**
+workflow (`.github/workflows/docs-deploy.yaml`), which builds the site from
+`main` with full Git history and tags and regenerates immutable release
+documentation snapshots from the local `vX.Y.Z` tags. The new release version
+is compiled and published in that run; no snapshot PR or committed snapshot is
+created. Normal pushes to `main` only update the current docs (and regenerate
+existing release snapshots from the fetched tags). To rebuild or backfill
+release versions for existing tags, run the workflow manually with
+`workflow_dispatch`; see `docs/site/README.md`.
+
 The only public installation entry is
 `scripts/LensInstaller-Ubuntu-x86_64-online.sh`. The same script contains the
 download stage, installation engine and Shell release-version commands.

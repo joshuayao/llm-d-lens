@@ -60,6 +60,8 @@ bash scripts/LensInstaller-Ubuntu-x86_64-online.sh release check vX.Y.Z
 
 将 `vX.Y.Z` 替换为实际的 tag。提交已打标脚本并打上该 tag，待该 tag 上的 **Installer checks** 通过后再公布原始下载 URL。保持发布 tag 不可变。不要将已打标的版本合回 `main`；`main` 与 PR 检查要求版本为 `main`，而 tag 检查要求与 tag 名称完全一致。该工作流仅校验 tag，不会创建 GitHub Release 或强制执行 tag 保护。不支持为没有在线安装入口的旧 tag 追溯打标。
 
+推送发布 tag 还会触发 **Deploy docs to GitHub Pages** 工作流（`.github/workflows/docs-deploy.yaml`），它会基于完整的 Git 历史与 tag 从 `main` 构建站点，并根据本地 `vX.Y.Z` tag 重新生成不可变的发布版本文档快照。新的发布版本会在该次运行中编译并发布，不会创建快照 PR 或提交快照产物。`main` 的常规推送只更新当前文档（并根据已获取的 tag 重新生成现有发布版本的快照）。如需为已有 tag 重建或补充发布版本，可通过 `workflow_dispatch` 手动运行该工作流；参见 `docs/site/README.md`。
+
 唯一的公开安装入口是 `scripts/LensInstaller-Ubuntu-x86_64-online.sh`。同一脚本内包含下载阶段、安装引擎和 Shell 发布版本命令。下载源码归档后，它会以内部源码安装模式调用归档中的副本，而不会递归下载。CI 会在 Ubuntu 22.04 及其系统 Python 3.10 环境下检查 Shell 语法/lint、版本一致性、独立帮助信息、私有 Python 环境准备以及宿主机 OS 层命令行（`check`、`info`、`packages missing`），同时使用 `bash -n` 和 `shellcheck` 检查生成的 `lensctl.sh`，并在宿主机 OS 层源码变更时触发运行。
 
 ## 仓库语言
