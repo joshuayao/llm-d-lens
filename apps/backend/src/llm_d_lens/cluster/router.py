@@ -4196,9 +4196,7 @@ async def _inspect_storage(
         matched_index: int | None = None
         matched_rank = 3
         for index, stored in enumerate(retained_records):
-            name_matches = bool(
-                (pv_name and stored.pv_name == pv_name) or (pvc_name and stored.pvc_name == pvc_name)
-            )
+            name_matches = bool((pv_name and stored.pv_name == pv_name) or (pvc_name and stored.pvc_name == pvc_name))
             if owner_id and stored.id == owner_id:
                 rank = 0
             elif name_matches and cluster_id is not None and stored.cluster_id == cluster_id:

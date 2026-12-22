@@ -7112,7 +7112,7 @@ def _render_detection_function(spec: DetectionSpec, *, cluster_id: str | None = 
                 '-o jsonpath=\'{.status.conditions[?(@.type=="Programmed")].status}\' 2>/dev/null || true)"',
                 '  part_of="$(kubectl get gateway "$gateway_name" -n "$ns" '
                 f"-o jsonpath='{{.metadata.labels.{jsonpath_label}}}' 2>/dev/null || true)\"",
-                f'  if [[ "$part_of" == {managed_value} ]]; then lens_owned=\'true\'; fi',
+                f"  if [[ \"$part_of\" == {managed_value} ]]; then lens_owned='true'; fi",
                 '  LENS_DETECT_META="lensOwned=${lens_owned};"',
                 '  if [[ ( -z "$expected_class" || "$class_name" == "$expected_class" ) '
                 '&& "$accepted" == "True" && "$programmed" == "True" ]]; then',

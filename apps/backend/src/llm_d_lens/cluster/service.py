@@ -5671,9 +5671,7 @@ def _build_cleanup_inventory(cluster: registry.Cluster) -> _CleanupInventory:
         # configuration must never be touched, even if Lens installed IPP or
         # provider releases around it.
         gateway_entry = locations.get("gateway.manifests") or {}
-        gateway_metadata = (
-            gateway_entry.get("metadata") if isinstance(gateway_entry.get("metadata"), Mapping) else {}
-        )
+        gateway_metadata = gateway_entry.get("metadata") if isinstance(gateway_entry.get("metadata"), Mapping) else {}
         gateway_lens_owned = (
             _cleanup_component_state(locations, "gateway.manifests") == COMPONENT_STATE_INSTALLED
             or gateway_metadata.get("lensOwned") is True

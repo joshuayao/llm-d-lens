@@ -2531,9 +2531,7 @@ async def test_detection_with_persist_state_disabled_writes_no_state(monkeypatch
     )
 
     monkeypatch.setattr(detection, "detect_component", fake_component)
-    results = await detection.detect_components(
-        None, plan, cluster_id="abc12345", persist_state=False
-    )
+    results = await detection.detect_components(None, plan, cluster_id="abc12345", persist_state=False)
     assert results["gateway.authz"] is authz
 
     async def fake_detect(_runner, _plan, **_kwargs):
