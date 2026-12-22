@@ -218,7 +218,7 @@ optional `owner_group_id` (team ownership, §7.4/§7.14).
 | Existing risk vocabulary | MCP already has `read` / `write` / `approve` risk tiers | `server/mcp/specialTools.ts:36`, `server/mcp/tools.ts:20-24` |
 | Session concept | Only “cluster sessions” (kubeconfig), no owner | `llm_d_lens/cluster/sessions.py:22-27`, `server/clusterSession.ts:15-32` |
 | Configuration pattern | frozen dataclass + `from_environment()` | `llm_d_lens/db/settings.py:56-101`, `llm_d_lens/cluster/settings.py:12-30` |
-| Tests | `node:test` + `pytest`, DB uses in-memory SQLite | `Makefile:24-43`, `conftest.py:20-64` |
+| Tests | `node:test` + `pytest`, DB uses file-backed SQLite (WAL) | `Makefile:24-43`, `conftest.py:20-64` |
 
 Conclusion: this is a **greenfield capability**, but it must be embedded into the repository's existing DTO/DAO/router/test/reuse
 conventions.
@@ -1682,7 +1682,7 @@ Migration `a6c8e1f3b502` extends `a7c9e1f3b5d8`, the single Alembic head.
 
 | Layer | Tooling | Coverage |
 | --- | --- | --- |
-| Python unit | `pytest` (in-memory SQLite) | `security` (hashing/encryption/signatures/key-rotation fallback), `policy` (matching/wildcards/roles), `scope` (reachable clusters, owner, resource sharing requiring cluster reachability, create-target validation, no cross-cluster), `permissions` (catalog integrity), `principal_version` (changes invalidate immediately), `ldap` (mock `ldap3`) |
+| Python unit | `pytest` (file-backed SQLite, WAL) | `security` (hashing/encryption/signatures/key-rotation fallback), `policy` (matching/wildcards/roles), `scope` (reachable clusters, owner, resource sharing requiring cluster reachability, create-target validation, no cross-cluster), `permissions` (catalog integrity), `principal_version` (changes invalidate immediately), `ldap` (mock `ldap3`) |
 | Python API | `TestClient` | login/logout/session/password change/401/403/forced password change/route-registry self-check; **cross-scope isolation for lists** (A cannot see B's clusters/deployments); **authorization failure = 403, nonexistence = 404**; **TTL**: rejection after idle/absolute thresholds, immediate rejection after revocation, sliding-write throttling effective; **anti-lockout**: deleting/disabling the last admin → 409; **bootstrap race**; CSRF missing/mismatch → 403 |
 | Python DAO | `pytest` | CRUD and concurrency for user/group/role/binding/session/audit DAOs; `list(cluster_ids=…)` filtering; **session sweeps delete only expired / over-retention rows, in batches, with threshold-boundary coverage**; batched audit-retention cleanup |
 | Node | `node:test` | `auth.ts` route→permission matching, allowlist, signature injection, **stripping forged internal headers**, Cookie/Set-Cookie pass-through, internal loopback tokens (reference `server/backend-api-proxy.test.ts:40-58`); **streaming requests with Cookie** |
@@ -1690,7 +1690,7 @@ Migration `a6c8e1f3b502` extends `a7c9e1f3b5d8`, the single Alembic head.
 | Regression | `make test-js`, `make test-python`, `npm run type-check`, `npm run build` | Existing callers are not affected |
 
 - Tests **must not hit real LDAP/Postgres**: use a fake server or monkeypatch
-  `llm_d_lens.auth.ldap` for LDAP; use the in-memory engine from root `conftest.py` for the DB.
+  `llm_d_lens.auth.ldap` for LDAP; use the file-backed SQLite (WAL) engine from root `conftest.py` for the DB.
 - New models must be registered in `conftest.py:27-44`, otherwise `create_all` will not create the tables.
 
 ---

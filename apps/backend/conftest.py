@@ -1,24 +1,26 @@
 """Root pytest configuration.
 
-Gives every test its own isolated, empty database: an in-memory SQLite
-engine, freshly created and torn down per test via ``StaticPool`` (so the
-single in-memory connection survives across the pooled checkouts a test
-makes) with all tables in ``llm_d_lens.db.base.Base.metadata`` created
-before the test runs. This replaces the old per-test isolation pattern of
-monkeypatching ``cluster_settings`` to a fresh ``tmp_path`` (see
-``llm_d_lens/cluster/registry.py``'s move from file-based storage to the
-SQLAlchemy data access layer -- docs/design/database-design.md#data-access-architecture).
+Gives every test its own isolated, empty database: a file-backed SQLite
+engine (WAL journal, real connection pool) freshly created and torn down per
+test with all tables in ``llm_d_lens.db.base.Base.metadata`` created before
+the test runs. A shared single connection lets one Session's ``ROLLBACK``
+discard another Session's flushed-but-uncommitted ``INSERT``, which breaks
+tests whose ``TestClient`` lifespan starts background Sessions concurrently;
+each test therefore gets a private file-backed database instead of one
+in-memory connection.
 """
 
 from __future__ import annotations
 
+import shutil
+
 import pytest
 from sqlalchemy import create_engine, event
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import QueuePool
 
 
 @pytest.fixture(autouse=True)
-def _isolated_test_database():
+def _isolated_test_database(tmp_path_factory):
     # Imported lazily so modules that register ORM models (e.g.
     # llm_d_lens.db.models.cluster) are only loaded once pytest actually
     # starts running tests.
@@ -32,16 +34,21 @@ def _isolated_test_database():
     from llm_d_lens.db import engine as db_engine
     from llm_d_lens.db.base import Base
 
+    db_dir = tmp_path_factory.mktemp("lens-test-db")
+    db_path = db_dir / "lens-test.sqlite3"
     test_engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        poolclass=QueuePool,
         isolation_level="SERIALIZABLE",
     )
 
     @event.listens_for(test_engine, "connect")
     def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
         cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
@@ -51,4 +58,5 @@ def _isolated_test_database():
         yield
     finally:
         test_engine.dispose()
+        shutil.rmtree(db_dir, ignore_errors=True)
         reset_settings_override()

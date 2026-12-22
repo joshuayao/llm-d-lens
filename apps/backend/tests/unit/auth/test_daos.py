@@ -412,6 +412,32 @@ def test_read_only_scope_reuses_same_thread_session_isolates_threads_and_keeps_w
     assert UserDao().get(created.id) is not None
 
 
+def test_closing_a_reader_session_does_not_roll_back_another_sessions_write():
+    # Pins that each Session gets its own connection: a second Session opened
+    # while a writer transaction is uncommitted must not see the uncommitted
+    # row and closing it must not roll the writer's INSERT back. The TestClient
+    # lifespan background tasks open such concurrent Sessions; a shared
+    # StaticPool connection let one Session's ROLLBACK discard another
+    # Session's flushed-but-uncommitted write.
+    from sqlalchemy import select
+
+    from llm_d_lens.db.engine import get_session_factory
+    from llm_d_lens.db.models.role import RoleRow
+
+    factory = get_session_factory()
+    role_id = "concurrent-session-role"
+    with factory() as writer:
+        transaction = writer.begin()
+        writer.add(RoleRow(id=role_id, name="Concurrent Session Role"))
+        writer.flush()
+        # The writer's INSERT is uncommitted on its connection.
+        with factory() as reader:
+            assert reader.scalar(select(RoleRow.id).where(RoleRow.id == role_id)) is None
+        transaction.commit()
+    with factory() as check:
+        assert check.scalar(select(RoleRow.id).where(RoleRow.id == role_id)) == role_id
+
+
 def test_batch_daos_and_indexed_model_service_group_lookup():
     groups = GroupDao()
     g1 = groups.create(GroupRecord(name="batch-g1"))
