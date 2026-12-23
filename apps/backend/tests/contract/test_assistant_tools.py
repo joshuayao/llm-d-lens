@@ -85,6 +85,18 @@ def test_full_backend_catalog_has_unique_names_and_special_risk_tiers():
     assert indexed["probe_model_gateway"]["riskTier"] == "read"
 
 
+@pytest.mark.parametrize("suffix", ["refine", "refine/stream"])
+def test_agentic_refinement_is_not_registered(suffix):
+    from llm_d_lens.api.main import app
+    from llm_d_lens.assistant_tools.catalog import definitions
+    from llm_d_lens.auth.routes import resolve_route_permission
+
+    route = "/api/agentic-deployments/{run_id}/" + suffix
+    assert route not in app.openapi()["paths"]
+    assert f"POST {route}" not in definitions()["intentionalSkips"]
+    assert resolve_route_permission("POST", "/api/agentic-deployments/run-1/" + suffix) == (False, None)
+
+
 @pytest.mark.asyncio
 async def test_wait_returns_pending_without_sleeping():
     from unittest.mock import AsyncMock

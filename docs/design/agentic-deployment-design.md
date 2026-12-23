@@ -161,8 +161,10 @@ always provides a stable scoring fallback.
 candidate space. When configured and available, it receives every candidate passing provider/topology
 and live-resource hard constraints, with at most five raw historical benchmark samples per candidate.
 It must return the top three candidates (or all if fewer than three) with scores. The server validates
-candidate bounds, uniqueness, score completeness, and highest-score consistency. The external layer
-receives no `PerformanceScoreInput`, aggregate confidence, $N_{eff}$, benchmark SLO conclusions,
+candidate bounds, uniqueness, score completeness, and that the winner belongs to the scored shortlist
+and has the highest score. The server puts the winner first and orders alternatives by descending score,
+regardless of the returned ID order. The external layer receives no `PerformanceScoreInput`,
+aggregate confidence, $N_{eff}$, benchmark SLO conclusions,
 or deterministic ranking. On failure, use the deterministic result directly.
 
 Live cluster capacity is always the highest-priority hard constraint. External AI may propose
@@ -292,8 +294,14 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   source-bound CPU cache on aggregated or P/D serving topologies. Source guides are
   implementation inputs, not mutually exclusive optimization bundles. Routing
   composition preserves P/D profiles and pins its donor plugins in the deployment bundle.
-  Manual preserves each capability family, maximizes supported coverage and uses
-  the optional objective for ties; `balanced` defaults to smaller resource use.
+  Structured Manual and Agentic requests default to joint search. Use non-joint
+  search when both CPU KV offload and prefix routing are disabled. The search
+  ranking is the default; ties favor more compatible optimizations, then fewer
+  accelerators. Agentic requires the corresponding MCP search tool and can
+  change the ranking for an explicit operator preference without breaking hard
+  constraints. If search produces no usable ranking, consider validated
+  historical configurations. Only Manual can offer a minimum aggregated draft
+  when no recommendation is supported, and the draft is labelled as such.
   Agentic selectively recommends among compatible combinations. Cache capacity is
   initially at most 8 GiB per serving replica and 25% of observed free host memory in total;
   source compatibility remains pending until rendering. No uncomposed performance
@@ -558,8 +566,9 @@ consistency, but does not rewrite valid scores or ordering returned by the exter
 
 - When `AGENTIC_OPENAI_BASE_URL`/`AGENTIC_OPENAI_MODEL` is not configured, the system directly uses
   `DeterministicPlanner`.
-- On HTTP failure, timeout, invalid schema, incomplete scores, or illegal selections, it records
-  `planner_fallback_reason` and falls back to deterministic ranking again.
+- During recalculation, an HTTP failure, timeout, invalid schema, incomplete scores, or illegal
+  selection records `planner_fallback_reason` and retains the deterministic result already computed
+  for that request.
 
 **Planned implementation**
 

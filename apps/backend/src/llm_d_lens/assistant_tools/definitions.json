@@ -1840,7 +1840,6 @@
     "PATCH /api/v1/roles/{role_id}",
     "PATCH /api/v1/users/{user_id}",
     "POST /api/agentic-deployments/stream",
-    "POST /api/agentic-deployments/{run_id}/refine/stream",
     "POST /api/cluster-overview/sessions/{session_id}/disconnect",
     "POST /api/cluster/clusters/{cluster_id}/admin-handoff/verify",
     "POST /api/cluster/clusters/{cluster_id}/cleanup",

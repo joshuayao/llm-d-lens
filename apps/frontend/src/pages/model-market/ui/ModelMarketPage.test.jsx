@@ -434,7 +434,7 @@ test('both deployment modes identify the model and cluster without redundant num
     for (const Workspace of [ManualDeploymentWorkspace, AgenticDeploymentWorkspace]) {
         const html = renderToStaticMarkup(authenticated(createElement(Workspace, { draft: { model: 'fixture/model', modelTitle: 'Fixture Model', clusterName: 'Research cluster', deploymentName: 'long-generated-name' }, embedded: true })));
         assert.match(html, /<h2[^>]*>Fixture Model<\/h2>/);
-        assert.match(html, /(?:Manual|Agentic)(?:<!-- -->)? plan/);
+        assert.match(html, /Deployment plan/);
         assert.equal((html.match(/Fixture Model/g) || []).length, 1);
         assert.match(html, /Research cluster/);
         assert.doesNotMatch(html, /Deployment target details|Planning mode<\/dt>/);
@@ -456,14 +456,23 @@ test('workload inputs are optional hints, not assumed traffic or compatibility g
         assert.match(html, /QPS requires AIC prediction support/);
         assert.doesNotMatch(html, /P95 E2E|P95 input tokens|not both/);
         assert.doesNotMatch(html, /Long inputs with short answers|Shared prompts or documents/);
-        if (mode === 'manual') assert.match(html, /AIC compares P\/D with combined serving/);
+        assert.match(html, /Shared input prefix/);
+        assert.match(html, /synthetic defaults/);
         assert.doesNotMatch(html, />Unknown</);
         assert.match(html, /No live deployment is changed/);
         assert.match(html, /resource limit constrains the topology/);
+        assert.ok(html.indexOf('id="deployment-planner"') < html.indexOf('id="deployment-generate"'));
+        assert.match(html, /role="switch"/);
+        assert.match(html, /Try Agentic/);
         assert.doesNotMatch(html, /<details[^>]* open[^>]*><summary[^>]*>(?:Resource limit and workload|Request shape|SLA targets|Describe a goal)|aria-label="Requirement steps"|>Continue</);
         const visible = html.replace(/<details[\s\S]*?<\/details>/g, '');
-        assert.doesNotMatch(visible, /<input|<textarea|<select/);
-        assert.match(html, /No required parameters/);
+        assert.match(visible, /role="switch"/);
+        if (mode === 'agentic') {
+            assert.match(visible, /AI provider[\s\S]*User preference/);
+        } else {
+            assert.doesNotMatch(visible, /<textarea|<select/);
+        }
+        assert.match(html, /Workload details optional/);
         assert.match(visible, />Balanced<|>Low latency<|>High throughput</);
         assert.doesNotMatch(html, /Tensor parallel|gpu-memory-utilization/);
     }
@@ -653,16 +662,13 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     hasReturnDraft = true;
     const html = renderPage(true);
     assert.match(html, />Model Catalog<\/button>/);
-    assert.match(html, />Manual</);
-    assert.match(html, />Agentic</);
-    assert.match(html, /Rule-based plan, core optimizations on/);
-    assert.match(html, /AI recommends a plan for your goal/);
-    assert.match(html, /Requires an AI provider/);
-    assert.match(html, /<button[^>]*disabled=""[^>]*title="Add an AI provider to use Agentic planning."/);
-    assert.match(html, /Planning mode/);
+    assert.match(html, /id="deployment-planner"[\s\S]*>Manual<[\s\S]*role="switch"[\s\S]*Try Agentic/);
+    assert.doesNotMatch(html, />Agentic<|User preference \(optional\)|Configure AI providers/);
+    assert.ok(html.indexOf('id="deployment-target"') < html.indexOf('id="deployment-planner"'));
+    assert.ok(html.indexOf('id="deployment-planner"') < html.indexOf('id="deployment-continue"'));
     assert.match(html, /Workload &amp; limits/);
     assert.match(html, /id="deployment-optimizations"[\s\S]*Core llm-d optimizations on/);
-    assert.match(html, /CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements/);
+    assert.match(html, /CPU KV offload and prefix-aware routing start selected as automatic optimizations for aggregated or disaggregated serving, not as requirements/);
     assert.match(html, /id="deployment-workload"[\s\S]*Automatic scaling \(in-flight signal\)[\s\S]*id="deployment-optimizations"/);
     assert.doesNotMatch(html.slice(0, html.indexOf('id="deployment-workload"')), /Automatic scaling/);
     assert.match(html, /id="deployment-objective"[\s\S]*Optimize for[\s\S]*>Low latency<[\s\S]*>High throughput</);

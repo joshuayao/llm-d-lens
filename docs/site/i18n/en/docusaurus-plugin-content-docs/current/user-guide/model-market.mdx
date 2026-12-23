@@ -1,6 +1,6 @@
 ---
 title: Model Catalog
-description: Create a requirements-driven Manual or Agentic deployment and review one configuration before approval.
+description: Create a deployment in a shared planning workflow and review its configuration before approval.
 ---
 
 Open **Model Catalog** and choose a model. The toolbar places **Search**, **Publisher**
@@ -110,14 +110,11 @@ Every new plan saves the model entry version and resolved parameters. Concurrent
 catalog edits require reloading and reviewing the defaults before creating a plan.
 Later catalog edits do not change existing plans or deployments.
 
-## One workflow, two decision modes
+## One workflow with optional AI assistance
 
-| Mode | Decision rule |
-| --- | --- |
-| **Manual** | Rule-based quick deployment. Checked optimizations (prefix-aware routing, engine prefix cache, chunked prefill, KV cache offload, Prefill / Decode separation) are enabled when compatible. With a request shape, AIC decides Prefill / Decode separation and checks the SLA. Unchecked optimizations are never enabled. No LLM is called. |
-| **Agentic** | Requires a configured AI provider. The AI proposes and ranks validated candidates against the objective, workload and evidence. If an AI request fails, planning stops instead of falling back to rules; **Use Manual plan** builds a Manual plan from the same inputs. |
-
-Both use **Target → Deployment plan → Deploy and observe**. The API mode names remain
+The workflow is **Target → Deployment plan → Deploy and observe**. It prefers
+joint optimization, not a single Guide. AI can use a written preference to
+score and recommend validated combinations. The API mode names remain
 `manual` and `agentic`. Existing deployments,
 legacy APIs and previously recorded plans are not deleted.
 
@@ -134,16 +131,16 @@ do not establish every possible Guide combination.
    **Model cache** fields stay in sync with the catalog selectors. A ready cluster and
    its first ready model-cache storage are preselected when available; the deployment
    name is generated. With no cluster, choose **Connect cluster**.
-2. Choose **Manual** or **Agentic** under **Planning mode**. Agentic is unavailable until
-   an AI provider exists; its card then shows **Add AI provider**, which opens
-   **External providers**. When a provider exists, the **AI planner** section links
-   to **External providers** to add, edit or test one. **Workload & limits** is
-   visible and optional; placeholders show the computed defaults.
-3. Choose **Optimize for**: Balanced, Low latency or High throughput. Both modes use
-   it. Manual uses the goal to choose the topology; Agentic
-   also uses it to choose optimizations. **Generate plan** (Manual) or
-   **Generate plan with AI** (Agentic) opens the generated plan directly. The selected
-   cluster and model cache carry into the plan. No numeric parameters are required.
+2. Choose **Optimize for**: Balanced, Low latency or High throughput. Both Manual and
+   Agentic planning use it. Manual uses the goal to choose the topology; Agentic also uses
+   it to choose optimizations. The form defaults to Manual; under **Deployment planner**,
+   turn on **Try Agentic** to add an **AI provider** and an optional **User preference**.
+   If no provider is available, use **Configure AI providers**, which opens **External
+   providers** in a new tab. **Workload & limits** is visible and optional; placeholders
+   show the computed defaults.
+3. Click **Generate plan**; with **Try Agentic** enabled, the selected AI provider is used.
+   It opens the generated plan directly; the selected cluster and model cache carry into the
+   plan. No numeric parameters are required.
 
 Use **Prepare model cache** when files are missing; it uses the same download dialog
 and is shown to users who can create and read model-cache entries. See
@@ -157,43 +154,50 @@ initial deployment inputs.
 
 ## Enter requirements
 
-Use **Generate plan** or **Generate plan with AI**; there is no Guide selector.
-The optional **Workload & limits** fields start unspecified in both
-modes: the context length, an accelerator usage ceiling, a **Load target** that
-switches between **Concurrency** and **QPS** (one value only), mean input and output tokens,
-and P95 TTFT/TPOT **SLA targets**. Manual also accepts an optional **Shared input prefix (%)** for joint search. Shared prompts and
-prefill-heavy traffic are not asked up front: Manual derives prefill-heaviness from the
-mean input and output tokens, and Agentic also infers both from the written goal. You
-can correct them after planning under **Deployment settings**.
-Model context is not treated as observed input length. The backend discovers hardware
-and chooses runtime settings. In Manual, when AIC supports the model and hardware, it
-checks each candidate topology against the TTFT and TPOT targets; the plan header shows whether the
-selected topology meets them. These are AIC estimates, not measurements.
+Use **Generate plan** (Manual or Agentic); there is no Guide selector.
+Optional **Workload & limits** fields include context length, an accelerator ceiling,
+one load target (**Concurrency** or **QPS**), mean input and output tokens, a shared
+input-prefix percentage, and P95 TTFT/TPOT targets. Blank values use labeled
+synthetic defaults; an unspecified shared-prefix ratio uses the workload profile if
+available and otherwise defaults to 0%. Model context is
+not treated as observed input length, and estimates are not measurements. You can
+correct prefill and prefix assumptions after planning under **Deployment settings**.
 
-Under **SLA targets**, **Allow SLO-aware admission for streaming clients** is off by default. It
-is permission, not a target: it lets Predicted Latency Routing reject sheddable requests it
-cannot serve within the **Request TTFT budget** and **Request TPOT budget** you enter
-(milliseconds, both required). A P95 target never grants it, and it never enables autoscaling.
-With one accelerator, open **Predicted latency routing** in the plan's **Endpoint selection**
-stage, choose **Enable and edit parameters**, then set **SLO AWARE** to `true`. Lens rejects
-`true` unless you granted the permission, and the review lists the mode as
-"Predicted latency routing (SLO-aware: sheddable requests can be rejected)". It conflicts with
-Prefill / Decode separation and in-flight **Automatic scaling** (which reads the baseline router's
-`inflight-load-producer` metric), and enabling it removes precise prefix-cache routing and the token
-load scorer.
+Both Manual and structured Agentic planning prioritize joint AISimulate search.
+Manual checks available combined and split topologies when supported. AIC evaluates
+TTFT/TPOT targets when supported; the plan header reports the selected topology's
+status. These are estimates, not measurements or deployment SLAs. If joint simulation
+is unavailable, compatible combinations are checked instead. Manual reports a
+completed search with no match; Agentic may recommend a compatible alternative and
+lists unmet or unverified targets as performance gaps.
 
-**Optimizations** (Manual) starts CPU KV offload and prefix-aware routing selected
-as automatic optimizations, not hard requirements; source and resource checks decide
-whether they are applied.
+Under **SLA targets**, **Allow SLO-aware admission for streaming clients** is off by
+default. It is permission, not a target: it lets Predicted Latency Routing reject
+sheddable requests that cannot meet the **Request TTFT budget** and **Request TPOT
+budget** you enter (milliseconds, both required). A P95 target never grants this
+permission and it does not enable autoscaling. With one accelerator, open
+**Predicted latency routing** in the plan's **Endpoint selection** stage, choose
+**Enable and edit parameters**, then set **SLO AWARE** to `true`. Lens rejects `true`
+unless permission was granted; the review identifies when sheddable requests may be
+rejected. SLO-aware routing conflicts with Prefill / Decode separation and in-flight
+**Automatic scaling** (which reads the baseline router's `inflight-load-producer`
+metric); enabling it removes precise prefix-cache routing and the token load scorer.
+
+**Optimizations** lists core llm-d optimizations. Each row previews whether the plan
+will try to enable it and why. Checked optimizations are enabled when the topology,
+hardware and pinned source support them; otherwise the plan explains why they are not
+used. Unchecking one forbids it. In Manual, CPU KV offload and prefix-aware routing
+start selected as automatic optimizations, not hard requirements; source and resource
+checks decide whether they are applied.
 Prefill / Decode separation is automatic: both combined and split serving can be
 compared, subject to hardware and pinned source support. Automatic scaling limits
 the plan to combined serving. Unchecking an optimization forbids it.
 Manual planning runs joint AISimulate search by default, evaluating the available
 on/off combinations of CPU KV offload and prefix-aware routing even when workload
-inputs are blank; the search then uses a synthetic workload. Unchecking one removes
-only that search dimension; unchecking both (or engine prefix caching) returns to
-regular Manual candidate planning. Source validation checks the planned topology,
-offload and precise prefix routing, not the simulated SLA.
+inputs are blank; the search then uses a labeled synthetic workload. Unchecking one
+removes only that search dimension; unchecking both (or engine prefix caching)
+returns to regular Manual candidate planning. Source validation checks the planned
+topology and the candidate's selected offload/routing features, not the simulated SLA.
 
 | Goal | Topology preference when no measured or AIC evidence exists |
 | --- | --- |
@@ -206,11 +210,11 @@ throughput compares throughput first. Hard limits and latency targets are always
 applied before the goal.
 
 A concurrency target sizes serving replicas: Lens estimates the requests one replica
-admits from free KV cache (scaled by the declared request size in Agentic) and
+admits from free KV cache and
 `--max-num-seqs`, then prefers topologies whose replicas admit the target. In both
 modes, when AIC supports the model and hardware, its load-target recommendations size
 the topologies instead; when it does not, planning continues with this KV-capacity
-sizing. A request rate (QPS) still requires AIC/AISimulate support in Agentic and Manual joint search.
+sizing. A request rate (QPS) requires support from the active simulator (AIC or AISimulate).
 
 **Model parameters** shows the selected model's defaults: tool calling, tool parser,
 reasoning parser, runtime dtype, chat template and additional engine arguments.
@@ -220,16 +224,13 @@ Changing one parameter preserves the other defaults. **Restore model defaults**
 clears this deployment's overrides; edits here never update the catalog.
 Context, batching, memory and parallelism remain deployment-plan controls.
 
-Manual needs no workload questionnaire or LLM. Agentic shows the objective first;
-expand **Describe a goal** for an optional natural-language goal. The **AI provider**
-is required and defaults to the first configured provider. Saved goals keep this
-section expanded. It extracts only
-explicit qualitative workload traits, displays the interpretation and preserves
-structured values over AI guesses. Numeric limits are not inferred.
+Agentic uses the same deployment form. Use **Configure AI providers** if none
+are available, then return to the deployment tab. The optional **User preference**
+guides AI scoring without changing structured workload values or numeric limits.
+Switching back to Manual keeps those settings and does not send the AI preference.
 Unknown or low expected reuse does not block compatible optimization combinations.
 The default tradeoff is **Balanced**, not throughput. Existing saved inputs
-remain intact. Agentic retains three recommendations by default; planning has a
-60-minute deadline and no automatic trials.
+remain intact. Benchmark tests are never started automatically.
 
 The accelerator ceiling and required/forbidden mechanisms are enforced by the
 backend. Live free capacity remains authoritative. Required mechanisms with
@@ -237,8 +238,8 @@ unverified technical support, incompatible required combinations or insufficient
 resources fail explicitly. A latency target is not considered met merely because
 the configuration fits in memory.
 
-Manual preserves distinct supported capability families for source checks.
-Both modes independently combine prefix-affinity routing and CPU KV-cache with
+The planner preserves distinct supported combinations for source checks,
+combining prefix-affinity routing and CPU KV-cache with
 combined or P/D serving; precise routing and standalone tiered cache remain
 supported implementations. These are planning candidates,
 not proof that the selected source version supports the combination. CPU cache
@@ -262,7 +263,7 @@ reported as errors, not silently replaced by unconstrained estimates.
 
 ## Review and edit
 
-- One header identifies **Manual plan** or **Agentic plan**, model and cluster.
+- One **Deployment plan** header identifies the model and cluster.
   **Change setup** returns to the setup page.
   A compact strip summarizes topology, accelerators, optimizations and status.
   **Planning log** reopens the step timeline, including what ran in each step.
@@ -281,8 +282,7 @@ reported as errors, not silently replaced by unconstrained estimates.
   changes visible in the plan; discard them explicitly if needed. Narrow screens can scroll the diagram horizontally.
   Colored statuses distinguish Enabled, Required, Disabled, Conflict, Recipe setting and Unavailable.
 
-  Manual and Agentic are separate: a Manual plan has no Agentic entry. To use Agentic,
-  go back to setup and choose it under **Planning mode**; the kept plan can be restored there.
+  To add or remove a written AI goal, return to setup or edit **Deployment settings**.
   Recommendations still require resource checks
   and explicit deployment confirmation; no performance result is implied.
 - The **Guides** tab in **Review & deploy** contains the complete
@@ -299,9 +299,8 @@ reported as errors, not silently replaced by unconstrained estimates.
   when disabled and re-enabled. No independent deploy action is added.
 - **Apply changes and check resources** persists and validates a new snapshot.
   Unapplied edits block deployment; explicit choices survive automatic recommendations.
-  Manual seeks compatible coverage, while external prerequisites, unresolved
-  choices and resource ceilings remain enforced. Agentic uses the same editor;
-  both modes consider compatible source additions beyond workload presets.
+  The editor seeks compatible coverage and enforces external prerequisites,
+  unresolved choices and resource ceilings.
 
 If source loading fails, the workflow shows the actual reason and a retry action.
 Legacy runs can **Load Guides and build source configuration** rather than being
@@ -312,12 +311,12 @@ requirements without modifying a live deployment. The plan view shows the servin
 parameters in place. Expand the list to swap it with the flow; select the flow thumbnail to swap
 back. The full table has a checkbox per optimization; checking or unchecking it, or enabling or
 disabling it in the flow, rebuilds and rechecks the plan. Optimizations the plan does not apply show a status and reason on their
-row. Agentic plans also show **Plan**, **Alternatives**
-and **Benchmark tests** tabs. Alternatives compares reviewed source configurations without claiming unmeasured performance.
+row. **Alternatives** compares reviewed source configurations without claiming
+unmeasured performance. **Benchmark tests** is available separately.
 
 ## Generate, check and deploy
 
-1. Both modes automatically generate/check YAML. Manual completes supported
+1. The planner automatically generates and checks YAML, completes supported
    runtime flags and compares actual capability coverage after source rendering,
    rather than selecting the first passing Guide. If none pass, it preserves the
    recommendation and blocks deployment. Use **Retry checks** after resolving

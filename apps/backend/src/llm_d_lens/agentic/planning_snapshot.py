@@ -153,9 +153,11 @@ class PlanningSnapshotStore:
             "cluster_snapshot": run.planning_cluster_snapshot,
             "planning_evidence": [evidence.model_dump(mode="json") for evidence in run.planning_evidence],
             "candidate_catalog": [candidate.model_dump(mode="json") for candidate in run.candidates],
+            "excluded_candidates": [candidate.model_dump(mode="json") for candidate in run.excluded_candidates],
             "optimization": run.optimization,
             "optimization_run": run.model_dump(mode="json") if run.optimization else None,
             "selected_candidate": run.selected_candidate.model_dump(mode="json"),
+            "recommendation_source": run.recommendation_source,
             "decision": None if run.decision is None else run.decision.model_dump(mode="json"),
             "decision_evidence_ids": run.decision_evidence_ids,
             "decision_metadata": None

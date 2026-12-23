@@ -1,6 +1,6 @@
 ---
 title: 模型目录
-description: 根据需求创建 Manual 或 Agentic 部署，在审批前审阅同一份配置。
+description: 通过统一规划流程创建部署，并在审批前审阅配置。
 ---
 
 打开 **Model Catalog（模型目录）**选择模型。工具栏左侧依次是 **Search**、**Publisher** 和 **Tasks** 筛选，右侧是 **All filters** 和模型数量。**Tasks** 按模型类型筛选（例如 `text-generation` 或 `image-text-to-text`）。任何搜索或筛选生效时，模型数量显示 `X of Y models`，否则显示目录中的模型总数。搜索不区分大小写，要求每个词都匹配，并匹配模型名称、发布方、仓库、模型类型、模态标签、精度及其他模型元数据。
@@ -39,14 +39,10 @@ description: 根据需求创建 Manual 或 Agentic 部署，在审批前审阅�
 每个新方案保存模型条目版本和最终参数。多人同时编辑目录时，需要重新加载并核对默认值再生成方案。
 后续修改目录不会影响已有方案或部署。
 
-## 一条流程，两种决策方式
+## 一条流程，可选 AI 辅助
 
-| 模式 | 决策规则 |
-| --- | --- |
-| **Manual** | 基于规则的快速部署。勾选的优化（前缀感知路由、引擎前缀缓存、分块预填充、KV 缓存卸载、Prefill / Decode 分离）在兼容时启用。提供请求形态时，由 AIC 决定是否使用 Prefill / Decode 分离并检查 SLA。取消勾选的优化不会启用，不调用 LLM。 |
-| **Agentic** | 需要已配置的 AI 提供方。AI 根据目标、负载和证据提出并排序经过校验的候选。AI 请求失败时规划直接停止，不回退到规则；可点击 **Use Manual plan** 用相同输入生成 Manual 方案。 |
-
-两者共用 **Target（目标）→ Deployment plan（部署方案）→ Deploy and observe（部署与观察）**。
+流程是 **Target（目标）→ Deployment plan（部署方案）→ Deploy and observe（部署与观察）**。
+默认优先联合优化，而不是推荐单个 Guide。AI 可使用可选文字偏好，为通过验证的组合评分并提出建议；结构化负载与数值约束不会因此改变。
 API 模式名仍为 `manual` 和 `agentic`。
 已有部署、兼容 API 和历史计划不会被删除。
 
@@ -57,13 +53,8 @@ API 模式名仍为 `manual` 和 `agentic`。
 
 1. 在页面标题行下方的控件面板中选择目标 **Cluster** 和 **Model cache**，然后选择模型。顶部部署设置卡片直接提供集群、部署名称、模型缓存和 Pod 放置的编辑控件；其中的 **Cluster** 和 **Model cache** 与目录选择器保持同步。有就绪集群和第一个就绪的模型缓存存储时会自动预选，部署名称自动生成。
    没有集群时可点击 **Connect cluster**。
-2. 在 **Planning mode** 中选择 **Manual** 或 **Agentic**。没有 AI 提供方时 Agentic 不可用，其卡片中会显示
-   **Add AI provider** 按钮，点击后进入 **External providers**。已有提供方时，**AI planner** 区域提供
-   **External providers** 链接，用于添加、编辑或测试提供方。
-   **Workload & limits** 直接可见且可选，占位符显示计算出的默认值。
-3. 在 **Optimize for** 中选择 Balanced、Low latency 或 High throughput，两种模式都使用该目标。
-   Manual 由目标决定拓扑；Agentic 还会据此选择优化。点击 **Generate plan**（Manual）或
-   **Generate plan with AI**（Agentic）直接进入生成的方案，所选集群和模型缓存会带入方案，无需填写数值参数。
+2. 在 **Optimize for** 中选择 Balanced、Low latency 或 High throughput，Manual 和 Agentic 规划都会使用该目标：Manual 由目标决定拓扑，Agentic 还会据此选择优化。表单默认使用 Manual；在 **Deployment planner** 中开启 **Try Agentic**，即可使用 **AI provider** 和可选的 **User preference**。没有可用提供方时，点击 **Configure AI providers**，它会在新标签页中打开 **External providers**。**Workload & limits** 可见且可选，占位符显示计算出的默认值。
+3. 点击 **Generate plan**；开启 **Try Agentic** 时使用所选 AI 提供方。页面会直接打开生成的方案，所选集群和模型缓存会带入方案，无需填写数值参数。
 
 模型文件缺失时使用 **Prepare model cache**；它使用相同的下载对话框，并且仅对有创建和读取模型缓存条目权限的用户显示。
 参阅[模型缓存](/user-guide/model-cache)和[存储](/user-guide/storage)。
@@ -74,32 +65,38 @@ API 模式名仍为 `manual` 和 `agentic`。
 
 ## 填写需求
 
-点击 **Generate plan** 或 **Generate plan with AI**，无需选择 Guide。
-两种模式的可选 **Workload & limits** 字段默认未指定：上下文长度、加速器使用上限、
-**Load target（负载目标）**开关在 **Concurrency（并发）**与 **QPS** 之间二选一、
-平均输入与输出 token，以及 P95 TTFT/TPOT **SLA 目标**。Manual 还可为联合搜索指定 **Shared input prefix (%)**。
-规划前不再询问是否共享提示词、是否为长输入短输出：Manual 由平均输入与输出 token 推导，
-Agentic 还会从书面目标推断；规划后可在 **Deployment settings** 中修正。
-模型上下文不代表真实请求长度。后端自动发现硬件并选择运行参数。
-Manual 中，AIC 支持当前模型与硬件时会按 TTFT 和 TPOT 目标检查每个候选拓扑，方案顶部显示所选拓扑是否满足；
-这些是 AIC 估算，不是实测结果。
+使用 **Generate plan**（Manual 或 Agentic），无需选择 Guide。
+可选 **Workload & limits** 字段包括上下文长度、加速器上限、一个负载目标
+（**Concurrency（并发）**或 **QPS** 二选一）、平均输入与输出 token、共享前缀比例及
+P95 TTFT/TPOT 目标。留空时会使用并标明合成默认值；共享前缀比例未填写时优先使用负载画像中的比例，否则使用 0%。
+模型上下文不代表真实请求长度，估算也不是实测结果。规划后可在
+**Deployment settings** 中修正前缀及 prefill 假设。
 
-在 **SLA 目标**下，**Allow SLO-aware admission for streaming clients** 默认关闭。它是授权而不是目标：
-允许 Predicted Latency Routing 在无法满足你填写的 **Request TTFT budget** 与 **Request TPOT budget**
-（毫秒，两项必填）时拒绝可丢弃请求。P95 目标不会授予该权限，也不会启用自动扩缩容。
-只有一张加速器时，在方案的 **Endpoint selection** 阶段打开 **Predicted latency routing**，选择
+Manual 和结构化 Agentic 规划都会优先执行 AISimulate 联合搜索。
+Manual 会在支持时检查可用的合并与分离拓扑。AIC 在支持当前模型与硬件时会评估
+TTFT/TPOT 目标，方案顶部显示所选拓扑的状态；这些是估算，不是实测或部署 SLA。
+联合仿真不可用时会继续检查兼容组合。已完成搜索但没有匹配结果时，Manual 会报告失败；
+Agentic 可推荐兼容备选，并将未达或未经验证的目标列为性能差距。
+
+**SLA 目标**中的 **Allow SLO-aware admission for streaming clients** 默认关闭。
+它是授权而不是目标：允许 Predicted Latency Routing 在无法满足你填写的
+**Request TTFT budget** 与 **Request TPOT budget**（毫秒，两项必填）时拒绝可丢弃请求。
+P95 目标不会授予该权限，也不会启用自动扩缩容。只有一张加速器时，在方案的
+**Endpoint selection** 阶段打开 **Predicted latency routing**，选择
 **Enable and edit parameters**，再把 **SLO AWARE** 设为 `true`。未授权时 Lens 会拒绝 `true`；
-审批页会将该模式列为 "Predicted latency routing (SLO-aware: sheddable requests can be rejected)"。
-它是完整的服务 Guide，因此与 Prefill / Decode 分离及基于 `inflight-load-producer` 指标的
-**Automatic scaling** 冲突，启用后会移除精确前缀缓存路由和 token 负载评分。
+审批页会明确显示可丢弃请求可能被拒绝。SLO-aware 路由与 Prefill / Decode 分离及基于
+`inflight-load-producer` 指标的 **Automatic scaling** 冲突；启用后会移除精确前缀缓存路由
+和 token 负载评分。
 
-**Optimizations（优化）**（Manual）默认勾选 CPU KV offload 和前缀感知路由作为自动优化，而非硬性要求；
+**Optimizations（优化）**列出 llm-d 核心优化。每一行会预览方案是否尝试启用及原因；
+仅在拓扑、硬件和固定源码支持时才会应用，否则方案会说明原因。取消勾选即禁止该优化。
+Manual 默认勾选 CPU KV offload 和前缀感知路由作为自动优化，而非硬性要求；
 是否应用由源码与资源兼容性检查决定。Prefill / Decode 分离为自动模式：硬件和固定源码支持时，
-合并与分离服务均可参与比较。自动扩缩容仅支持合并服务。取消勾选即禁止该优化。
-Manual 默认使用 AISimulate 联合搜索，评估 CPU KV offload 与前缀感知路由可用的开关组合；
-未填写的负载使用合成默认值。取消勾选其中一项只会移除对应搜索维度；两项都取消（或关闭引擎前缀缓存）
-才会退出联合搜索并使用常规 Manual 候选规划。填写 **Shared input prefix (%)** 可设置工作负载的共享前缀比例。
-源码校验检查规划拓扑、offload 和精确前缀路由，不验证仿真 SLA。
+合并与分离服务均可参与比较。自动扩缩容仅支持合并服务。
+Manual 默认使用 AISimulate 联合搜索，即使未填写负载也会使用并标明合成默认值。
+取消勾选其中一项只会移除对应搜索维度；两项都取消（或关闭引擎前缀缓存）
+才会退出联合搜索并使用常规 Manual 候选规划。填写 **Shared input prefix (%)** 可设置共享前缀比例。
+源码校验检查规划拓扑及候选所选的 offload/路由功能，不把仿真指标作为部署 SLA 的证据。
 
 | 目标 | 没有实测或 AIC 证据时的拓扑偏好 |
 | --- | --- |
@@ -110,31 +107,29 @@ Manual 默认使用 AISimulate 联合搜索，评估 CPU KV offload 与前缀感
 有实测或 AIC 证据时，Low latency 优先比较 TTFT 和 TPOT，High throughput 优先比较吞吐。
 硬性上限和延迟目标始终先于目标偏好生效。
 
-并发目标用于计算服务副本数：Lens 根据空闲 KV 缓存（Agentic 中按声明的请求长度缩放）和
+并发目标用于计算服务副本数：Lens 根据空闲 KV 缓存和
 `--max-num-seqs` 估算单副本可承载的请求数，并优先选择副本总量能承载该目标的拓扑。
 两种模式下，AIC 支持当前模型与硬件时都使用其负载目标推荐来确定拓扑规模；
 不支持时继续使用上述 KV 容量估算。
-请求速率（QPS）在 Agentic 和 Manual 联合搜索中仍需要 AIC/AISimulate 支持。
+请求速率（QPS）需要当前使用的仿真工具（AIC 或 AISimulate）提供支持。
 
 **Model parameters（模型参数）**统一显示模型默认值：工具调用开关、工具解析器、推理解析器、运行 dtype、聊天模板和其他引擎参数。
 已配置解析器的内置模型默认开启工具调用；新建自定义模型默认关闭，开启时必须指定解析器。
 单独修改一个参数会保留其余默认值。**Restore model defaults（恢复模型默认值）**清除本次部署覆盖，
 此处编辑不会修改目录。上下文、批处理、显存和并行参数仍由部署方案管理。
 
-Manual 无需负载问卷，也不调用 LLM。Agentic 优先显示目标选项；
-展开 **Describe a goal（描述目标）**可填写可选的自然语言目标。**AI provider** 为必选项，默认选中第一个已配置的提供方。
-已有目标会保持该区域展开。
-仅提取明确表达的定性负载特征，显示提取结果，且结构化值优先于 AI 推断。
-数值限制不会自动推测。
+Agentic 使用同一张部署表单。没有可用提供方时，点击 **Configure AI providers** 配置后返回部署标签页。
+可选填写 **User preference（用户偏好）**，让 AI 按偏好为通过校验的组合打分，不修改结构化负载和数值限制。
+切回 Manual 后会保留这些设置，但不会发送 AI 偏好。
 未知或预期较低的复用率不会阻止技术兼容的优化组合。
 默认取舍为 **Balanced（均衡）**，不是吞吐优先。历史输入保持原样。
-Agentic 默认保留三个推荐，规划截止时间为 60 分钟，不自动执行实测。
+不会自动开始实测。
 
 后端强制执行加速器上限和必须 / 禁止的机制。实际空闲资源始终优先。
 必须启用的机制缺少技术支持、要求的组合不兼容或资源不足时会明确失败。
 配置能放进显存不代表已经满足延迟目标。
 
-Manual 保留不同已支持能力族用于源码检查。两种模式都独立组合前缀亲和路由、CPU KV 缓存
+规划器保留不同的兼容组合用于源码检查，组合前缀亲和路由、CPU KV 缓存
 和聚合或 P/D 服务；精确路由、独立分层缓存仍是受支持的实现。
 这些是规划候选，不代表选中源码版本已经支持组合。CPU 缓存每个服务副本最多 8 GiB，
 所有副本合计不超过已发现空闲主机内存的 25%，包含 P/D 两类角色；内存未知时不自动授权卸载。
@@ -151,7 +146,7 @@ Manual 保留不同已支持能力族用于源码检查。两种模式都独立�
 
 ## 审阅与编辑
 
-- 单一标题显示 **Manual plan** 或 **Agentic plan**、模型和集群。
+- **Deployment plan** 标题显示模型和集群。
   **Change setup**返回设置页。横向摘要集中显示拓扑、加速卡、优化数量和状态。
   **Planning log** 重新打开分步时间线，可查看每一步的内部执行内容。
 - **Serving flow（服务流程）**使用横向 Request → Endpoint selection → Prefill → Decode → Response 主路径。
@@ -166,7 +161,7 @@ Manual 保留不同已支持能力族用于源码检查。两种模式都独立�
   编辑后先应用并检查资源，再审阅部署；关闭抽屉会保留待应用修改，如需放弃请明确丢弃。
   窄屏可横向滚动图形。不同颜色区分 Enabled、Required、Disabled、Conflict、Recipe setting 和 Unavailable。
 
-  Manual 与 Agentic 相互独立：Manual 方案中没有 Agentic 入口。如需使用 Agentic，请返回设置页在 **Planning mode** 中选择；已保留的方案可在设置页恢复。
+  如需添加或移除 AI 文字目标，可返回设置页或编辑 **Deployment settings**。
   新建议仍需资源检查和明确部署确认，不代表性能实测结果。
 - **Review & deploy** 中的 **Guides** 标签页
   收纳固定版本的完整指南索引，包括不支持项及原因。已选指南保留兼容性选项和变量，并使用易读名称。
@@ -177,9 +172,8 @@ Manual 保留不同已支持能力族用于源码检查。两种模式都独立�
   请撤销冲突，或明确丢弃最终参数编辑。旧快照缺少编辑基线时，基础配置变化需要明确处理。
   原生 CPU 缓存禁用后保留容量，供再次启用。没有新增独立部署通道。
 - **Apply changes and check resources（应用修改并检查资源）**保存并校验新快照。
-  未应用编辑会阻止部署，自动推荐保留用户明确选择。Manual 尽量覆盖兼容优化，但仍检查
-  外部前置条件、未确定选项及资源上限。Agentic 使用同一编辑器；
-  两种模式都考虑负载预设之外的兼容源码优化。
+  未应用编辑会阻止部署，自动推荐保留用户明确选择。编辑器尽量覆盖兼容优化，但仍检查
+  外部前置条件、未确定选项及资源上限。
 
 源码加载失败时展示真实原因并可重试。旧运行可通过
 **Load Guides and build source configuration（加载指南并构建源码配置）**升级，不局限于原预览。
@@ -187,13 +181,13 @@ Manual 保留不同已支持能力族用于源码检查。两种模式都独立�
 仍可重建需求而不修改运行中部署。方案视图显示服务流程图，精简的 **Optimizations（优化）**面板悬浮在流程图右上角空白处，
 每项的设置按钮可原地打开该优化的参数。展开列表可与流程图对调，点击流程缩略图可换回。
 完整表格每项前有勾选框，勾选或取消勾选（或在流程图中启用、禁用）会重建并重新检查方案；方案未应用的优化在所在行显示状态和原因。
-Agentic 方案还显示 **Plan（方案）**、
+部署方案提供
 **Alternatives（候选方案）**和 **Benchmark tests（基准测试）**标签。候选方案比较已审阅源码配置，
 不会宣称未测量的性能。
 
 ## 生成、检查与部署
 
-1. 两种模式都自动生成并检查 YAML。Manual 补齐源码已声明的运行参数，
+1. 规划器自动生成并检查 YAML，补齐源码已声明的运行参数，
    按渲染后真正启用的能力覆盖选择，而非第一个通过的 Guide。
    全部失败时保留推荐并阻止部署，解决问题后使用 **Retry checks（重试检查）**。
    用户显式选择的候选不会被悄悄替换。

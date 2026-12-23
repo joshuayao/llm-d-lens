@@ -130,6 +130,7 @@ test('unset candidate routing does not become a non-boolean capability selection
     for (const prefix_routing of [false, true]) {
         const draft = candidateCompositionDraft(agentic, { ...candidate, prefix_routing }, catalog, profile, entry, volume);
         assert.equal(draft.capabilityOverrides.affinity, prefix_routing);
+        assert.ok(draft.candidateCapabilities.includes('affinity'));
     }
 });
 

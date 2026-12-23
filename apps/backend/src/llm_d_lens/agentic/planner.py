@@ -22,7 +22,7 @@ from llm_d_lens.agentic.public_benchmark_record.case_retrieval import (
     model_reference_map,
 )
 from llm_d_lens.agentic.public_benchmark_record.contracts import EXPERIMENT_RANKING_POLICY
-from llm_d_lens.ai_providers.client import AIProviderClientError, client_for
+from llm_d_lens.ai_providers.client import AIProviderClient, AIProviderClientError, client_for
 from llm_d_lens.capacity import (
     KVCacheDetail,
     allocatable_kv_cache_memory,
@@ -54,14 +54,11 @@ logger = logging.getLogger(__name__)
 PlannerProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 _PROVIDER_GUIDANCE = (
-    "- optimized-baseline: vLLM with llm-d prefix-affinity and load-aware routing; useful for repeated prefixes, "
-    "multiple replicas, or uneven request load.\n"
-    "- pd-disaggregation: separate prefill and decode roles; useful for prefill-heavy or long-input workloads.\n"
-    "- tiered-prefix-cache: vLLM with tiered prefix caching that uses available CPU buffer for eligible KV/cache data "
-    "to relieve GPU VRAM pressure.\n"
-    "- precise-prefix-cache-routing: vLLM deployment with precise prefix-cache routing.\n"
-    "- predicted-latency-routing: compare predicted latency across serving replicas; routing only unless the "
-    "operator granted streaming admission, which you cannot grant or infer."
+    "- optimized-baseline (agg): aggregated vLLM deployment; combine with orthogonal optimizations such as "
+    "native_cpu_cache_gib (native CPU KV cache offload) and prefix_routing (prefix-aware KV routing) when "
+    "supported and beneficial.\n"
+    "- pd-disaggregation (disagg): separate prefill and decode roles for prefill-heavy or long-input workloads; "
+    "can also combine with compatible orthogonal optimizations such as native_cpu_cache_gib and prefix_routing."
 )
 
 
@@ -118,12 +115,41 @@ class PlannedCandidate(BaseModel):
     performance_estimate_source: Literal["aic_estimate"] | None = None
     vllm_arguments: list[dict[str, str]] = Field(default_factory=list)
     score: float | None = Field(default=None, ge=0, le=1)
-    score_source: Literal["deterministic", "openai-compatible"] | None = None
+    score_source: Literal["deterministic", "openai-compatible", "aisimulate", "historical"] | None = None
     slo_status: Literal["satisfied", "not_satisfied", "unknown"] = "unknown"
     slo_confidence: float = Field(default=0, ge=0, le=1)
     allocatable_kv_cache_gib: float | None = None
     per_request_kv_cache_gib: float | None = None
     max_concurrent_requests: int | None = None
+
+
+CPU_CACHE_BUFFER_SHARE = 0.25
+
+
+def fits_cpu_cache_budget(
+    cache_gib: float,
+    replicas: int,
+    prefill_replicas: int | None,
+    cpu_buffer_gib: float,
+) -> bool:
+    """Return whether per-replica native CPU KV cache fits within 25% of free host memory."""
+    instances = replicas + (prefill_replicas or 0)
+    return cache_gib * instances <= CPU_CACHE_BUFFER_SHARE * cpu_buffer_gib
+
+
+def format_candidate_id(
+    base_id: str,
+    *,
+    native_cpu_cache_gib: float | None = None,
+    prefix_routing: bool | None = None,
+) -> str:
+    """Append canonical optimization suffixes to a topology candidate ID."""
+    suffix = ""
+    if native_cpu_cache_gib is not None or prefix_routing is not None:
+        suffix += f"-offload-{int(native_cpu_cache_gib is not None)}"
+        if prefix_routing is not None:
+            suffix += f"-router-{int(prefix_routing)}"
+    return base_id + suffix
 
 
 class PlannerDecision(BaseModel):
@@ -356,7 +382,6 @@ def select_request_evidence(
         except ValueError:
             if not (facts.configuration_cases or facts.public_rag_evidence):
                 raise
-        removed: set[str] = set()
         cases = facts.configuration_cases
         public = facts.public_rag_evidence
         ranked_cases = bool(cases) and all(
@@ -372,19 +397,12 @@ def select_request_evidence(
         if weakest is not None:
             case = cases[weakest]
             cases = cases[:weakest] + cases[weakest + 1 :]
-            removed.update(configuration_case_reference_ids(replace(facts, configuration_cases=(case,))))
-            removed.update(reference for reference in case.get("evidence_ids", []) if isinstance(reference, str))
-            retained = configuration_case_reference_ids(replace(facts, configuration_cases=cases))
-            retained.update(
-                reference
-                for remaining in cases
-                for reference in remaining.get("evidence_ids", [])
-                if isinstance(reference, str)
-            )
-            removed.difference_update(retained)
+            removed = configuration_case_reference_ids(
+                (case,), include_related=True
+            ) - configuration_case_reference_ids(cases, include_related=True)
             public = tuple(item for item in public if item["evidence_id"] not in removed)
         else:
-            removed.add(public[-1]["evidence_id"])
+            removed = {public[-1]["evidence_id"]}
             public = public[:-1]
         status = dict(facts.configuration_case_status or {})
         excluded = dict(status.get("excluded") or {})
@@ -536,21 +554,26 @@ def planning_reference_map(facts: PlanningFacts) -> dict[str, str]:
     )
 
 
-def configuration_case_reference_ids(facts: PlanningFacts) -> set[str]:
-    """Only supplied case identities and structured measurement identities are numeric case references."""
-    return {
+def configuration_case_reference_ids(cases: tuple[dict[str, Any], ...], *, include_related: bool = False) -> set[str]:
+    """Collect structured reference IDs and, for budget pruning, related evidence IDs."""
+    references = {
         reference
-        for case in facts.configuration_cases
+        for case in cases
         for reference in [
             case.get("case_id"),
             *(measurement.get("evidence_id") for measurement in case.get("measurements", [])),
         ]
         if isinstance(reference, str) and reference
     }
+    if include_related:
+        references.update(
+            reference for case in cases for reference in case.get("evidence_ids", []) if isinstance(reference, str)
+        )
+    return references
 
 
 def validate_configuration_case_references(references: list[str], facts: PlanningFacts) -> None:
-    if not set(references) <= configuration_case_reference_ids(facts):
+    if not set(references) <= configuration_case_reference_ids(facts.configuration_cases):
         raise ValueError("Unknown configuration case or measurement evidence reference")
 
 
@@ -859,10 +882,13 @@ class DeterministicPlanner:
 
     def decide(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> PlannerDecision:
         facts = resolve_workload_signals(facts)
-        deployable = [
-            candidate for candidate in candidates if candidate.deployable and candidate.provider_ref != "baseline-vllm"
-        ]
-        if not deployable:
+        ranked = [candidate for candidate, _ in self._rank(facts, candidates)]
+        return self._decision(facts, candidates, ranked)
+
+    def _decision(
+        self, facts: PlanningFacts, candidates: list[PlannedCandidate], ranked: list[PlannedCandidate]
+    ) -> PlannerDecision:
+        if not ranked:
             reasons = sorted({reason for candidate in candidates for reason in candidate.rejection_reasons})
             return PlannerDecision(
                 action="cannot_satisfy",
@@ -871,7 +897,6 @@ class DeterministicPlanner:
                 evidence_ids=list(facts.evidence_ids),
                 unmet_constraints=reasons,
             )
-        ranked = self._rank(facts, deployable)
         selected = ranked[0]
         selected_prediction = self._aic_prediction(facts, selected)
         slo_status, slo_confidence = self._slo_assessment(facts, selected)
@@ -905,22 +930,42 @@ class DeterministicPlanner:
 
     def score(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> list[PlannedCandidate]:
         facts = resolve_workload_signals(facts)
-        deployable = [
-            candidate for candidate in candidates if candidate.deployable and candidate.provider_ref != "baseline-vllm"
-        ]
-        ranked = self._rank(facts, deployable)
-        total = max(len(ranked), 1)
+        return self._score_ranked(facts, [candidate for candidate, _ in self._rank(facts, candidates)])
+
+    def evaluate(
+        self, facts: PlanningFacts, candidates: list[PlannedCandidate]
+    ) -> tuple[PlannerDecision, list[PlannedCandidate], list[dict[str, Any]]]:
+        """Build the decision, scores, and audit trace from a single ranking."""
+        facts = resolve_workload_signals(facts)
+        ranked = self._rank(facts, candidates)
+        ordered = [candidate for candidate, _ in ranked]
+        scored = self._score_ranked(facts, ordered)
+        return self._decision(facts, candidates, ordered), scored, self._ranking_trace(facts, ranked, scored)
+
+    def _score_ranked(self, facts: PlanningFacts, ranked: list[PlannedCandidate]) -> list[PlannedCandidate]:
         return [
-            candidate.model_copy(
-                update={
-                    "score": round(1 - index / total, 3),
-                    "score_source": "deterministic",
-                    "slo_status": self._slo_assessment(facts, candidate)[0],
-                    "slo_confidence": self._slo_assessment(facts, candidate)[1],
-                }
-            )
+            self._scored_candidate(facts, candidate, score=round(1 - index / len(ranked), 3), source="deterministic")
             for index, candidate in enumerate(ranked)
         ]
+
+    @staticmethod
+    def _eligible_candidates(candidates: list[PlannedCandidate]) -> list[PlannedCandidate]:
+        return [
+            candidate for candidate in candidates if candidate.deployable and candidate.provider_ref != "baseline-vllm"
+        ]
+
+    def _scored_candidate(
+        self,
+        facts: PlanningFacts,
+        candidate: PlannedCandidate,
+        *,
+        score: float,
+        source: Literal["deterministic", "openai-compatible"],
+    ) -> PlannedCandidate:
+        slo_status, slo_confidence = self._slo_assessment(facts, candidate)
+        return candidate.model_copy(
+            update={"score": score, "score_source": source, "slo_status": slo_status, "slo_confidence": slo_confidence}
+        )
 
     def _slo_assessment(
         self,
@@ -958,49 +1003,46 @@ class DeterministicPlanner:
             return ("satisfied" if passed else "not_satisfied"), confidence
         return "unknown", 0
 
-    def _rank(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> list[PlannedCandidate]:
+    def _rank(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> list[tuple[PlannedCandidate, tuple]]:
+        candidates = self._eligible_candidates(candidates)
         balanced_candidates = self._balanced_candidates(facts, candidates)
         balanced_candidate_ids = {candidate.id for candidate in balanced_candidates}
         resource_preference = _objective_resource_preference(facts)
-        return sorted(
-            candidates,
-            key=lambda candidate: self._ranking_key(
-                facts,
-                candidate,
-                balanced_candidate_ids,
-                resource_preference,
-            ),
-        )
+        ranked = [
+            (candidate, self._ranking_key(facts, candidate, balanced_candidate_ids, resource_preference))
+            for candidate in candidates
+        ]
+        ranked.sort(key=lambda row: row[1])
+        return ranked
 
     def ranking_trace(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> list[dict[str, Any]]:
         facts = resolve_workload_signals(facts)
-        deployable = [
-            candidate for candidate in candidates if candidate.deployable and candidate.provider_ref != "baseline-vllm"
-        ]
-        if not deployable:
+        ranked = self._rank(facts, candidates)
+        scored = self._score_ranked(facts, [candidate for candidate, _ in ranked])
+        return self._ranking_trace(facts, ranked, scored)
+
+    def _ranking_trace(
+        self,
+        facts: PlanningFacts,
+        ranked: list[tuple[PlannedCandidate, tuple]],
+        scored: list[PlannedCandidate],
+    ) -> list[dict[str, Any]]:
+        if not ranked:
             return []
-        balanced_candidate_ids = {candidate.id for candidate in self._balanced_candidates(facts, deployable)}
         resource_preference = _objective_resource_preference(facts)
-        ranking = [
-            {
-                "candidate_id": candidate.id,
-                "rank": index + 1,
-                "priority": [
-                    str(value) if value == float("inf") else value
-                    for value in self._ranking_key(
-                        facts,
-                        candidate,
-                        balanced_candidate_ids,
-                        resource_preference,
-                    )
-                ],
-                "resource_preference": resource_preference,
-                "aic_prediction": asdict(prediction) if prediction else None,
-                "slo_status": self._slo_assessment(facts, candidate)[0],
-            }
-            for index, candidate in enumerate(self._rank(facts, deployable))
-            for prediction in [self._aic_prediction(facts, candidate)]
-        ]
+        ranking = []
+        for rank, ((_, priority), candidate) in enumerate(zip(ranked, scored, strict=True), start=1):
+            prediction = self._aic_prediction(facts, candidate)
+            ranking.append(
+                {
+                    "candidate_id": candidate.id,
+                    "rank": rank,
+                    "priority": [str(value) if value == float("inf") else value for value in priority],
+                    "resource_preference": resource_preference,
+                    "aic_prediction": asdict(prediction) if prediction else None,
+                    "slo_status": candidate.slo_status,
+                }
+            )
         logger.info("Agentic deterministic ranking candidates=%d top=%s", len(ranking), ranking[0]["candidate_id"])
         return ranking
 
@@ -1479,67 +1521,7 @@ class OpenAICompatiblePlanner:
             context_window=provider.context_window,
         )
 
-    async def recommend(
-        self,
-        facts: PlanningFacts,
-        candidates: list[PlannedCandidate],
-        *,
-        operator_prompt: str | None = None,
-        on_progress: PlannerProgressCallback | None = None,
-    ) -> tuple[PlannerDecision, list[PlannedCandidate]]:
-        operator_prompt = facts.operator_preference if operator_prompt is None else operator_prompt
-        facts = replace(facts, operator_preference=operator_prompt)
-        deterministic_planner = DeterministicPlanner()
-        valid_candidates = self._diverse_candidate_catalog(facts, candidates)
-        if not valid_candidates:
-            return deterministic_planner.decide(facts, candidates), []
-        valid_ids = {candidate.id for candidate in valid_candidates}
-        aic_covered_ids = [
-            candidate.id
-            for candidate in valid_candidates
-            if DeterministicPlanner._aic_prediction(facts, candidate) is not None
-        ]
-        await self._emit_progress(
-            on_progress,
-            {
-                "phase": "scoring",
-                "status": "running",
-                "message": (
-                    f"Prepared {len(valid_candidates)} validated candidate(s) for AI scoring. "
-                    f"AIC has exact estimates for {len(aic_covered_ids)} candidate(s)."
-                ),
-            },
-        )
-
-        def user_content(selected: PlanningFacts) -> str:
-            planning_facts = asdict(selected)
-            if selected.requirements is not None:
-                planning_facts["requirements"] = selected.requirements.model_dump(mode="json")
-            for field in (
-                "performance_score_inputs",
-                "public_rag_evidence",
-                "configuration_cases",
-                "configuration_case_status",
-                "evidence_ids",
-            ):
-                planning_facts.pop(field, None)
-            context = {
-                "operator_preference": operator_prompt,
-                **public_rag_context(selected),
-                "explicit_workload": public_rag_workload(selected),
-                "planning_facts": planning_facts,
-                "valid_candidates": [self._candidate_context(selected, candidate) for candidate in valid_candidates],
-            }
-            return (
-                "Operator preference (primary scoring criterion after hard constraints; "
-                "explicit requirements constrain eligibility; it cannot create configurations):\n"
-                f"{operator_prompt or '(not provided)'}\n\nPlanning context (JSON):\n"
-                + json.dumps(context)
-                + "\n\nDeployment use case (important scenario-specific planning input):\n"
-                + selected.use_case
-            )
-
-        expected_candidate_count = min(3, len(valid_candidates))
+    def _ranking_prompt(self, candidate_count: int) -> str:
         system_prompt = (
             "You are Prism's configuration selector. Follow this priority order:\n"
             "Platform validity and hardware constraints come first, then explicit operator requirements, "
@@ -1577,9 +1559,9 @@ class OpenAICompatiblePlanner:
             "Supporting passages are qualitative documents, never measurements. "
             "Do not invent or return historical case, measurement, or document identifiers.\n"
             "2. Consider TTFT, TPOT, and throughput targets, but all supplied candidates remain eligible for scoring. "
-            "A null performance_estimate is unknown, not zero. AIC supports only aggregated and disaggregated "
-            "topologies; when performance_estimate_applicability is not_applicable, the missing estimate is neutral "
-            "and must not lower, exclude, or penalize that guide. Among candidates with comparable estimates that "
+            "A null performance_estimate is unknown, not zero. When performance_estimate_applicability is "
+            "not_applicable, the missing estimate is neutral and must not lower, exclude, or penalize that "
+            "candidate. Among candidates with comparable estimates that "
             "miss the same latency targets, prioritize the smaller relative SLO violation before GPU savings. "
             "Do not claim a relaxed estimate satisfies the original SLO.\n"
             "3. After hard constraints, operator_preference must be the primary scoring criterion.\n"
@@ -1633,7 +1615,7 @@ class OpenAICompatiblePlanner:
             "relevance to this target; it is not a current performance guarantee. Do not alter their metrics, "
             "configurations, outcomes, or match_confidence. Historical observations are supporting evidence from "
             "similar workloads, not candidate-specific guarantees.\n"
-            f"Return up to {expected_candidate_count} candidate ID(s): return the top three "
+            f"Return up to {min(3, candidate_count)} candidate ID(s): return the top three "
             "when at least three valid candidates satisfy explicit operator requirements; otherwise return "
             "only the candidates satisfying those requirements. Never pad the result with a forbidden topology. "
             "Assign scores from 0 to 1. candidate_id must "
@@ -1658,113 +1640,91 @@ class OpenAICompatiblePlanner:
                 "candidate ID strings), scores (an object with exactly one numeric 0-to-1 score for each candidate_ids "
                 "entry), confidence (a numeric 0-to-1 value), and rationale (a string)."
             )
-        client = client_for(
+        return system_prompt
+
+    def _client(self) -> AIProviderClient:
+        return client_for(
             base_url=str(self.settings.base_url),
             model=self.settings.model,
             api_key=self.settings.api_key,
             timeout_seconds=max(self.settings.timeout_seconds, _PLANNER_MIN_TIMEOUT_SECONDS),
             provider_type=self.settings.provider_type,
         )
-        json_schema = self._recommendation_schema(valid_ids) if self.settings.provider_type != "anthropic" else None
-        recommendation = None
-        last_error: Exception | None = None
-        for attempt in range(2):
-            retry_instruction = (
-                (
-                    "\n\nYour previous response violated the required JSON contract. "
-                    "Return exactly one valid JSON object "
-                    "using only the supplied candidate IDs, with matching candidate_ids and scores keys."
-                )
-                if attempt
-                else ""
-            )
-            try:
-                await self._emit_progress(
-                    on_progress,
-                    {
-                        "phase": "scoring",
-                        "status": "running",
-                        "message": f"Requesting AI ranking and structured scores (attempt {attempt + 1} of 2).",
-                    },
-                )
-                try:
-                    facts, request = select_request_evidence(
-                        self.settings,
-                        facts,
-                        lambda selected, retry=retry_instruction: {
-                            "model": self.settings.model,
-                            "system_prompt": system_prompt,
-                            "user_content": user_content(selected) + retry,
-                            "json_schema": json_schema,
-                        },
-                        completion_tokens=_PLANNER_MAX_TOKENS,
-                    )
-                except ValueError as error:
-                    raise OpenAIPlannerError(str(error)) from error
-                content = await self._complete_with_progress(
-                    client,
-                    system_prompt=system_prompt,
-                    user_content=request["user_content"],
-                    json_schema=json_schema,
-                    max_tokens=_PLANNER_MAX_TOKENS,
-                    on_progress=on_progress,
-                )
-                candidate_recommendation = _parse_recommendation(content)
-                self._validate_recommendation(candidate_recommendation, valid_ids)
-                self._validate_unmet_slo_ranking(facts, valid_candidates, candidate_recommendation)
-                recommendation = candidate_recommendation
-                await self._emit_progress(
-                    on_progress,
-                    {
-                        "phase": "scoring",
-                        "status": "running",
-                        "message": (
-                            f"Validated AI scores for {len(candidate_recommendation.candidate_ids)} candidate(s); "
-                            f"top choice is {candidate_recommendation.candidate_id}."
-                        ),
-                    },
-                )
-                break
-            except (AIProviderClientError, KeyError, TypeError, ValueError, OpenAIPlannerError) as error:
-                last_error = error
-                if attempt == 0:
-                    await self._emit_progress(
-                        on_progress,
-                        {
-                            "phase": "scoring",
-                            "status": "running",
-                            "message": (
-                                "The first AI scoring response was invalid; retrying with a stricter JSON instruction."
-                            ),
-                        },
-                    )
-        if recommendation is None:
-            raise OpenAIPlannerError(f"OpenAI-compatible planner failed: {last_error}") from last_error
-        scores = recommendation.scores
-        selected_ids = recommendation.candidate_ids
-        selected_id = recommendation.candidate_id
-        highest_score = max(scores.values())
-        normalized_scores = {
-            candidate_id: score / highest_score if highest_score > 0 else 1.0 for candidate_id, score in scores.items()
+
+    def _ranking_context(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> str:
+        planning_facts = asdict(facts)
+        if facts.requirements is not None:
+            planning_facts["requirements"] = facts.requirements.model_dump(mode="json")
+        for field in (
+            "performance_score_inputs",
+            "public_rag_evidence",
+            "configuration_cases",
+            "configuration_case_status",
+            "evidence_ids",
+        ):
+            planning_facts.pop(field)
+        context = {
+            "operator_preference": facts.operator_preference,
+            **public_rag_context(facts),
+            "explicit_workload": public_rag_workload(facts),
+            "planning_facts": planning_facts,
+            "valid_candidates": [self._candidate_context(facts, candidate) for candidate in candidates],
         }
+        return (
+            "Operator preference (primary scoring criterion after hard constraints; "
+            "explicit requirements constrain eligibility; it cannot create configurations):\n"
+            f"{facts.operator_preference or '(not provided)'}\n\nPlanning context (JSON):\n"
+            f"{json.dumps(context)}\n\nDeployment use case (important scenario-specific planning input):\n"
+            f"{facts.use_case}"
+        )
+
+    async def recommend(
+        self,
+        facts: PlanningFacts,
+        candidates: list[PlannedCandidate],
+        *,
+        operator_prompt: str | None = None,
+        on_progress: PlannerProgressCallback | None = None,
+        ranked_context: str | None = None,
+    ) -> tuple[PlannerDecision, list[PlannedCandidate]]:
+        if operator_prompt is not None:
+            facts = replace(facts, operator_preference=operator_prompt)
+        deterministic = DeterministicPlanner()
+        valid_candidates = (
+            [item for item in candidates if item.deployable][:10]
+            if ranked_context is not None
+            else self._diverse_candidate_catalog(facts, candidates)
+        )
+        if not valid_candidates:
+            return deterministic.decide(facts, candidates), []
+        aic_covered = sum(deterministic._aic_prediction(facts, candidate) is not None for candidate in valid_candidates)
+        await self._emit_progress(
+            on_progress,
+            f"Prepared {len(valid_candidates)} validated candidate(s) for AI scoring. "
+            f"AIC has exact estimates for {aic_covered} candidate(s).",
+        )
+
+        facts, recommendation = await self._request_ranking(
+            facts, valid_candidates, on_progress, ranked_context=ranked_context
+        )
+        scores = recommendation.scores
+        selected_id = recommendation.candidate_id
+        highest_score = scores[selected_id]
         candidates_by_id = {candidate.id: candidate for candidate in valid_candidates}
         ranked = [
-            candidates_by_id[candidate_id].model_copy(
-                update={
-                    "score": normalized_scores[candidate_id],
-                    "score_source": "openai-compatible",
-                    "slo_status": deterministic_planner._slo_assessment(facts, candidates_by_id[candidate_id])[0],
-                    "slo_confidence": deterministic_planner._slo_assessment(facts, candidates_by_id[candidate_id])[1],
-                }
+            deterministic._scored_candidate(
+                facts,
+                candidates_by_id[candidate_id],
+                score=scores[candidate_id] / highest_score if highest_score else 1.0,
+                source="openai-compatible",
             )
-            for candidate_id in selected_ids
+            for candidate_id in sorted(recommendation.candidate_ids, key=lambda key: (-scores[key], key != selected_id))
         ]
-        selected_candidate = next(candidate for candidate in ranked if candidate.id == selected_id)
-        slo_status, slo_confidence = deterministic_planner._slo_assessment(facts, selected_candidate)
+        selected = ranked[0]
         reference_material_ids = list(dict.fromkeys(planning_reference_map(facts).values()))
         return PlannerDecision(
             action="select_candidate",
-            candidate_id=selected_id,
+            candidate_id=selected.id,
             fallback_candidate_ids=[candidate.id for candidate in ranked[1:3]],
             confidence=recommendation.confidence,
             rationale=recommendation.rationale,
@@ -1775,19 +1735,85 @@ class OpenAICompatiblePlanner:
                 and not reference.startswith(("public-rag:", "document:", "case:"))
             ],
             reference_material_ids=reference_material_ids,
-            slo_status=slo_status,
-            slo_confidence=slo_confidence,
+            slo_status=selected.slo_status,
+            slo_confidence=selected.slo_confidence,
         ), ranked
+
+    async def _request_ranking(
+        self,
+        facts: PlanningFacts,
+        candidates: list[PlannedCandidate],
+        on_progress: PlannerProgressCallback | None,
+        *,
+        ranked_context: str | None = None,
+    ) -> tuple[PlanningFacts, OpenAIPlannerRecommendation]:
+        valid_ids = {candidate.id for candidate in candidates}
+        system_prompt = self._ranking_prompt(len(candidates))
+        if ranked_context is not None:
+            system_prompt += (
+                "\nThe valid_candidates array is already ranked by the server, best first. "
+                f"Ranking basis: {ranked_context}. Preserve that ordering unless a relevant explicit user preference "
+                "justifies a change among feasible candidates. Name the preference and trade-off when changing it. "
+                "Never substitute an unknown performance result for evidence of meeting a hard target."
+            )
+        client = self._client()
+        json_schema = self._recommendation_schema(valid_ids) if self.settings.provider_type != "anthropic" else None
+        retry_instruction = ""
+        for attempt in range(2):
+            await self._emit_progress(
+                on_progress,
+                f"Requesting AI ranking and structured scores (attempt {attempt + 1} of 2).",
+            )
+            try:
+                facts, request = select_request_evidence(
+                    self.settings,
+                    facts,
+                    lambda selected, retry=retry_instruction: {
+                        "model": self.settings.model,
+                        "system_prompt": system_prompt,
+                        "user_content": self._ranking_context(selected, candidates) + retry,
+                        "json_schema": json_schema,
+                    },
+                    completion_tokens=_PLANNER_MAX_TOKENS,
+                )
+            except ValueError as error:
+                raise OpenAIPlannerError(f"OpenAI-compatible planner failed: {error}") from error
+            try:
+                content = await self._complete_with_progress(
+                    client,
+                    system_prompt=system_prompt,
+                    user_content=request["user_content"],
+                    json_schema=json_schema,
+                    max_tokens=_PLANNER_MAX_TOKENS,
+                    on_progress=on_progress,
+                )
+                recommendation = _parse_recommendation(content)
+                self._validate_recommendation(recommendation, valid_ids)
+                self._validate_unmet_slo_ranking(facts, candidates, recommendation)
+            except (AIProviderClientError, ValueError, OpenAIPlannerError) as error:
+                if attempt:
+                    raise OpenAIPlannerError(f"OpenAI-compatible planner failed: {error}") from error
+                retry_instruction = (
+                    "\n\nYour previous response violated the required JSON contract. "
+                    "Return exactly one valid JSON object "
+                    "using only the supplied candidate IDs, with matching candidate_ids and scores keys."
+                )
+                await self._emit_progress(
+                    on_progress,
+                    "The first AI scoring response was invalid; retrying with a stricter JSON instruction.",
+                )
+                continue
+            await self._emit_progress(
+                on_progress,
+                f"Validated AI scores for {len(recommendation.candidate_ids)} candidate(s); "
+                f"top choice is {recommendation.candidate_id}.",
+            )
+            return facts, recommendation
+        raise AssertionError("AI ranking retry loop must return or raise")
 
     async def interpret_workload(self, goal: str) -> dict[str, bool | None]:
         """Extract only explicitly stated workload traits; never infer hardware or numeric limits."""
-        client = client_for(
-            base_url=str(self.settings.base_url),
-            model=self.settings.model,
-            api_key=self.settings.api_key,
-            provider_type=self.settings.provider_type,
-            timeout_seconds=max(self.settings.timeout_seconds, _PLANNER_MIN_TIMEOUT_SECONDS),
-        )
+        client = self._client()
         schema = {
             "type": "object",
             "additionalProperties": False,
@@ -1823,15 +1849,15 @@ class OpenAICompatiblePlanner:
     @staticmethod
     async def _emit_progress(
         callback: PlannerProgressCallback | None,
-        event: dict[str, Any],
+        message: str,
     ) -> None:
         if callback is not None:
-            await callback(event)
+            await callback({"phase": "scoring", "status": "running", "message": message})
 
     @classmethod
     async def _complete_with_progress(
         cls,
-        client,
+        client: AIProviderClient,
         *,
         on_progress: PlannerProgressCallback | None = None,
         **kwargs,
@@ -1846,11 +1872,7 @@ class OpenAICompatiblePlanner:
                     elapsed_seconds += 10
                     await cls._emit_progress(
                         on_progress,
-                        {
-                            "phase": "scoring",
-                            "status": "running",
-                            "message": f"AI scoring is still running ({elapsed_seconds}s elapsed).",
-                        },
+                        f"AI scoring is still running ({elapsed_seconds}s elapsed).",
                     )
         finally:
             if not task.done():
@@ -1859,11 +1881,12 @@ class OpenAICompatiblePlanner:
     @staticmethod
     def _validate_recommendation(recommendation: OpenAIPlannerRecommendation, valid_ids: set[str]) -> None:
         selected_ids = recommendation.candidate_ids
-        if len(set(selected_ids)) != len(selected_ids) or not set(selected_ids) <= valid_ids:
+        selected = set(selected_ids)
+        if len(selected) != len(selected_ids) or not selected <= valid_ids:
             raise OpenAIPlannerError("OpenAI-compatible planner returned invalid candidate selection")
-        if recommendation.candidate_id not in valid_ids:
+        if recommendation.candidate_id not in selected:
             raise OpenAIPlannerError("OpenAI-compatible planner selected an invalid candidate")
-        if set(recommendation.scores) != set(selected_ids):
+        if recommendation.scores.keys() != selected:
             raise OpenAIPlannerError("OpenAI-compatible planner returned invalid candidate scores")
         highest_score = max(recommendation.scores.values())
         if recommendation.scores[recommendation.candidate_id] != highest_score:
@@ -1909,16 +1932,24 @@ class OpenAICompatiblePlanner:
         limit: int = 10,
     ) -> list[PlannedCandidate]:
         """Reserve the strongest deployable candidate from each provider before filling the catalog."""
-        ranked = DeterministicPlanner().score(facts, candidates)
+        planner = DeterministicPlanner()
+        facts = resolve_workload_signals(facts)
+        ranked = planner._rank(facts, candidates)
         selected: list[PlannedCandidate] = []
         selected_providers: set[str] = set()
-        for candidate in ranked:
+        remaining: list[PlannedCandidate] = []
+        for candidate, _ in ranked:
             if candidate.provider_ref not in selected_providers:
                 selected.append(candidate)
                 selected_providers.add(candidate.provider_ref)
+            else:
+                remaining.append(candidate)
         selected_ids = {candidate.id for candidate in selected}
-        selected.extend(candidate for candidate in ranked if candidate.id not in selected_ids)
-        return selected[:limit]
+        selected.extend(candidate for candidate in remaining if candidate.id not in selected_ids)
+        return [
+            candidate.model_copy(update={"slo_status": planner._slo_assessment(facts, candidate)[0]})
+            for candidate in selected[:limit]
+        ]
 
     @staticmethod
     def _recommendation_schema(valid_ids: set[str]) -> dict[str, Any]:
@@ -1958,6 +1989,9 @@ class OpenAICompatiblePlanner:
             "prefill_replicas": candidate.prefill_replicas,
             "prefill_tensor_parallel_size": candidate.prefill_tensor_parallel_size,
             "guide_variant": candidate.guide_variant,
+            "native_cpu_cache_gib": candidate.native_cpu_cache_gib,
+            "prefix_routing": candidate.prefix_routing,
+            "slo_status": candidate.slo_status,
             "max_model_len": candidate.max_model_len,
             "required_gpus": candidate.required_gpus,
             "performance_estimate_applicability": "applicable" if aic_applicable else "not_applicable",

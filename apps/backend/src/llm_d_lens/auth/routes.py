@@ -128,8 +128,6 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/agentic-deployments/optimizations/preview", "deployment:agentic:read"),
     RoutePermission("GET", "/api/agentic-deployments/{run_id}", "deployment:agentic:read"),
     RoutePermission("POST", "/api/agentic-deployments/{run_id}/approve", "deployment:agentic:approve"),
-    RoutePermission("POST", "/api/agentic-deployments/{run_id}/refine", "deployment:agentic:create"),
-    RoutePermission("POST", "/api/agentic-deployments/{run_id}/refine/stream", "deployment:agentic:create"),
     RoutePermission("POST", "/api/agentic-deployments/{run_id}/select", "deployment:agentic:create"),
     RoutePermission("POST", "/api/agentic-deployments/{run_id}/composition", "deployment:agentic:create"),
     RoutePermission("POST", "/api/agentic-deployments/{run_id}/optimize", "deployment:agentic:approve"),

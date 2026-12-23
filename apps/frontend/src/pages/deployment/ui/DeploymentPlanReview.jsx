@@ -21,6 +21,7 @@ import { downloadBlob } from '../../../shared/lib/download';
 import { deploymentPlan, candidatePlan, overviewPlan, optimizationPlan, OPTIMIZATION_STATES } from '../model/deploymentPlan';
 import {
     autoscalingRequested,
+    candidateConfigurationSummary,
     candidateLabel,
     generateDeploymentNamespacePoolScript,
     namespacePoolHandoff,
@@ -199,7 +200,9 @@ export function DeploymentPlanReview({ content = '', candidate, model, mode = 'm
                 </div>)}
             </div>
             {validation?.warnings?.length > 0 && <details><summary className="cursor-pointer text-sm"><Badge tone="warning">{validation.warnings.length} warnings</Badge></summary><ul className="mt-2 space-y-2 text-sm">{validation.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul></details>}
-            {Array.isArray(validation?.coverage?.rejected) && validation.coverage.rejected.length > 0 && <details><summary className="cursor-pointer text-sm"><Badge tone="warning">Excluded source combinations ({validation.coverage.rejected.length})</Badge></summary><ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-theme-muted">{validation.coverage.rejected.map(item => <li key={item.candidate_id}>{item.candidate_id}: {item.reason}</li>)}</ul></details>}
+            {Array.isArray(validation?.coverage?.rejected) && validation.coverage.rejected.length > 0 && <details><summary className="cursor-pointer text-sm"><Badge tone="warning">Excluded source combinations ({validation.coverage.rejected.length})</Badge></summary><ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-theme-muted">{validation.coverage.rejected.map(item => <li key={item.candidate_id}>
+                <strong>{item.candidate ? candidateConfigurationSummary(item.candidate) : item.candidate_id}</strong>: {item.reason}
+            </li>)}</ul></details>}
             {preflightNotes.length > 0 && <details><summary className="cursor-pointer text-sm"><Badge tone="neutral">Preflight scope notes ({preflightNotes.length})</Badge></summary><ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-theme-muted">{preflightNotes.map(note => <li key={note}>{note}</li>)}</ul></details>}
             <details><summary className="cursor-pointer text-xs text-theme-muted">Technical evidence / revision {revision}</summary>
                 <div className="mt-3 grid gap-4 text-xs md:grid-cols-2">

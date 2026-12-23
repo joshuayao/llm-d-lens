@@ -248,6 +248,15 @@ async def check_support(request: AICRequest) -> AICSupportResponse:
     return await asyncio.to_thread(check_support_sync, request)
 
 
+def search_rank_key(item: dict[str, Any], *, has_load: bool) -> tuple[float, ...]:
+    return (
+        -item.get("load", 0),
+        item["num_total_gpus"] if has_load else -item["throughput_tokens_per_sec"],
+        -item["throughput_tokens_per_sec"],
+        item["ttft_ms"],
+    )
+
+
 def search_sync(
     request: AICRequest,
     *,
@@ -515,14 +524,7 @@ def search_sync(
                     decode_replicas=topology["decode_replicas"],
                 )
             configs.append(item)
-        configs.sort(
-            key=lambda item: (
-                -item.get("load", 0),
-                item["num_total_gpus"] if has_load else -item["throughput_tokens_per_sec"],
-                -item["throughput_tokens_per_sec"],
-                item["ttft_ms"],
-            )
-        )
+        configs.sort(key=lambda item: search_rank_key(item, has_load=has_load))
         if not configs and search_space is None and not policy:
             raise AICError(
                 "AISimulate engine replay found no complete configuration meeting the TTFT/TPOT SLOs "

@@ -358,9 +358,14 @@ are equal, the simulator order is preserved.
 The QPS search offers 5% extra
 load and requires at least the requested rate in simulated completed requests
 (or simulated goodput when latency targets are provided).
-No joint result does not trigger a plain-topology fallback. Source validation
-requires the planned topology and only the candidate's selected offload/routing features, and
-does not reuse simulated metrics as deployment SLA evidence.
+If the selected search returns no usable candidates, both Manual and Agentic
+planning look for compatible historical evidence. If none qualifies, both modes
+offer a deterministic, minimum-GPU aggregated draft that meets the hard constraints,
+or report an error if no such draft fits. The API labels this result `default_draft`:
+it is not AI-ranked and does not establish performance or SLA compliance. Source
+validation requires the planned topology and only the candidate's selected
+offload/routing features, and does not reuse simulated metrics as deployment SLA
+evidence.
 
 #### Full Guide source composition
 
@@ -527,8 +532,7 @@ set to its `digest`. Unknown preflight constraints require explicit `acknowledge
 The execution response contains `deployment_run_id`. Generation is not a guarantee of
 admission or readiness. Legacy approval remains compatible.
 
-Shared plans reject the legacy `/refine` prompt-only operation with `409`:
-create another plan with changed structured requirements instead.
+To change structured requirements, create another plan.
 Completed new runs/revisions are recoverable from snapshots through the existing
 `GET /api/agentic-deployments/{run_id}` endpoint.
 
@@ -899,18 +903,12 @@ Python deployment providers use `guide_overlays` (above) and
 `llm_d_lens.hardware.resolver.deployment_mode(profile, access_mode)` for the
 corresponding source and hardware contracts.
 
-Agentic create and refinement streams use `llm_d_lens.agentic.streaming.planning_stream_response`. The routes retain principal resolution, expected-error classification, and their existing generic error messages. Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels and awaits unfinished planning. Gateway operation/log streams remain separate.
+Agentic plan creation streams use `llm_d_lens.agentic.streaming.planning_stream_response`.
+Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels
+and awaits unfinished planning. Gateway operation/log streams remain separate.
 
-Recalculating an Agentic plan does not require an AI provider. Without one,
-`AgenticDeploymentService.refine()` refreshes planning facts and uses deterministic
-candidate generation and scoring with the new preference. If an available AI
-scorer fails, recalculation keeps the validated candidates and returns
-deterministically scored alternatives instead.
-
-Refinement replaces the current plan only after evidence access is rechecked and
-the new audit snapshot is saved. A failed refinement preserves the previous plan;
-if the plan changes while recalculation or approval is in progress, reload it
-before retrying. Selecting an alternative updates the decision's SLO status and
+If the plan changes while approval is in progress, reload it before retrying.
+Selecting an alternative updates the decision's SLO status and
 evidence to that candidate without rewriting the earlier audit snapshot.
 Approval leaves `awaiting_approval` before submitting to Deploy, so the same plan
 cannot be submitted twice. An interrupted or failed submission marks the Agentic
@@ -926,14 +924,14 @@ cache at startup.
 
 ### Multi-source evidence in Agentic plans
 
-`AgenticDeploymentService.create()` and `.refine()` resolve evidence using the
+`AgenticDeploymentService.create()` resolves evidence using the
 actual request principal. REST and streaming calls retain that identity.
 Public Prism observations use exact model/live hardware filters and require global
 `benchmark-rag:query:read`; internal experiments retain their resource authorization.
 Client-supplied public observations and cases are not trusted.
 Plans containing public observations keep the same read-permission requirement.
 
-Each `create()` or `refine()` call shares one request-local hardware discovery
+Each `create()` call shares one request-local hardware discovery
 snapshot between planning facts and public evidence retrieval. Later calls and
 deployment approval discover resources afresh. Accelerator identity and usable
 VRAM come only from live automatic discovery; test-only hardware and VRAM

@@ -406,7 +406,7 @@ Manual 保留不同已支持方案 / 缓存能力族并调用
 预检结果未知时须显式提交 `acknowledge_unknown: true`；预检失败不可执行。启动成功后返回 `deployment_run_id`。
 生成成功不保证准入或就绪，旧审批行为保持兼容。
 
-共享方案对旧的纯提示词 `/refine` 操作返回 `409`，应修改结构化需求并创建新计划。
+如需修改结构化需求，请创建新计划。
 已完成的新运行 / 修订可通过现有 `GET /api/agentic-deployments/{run_id}` 从快照恢复。
 
 **`POST /api/v1/configurations/plan`** 保留为只检查意图的兼容接口，
@@ -750,8 +750,7 @@ Python `ExecutionContext.api_payload()` 保持中立运行时投影；调用者�
 评测要求执行处于 ready、有端点且集群会话有效。下方 worker 示例在已配置的 Lens 后端内运行；
 外部客户端应使用已认证的 HTTP，以执行路由权限和资源范围校验。
 
-智能体创建和细化流使用 `llm_d_lens.agentic.streaming.planning_stream_response`。
-这些路由保留了主体解析、预期错误分类以及它们现有的通用错误信息。
+智能体计划的创建流使用 `llm_d_lens.agentic.streaming.planning_stream_response`。
 流会先发出 `progress`，然后是 `complete` 或 `error`；断开连接时的清理
 操作会取消并等待尚未完成的规划。网关操作/日志流是单独处理的。
 
@@ -772,12 +771,12 @@ Agentic 的生成器和规划器用户消息均以完整用户偏好开头，随
 
 ### Agentic 计划中的多来源证据
 
-`AgenticDeploymentService.create()` 和 `.refine()` 使用实际请求主体解析证据，
+`AgenticDeploymentService.create()` 使用实际请求主体解析证据，
 REST 与流式调用均保留该身份。公开 Prism 观测按精确模型和实时硬件过滤，
 要求全局 `benchmark-rag:query:read`；内部实验保留资源授权。
 不信任客户端提交的公开观测和案例；包含公开观测的计划保留相同读取权限要求。
 
-每次 `create()` 或 `refine()` 调用中，规划事实与公开证据检索复用同一份请求内硬件发现快照。
+每次 `create()` 调用中，规划事实与公开证据检索复用同一份请求内硬件发现快照。
 后续调用和批准部署会重新发现资源。加速器身份和可用显存仅来自实时自动识别，
 不再支持 test-only 的硬件型号和显存环境变量覆盖。无法识别可用显存时会停止规划，
 不会补入模拟容量。此前创建的模拟计划仍禁止部署。历史匹配使用部署运行时的服务后端；

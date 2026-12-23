@@ -66,18 +66,13 @@ class AgenticDeploymentCreateRequest(StandardKubernetesServiceRequest):
     planning_mode: Literal["manual", "agentic"] = Field(
         default="agentic",
         description=(
-            "Manual ranks source-verified combinations by SLA status, then the P/D decision, then optimization "
-            "coverage, without AI; "
-            "Agentic recommends among shared compatible combinations."
+            "Structured requests use joint search by default or non-joint search when both search features are off. "
+            "Agentic uses an external AI provider; Manual does not. Unstructured requests retain legacy behavior."
         ),
     )
     requirements: DeploymentRequirements | None = Field(
         default=None, description="Shared deployment intent. Constraints are enforced before ranking and approval."
     )
-
-
-class AgenticCandidateRefinementRequest(BaseModel):
-    planner_prompt: str = Field(min_length=1, max_length=2_000)
 
 
 class OptimizationPreviewRequest(BaseModel):
@@ -143,6 +138,9 @@ class AgenticApprovalRequest(BaseModel):
     prepared_plan_id: str | None = Field(default=None, description="ID of the frozen deployment plan reviewed.")
     expected_plan_digest: str | None = Field(default=None, description="Digest returned with the frozen plan.")
     acknowledge_unknown: bool = Field(default=False, description="Accept listed unknown preflight constraints.")
+    acknowledge_performance_gap: bool = Field(
+        default=False, description="Explicitly accept this recommendation's unmet or unverified performance targets."
+    )
     configuration_checksum: str = Field(
         min_length=1, description="Checksum of the exact generated configuration reviewed by the user."
     )
@@ -165,17 +163,24 @@ class AgenticDecisionMetadata(BaseModel):
     score_method: str
 
 
+class AgenticCandidateExclusion(BaseModel):
+    candidate: PlannedCandidate
+    reason: str
+
+
 class AgenticDeploymentRun(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
     status: AgenticDeploymentStatus
     request: AgenticDeploymentCreateRequest
     selected_candidate: AgenticCandidate
+    recommendation_source: Literal["joint_search", "non_joint_search", "historical", "default_draft"] | None = None
     # Approval happens after planning, so retain the credential source that was
     # validated with the cache instead of trying to rediscover or guess it.
     model_secret: ModelSecretConfiguration = Field(default_factory=ModelSecretConfiguration)
     candidates: list[PlannedCandidate] = Field(default_factory=list)
     candidate_evidence: tuple[CandidateEvidenceResult, ...] = ()
     decision: PlannerDecision | None = None
+    performance_gaps: list[str] = Field(default_factory=list)
     planning_evidence: list[PlanningEvidence] = Field(default_factory=list)
     decision_evidence_ids: list[str] = Field(default_factory=list)
     decision_metadata: AgenticDecisionMetadata | None = None
@@ -190,6 +195,7 @@ class AgenticDeploymentRun(BaseModel):
     planning_trace: list[dict[str, object]] = Field(default_factory=list)
     generator_candidate_proposals: list[dict[str, object]] = Field(default_factory=list)
     rejected_candidates: list[PlannedCandidate] = Field(default_factory=list)
+    excluded_candidates: list[AgenticCandidateExclusion] = Field(default_factory=list)
     planner: str = "deterministic"
     planner_fallback_reason: str | None = None
     planning_snapshot_id: str | None = None

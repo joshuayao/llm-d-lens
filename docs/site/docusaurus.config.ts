@@ -1,5 +1,7 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { themes as prismThemes } from 'prism-react-renderer';
 import type { Config } from '@docusaurus/types';
+import type { Options as DocsPluginOptions } from '@docusaurus/plugin-content-docs';
 import type * as Preset from '@docusaurus/preset-classic';
 
 // GitHub Pages project-site config: served at
@@ -9,6 +11,38 @@ import type * as Preset from '@docusaurus/preset-classic';
 const ORG_NAME = 'llm-d-incubation';
 const PROJECT_NAME = 'llm-d-lens';
 const SLACK_URL = 'https://llm-d.slack.com/';
+const GITHUB_REPO_BASE = `https://github.com/${ORG_NAME}/${PROJECT_NAME}/tree/main`;
+const EN_DOCS_PATH = 'docs/site/i18n/en/docusaurus-plugin-content-docs/current';
+const ZH_DOCS_PATH = 'docs/site/i18n/zh-CN/docusaurus-plugin-content-docs/current';
+
+// Release versions are generated from local Git tags at build time by
+// scripts/sync-release-docs.mjs into gitignored versioned_docs/ and a matching
+// versions.json. On a clean checkout before generation the file may not exist;
+// treat that as no release snapshots.
+function loadReleaseVersions(): string[] {
+  if (!existsSync('versions.json')) return [];
+  const parsed = JSON.parse(readFileSync('versions.json', 'utf8'));
+  if (!Array.isArray(parsed) || parsed.some((value) => typeof value !== 'string')) {
+    throw new Error('docs/site/versions.json must be a JSON array of release versions');
+  }
+  return parsed;
+}
+
+// The newest generated release snapshot has no banner; older snapshots are
+// marked unmaintained. `main` (the current docs) stays at the site root.
+const versionConfig: NonNullable<DocsPluginOptions['versions']> = {
+  current: {
+    label: 'main',
+    path: '',
+  },
+};
+loadReleaseVersions().forEach((tag, index) => {
+  versionConfig[tag] = {
+    label: tag,
+    path: tag,
+    banner: index === 0 ? 'none' : 'unmaintained',
+  };
+});
 
 // Inline SVGs (not static image files) so the icon-only navbar links and
 // icon+label footer links can use `currentColor` and follow the active
@@ -65,28 +99,38 @@ const config: Config = {
           path: 'i18n/en/docusaurus-plugin-content-docs/current',
           routeBasePath: '/',
           sidebarPath: './sidebars.ts',
-          editUrl: `https://github.com/${ORG_NAME}/${PROJECT_NAME}/tree/main/docs/site/`,
-          editLocalizedFiles: true,
-          // No release has been versioned yet (no git tags exist), so there
-          // is only the unversioned "current" docs set, built straight from
-          // the `main` branch. Docusaurus labels that set "Next" by default;
-          // relabel it "main" so the navbar button reflects the branch it's
-          // built from instead of an unreleased-sounding default. `path: ''`
-          // keeps it served at the site root (no URL change).
-          //
-          // Once a release is tagged, run `npm run docusaurus docs:version
-          // <X.Y.Z>` from docs/site/: it freezes the current docs into
-          // versioned_docs/version-<X.Y.Z>/, records it in versions.json, and
-          // the navbar item below automatically becomes a real dropdown
-          // listing "main" plus every released version - no further config
-          // change needed here.
-          lastVersion: 'current',
-          versions: {
-            current: {
-              label: 'main',
-              path: '',
-            },
+          // Edit links only exist for the live "main" docs; generated release
+          // snapshots are frozen and render without an edit link. Current
+          // English generated pages point at their canonical source files
+          // outside docs/site/, and zh-CN pages edit their localized files.
+          editUrl: ({ version, docPath, locale }) => {
+            if (version !== 'current') return undefined;
+            if (locale === 'zh-CN') {
+              return `${GITHUB_REPO_BASE}/${ZH_DOCS_PATH}/${docPath}`;
+            }
+            if (locale === 'en') {
+              if (
+                docPath === 'architecture/agentic-deployment.md'
+                || docPath === 'architecture/agentic-planning-evidence.md'
+              ) {
+                return `${GITHUB_REPO_BASE}/docs/design/agentic-deployment-design.md`;
+              }
+              if (docPath === 'resources/contributing.md') {
+                return `${GITHUB_REPO_BASE}/CONTRIBUTING.md`;
+              }
+            }
+            return `${GITHUB_REPO_BASE}/${EN_DOCS_PATH}/${docPath}`;
           },
+          // The current docs set is built straight from the `main` branch.
+          // Docusaurus labels the unversioned set "Next" by default; relabel
+          // it "main" so the navbar dropdown reflects the branch it comes
+          // from. `path: ''` keeps it served at the site root. Release
+          // snapshots live in the generated, gitignored versioned_docs/ tree
+          // and are created at build time by scripts/sync-release-docs.mjs
+          // (not `docusaurus docs:version`), which also maintains versions.json
+          // and the version map above.
+          lastVersion: 'current',
+          versions: versionConfig,
         },
         blog: false,
         theme: {
@@ -109,9 +153,10 @@ const config: Config = {
         indexDocs: true,
         indexPages: true,
         docsDir: [
-          'i18n/en/docusaurus-plugin-content-docs/current',
-          'i18n/zh-CN/docusaurus-plugin-content-docs/current',
-        ],
+          'i18n/en/docusaurus-plugin-content-docs',
+          'versioned_docs',
+          'i18n/zh-CN/docusaurus-plugin-content-docs',
+        ].filter((dir) => existsSync(dir)),
         docsRouteBasePath: '/',
         // Both languages so the local search index tokenizes Chinese text
         // (zh-CN locale content) correctly alongside the English default.

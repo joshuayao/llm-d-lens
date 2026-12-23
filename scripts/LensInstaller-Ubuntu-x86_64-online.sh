@@ -1068,7 +1068,6 @@ ensure_venv() {
     .venv/bin/python -m pip install --retries 10 --timeout 120 --upgrade pip >/dev/null 2>&1 || true
     local wheel_dir aisim_req pip_find_args=()
     wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/lens-nvidia-wheels.XXXXXX")"
-    trap 'rm -rf -- "${wheel_dir:-}"' RETURN
     aisim_req="$(.venv/bin/python -c '
 import pathlib, re, sys, tomllib
 deps = tomllib.loads(pathlib.Path("apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", [])

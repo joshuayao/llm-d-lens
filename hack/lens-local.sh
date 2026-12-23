@@ -930,7 +930,7 @@ ensure_node_modules() {
 # ensure_node_modules: a `git pull` that adds/bumps a dependency (e.g. casbin)
 # must not be silently skipped just because the venv exists and the probed
 # imports (llm_d_lens/uvicorn/pgserver) still work.
-ensure_venv() {
+ensure_venv() (
     local stamp=".venv/.install-stamp"
     local current_hash=""
     if [[ -f apps/backend/pyproject.toml ]]; then
@@ -963,8 +963,11 @@ ensure_venv() {
     log "installing Python dependencies (pip install -e apps/backend[embedded-db,ldap])..."
     .venv/bin/python -m pip install --upgrade pip >/dev/null 2>&1 || true
     local wheel_dir aisim_req pip_find_args=()
-    wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/lens-nvidia-wheels.XXXXXX")"
-    trap 'rm -rf -- "${wheel_dir:-}"' RETURN
+    wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/lens-nvidia-wheels.XXXXXX")" || {
+        fail "could not create the NVIDIA wheel staging directory"
+        return 1
+    }
+    trap 'rm -rf -- "$wheel_dir"' EXIT
     aisim_req="$(.venv/bin/python -c '
 import pathlib, re, sys, tomllib
 deps = tomllib.loads(pathlib.Path("apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", [])
@@ -1020,7 +1023,7 @@ if matches:
     fi
     .venv/dynamo/bin/python -m pip check || { fail "Dynamo dependency check (pip check) failed"; return 1; }
     echo "$current_hash" > "$stamp"
-}
+)
 
 # ---- database setup -------------------------------------------------------------
 # ensure_database — auto-configure the built-in embedded PostgreSQL (no

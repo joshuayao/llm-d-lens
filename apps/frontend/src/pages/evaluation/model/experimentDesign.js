@@ -10,11 +10,11 @@ export function optimizationOptions(guide) {
     }[guide] || ['Guide defaults'] };
     const options = [full];
     if (['optimized-baseline','pd-disaggregation','tiered-prefix-cache','precise-prefix-cache-routing'].includes(guide)) options.push(
-        { id: 'router-neutral', label: 'EPP · Random routing', summary: 'Combined serving reference', components: ['EPP', 'Neutral random picker'] },
-        { id: 'affinity-only', label: 'Prefix-cache aware', summary: 'EPP · Combined serving reference', components: ['EPP', 'Approximate prefix affinity; no token-load scorer; saturation protection remains'] },
-        { id: 'load-only', label: 'Load-aware', summary: 'EPP · Combined serving reference', components: ['EPP', 'Token-load scorer; no prefix affinity'] },
+        { id: 'router-neutral', label: 'EPP · Random routing', summary: 'Aggregated serving reference', components: ['EPP', 'Neutral random picker'] },
+        { id: 'affinity-only', label: 'Prefix-cache aware', summary: 'EPP · Aggregated serving reference', components: ['EPP', 'Approximate prefix affinity; no token-load scorer; saturation protection remains'] },
+        { id: 'load-only', label: 'Load-aware', summary: 'EPP · Aggregated serving reference', components: ['EPP', 'Token-load scorer; no prefix affinity'] },
     );
-    if (['pd-disaggregation', 'tiered-prefix-cache', 'precise-prefix-cache-routing', 'predicted-latency-routing', 'predicted-latency-routing-slo'].includes(guide)) options.push({ id: 'optimized-baseline', label: 'Optimized Baseline', summary: 'Prefix + load · combined serving', components: ['EPP', 'Prefix-cache aware', 'Load-aware', 'Separate reference deployment; no P/D separation, external cache tier, precise cache index, or latency prediction'] });
+    if (['pd-disaggregation', 'tiered-prefix-cache', 'precise-prefix-cache-routing', 'predicted-latency-routing', 'predicted-latency-routing-slo'].includes(guide)) options.push({ id: 'optimized-baseline', label: 'Optimized Baseline', summary: 'Prefix + load · aggregated serving', components: ['EPP', 'Prefix-cache aware', 'Load-aware', 'Separate reference deployment; no P/D separation, external cache tier, precise cache index, or latency prediction'] });
     if (['precise-prefix-cache-routing', 'predicted-latency-routing', 'predicted-latency-routing-slo'].includes(guide)) options.push({ id: 'kubernetes-service', label: 'Bypass EPP', summary: 'Same pods · Kubernetes Service', components: ['Kubernetes Service', 'Reuses Full Guide deployment and cache'] });
     options.push({ id: 'direct-vllm', label: 'Direct vLLM', summary: 'Separate deployment · no EPP', components: ['Direct serving', 'No EPP routing; vLLM prefix caching is not necessarily disabled'] });
     return options;

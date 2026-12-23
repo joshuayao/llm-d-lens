@@ -258,7 +258,7 @@ def aic_pd_preference(predictions, requirements) -> tuple[bool | None, str]:
         )
 
     use_pd = rank(pd) > rank(agg)
-    return use_pd, f"AIC predicts P/D {describe(pd)} vs combined serving {describe(agg)}."
+    return use_pd, f"AIC predicts disaggregated serving {describe(pd)} vs aggregated serving {describe(agg)}."
 
 
 def pd_auto_choice(requirements, available_accelerators: int | None = None) -> tuple[bool, str]:
@@ -286,10 +286,10 @@ def pd_auto_choice(requirements, available_accelerators: int | None = None) -> t
             "Prefill-heavy workload." if workload["prefillHeavy"] else "The workload is marked as not prefill-heavy."
         )
     if workload.get("inputTokens") and workload.get("outputTokens"):
-        return True, "On by default; AIC compares P/D with combined serving for this request shape and SLA."
+        return True, "On by default; AIC compares disaggregated with aggregated serving for this request shape and SLA."
     return True, (
         "On by default with at least two accelerators. Enter mean input and output tokens to let AIC "
-        "compare P/D with combined serving."
+        "compare disaggregated with aggregated serving."
     )
 
 
@@ -450,6 +450,7 @@ def rank_manual_candidates(candidates, requirements, facts=None):
             preference = (candidate.required_gpus,)
         return (
             candidate.slo_status == "not_satisfied",
+            not {"external_kv_cache", "prefix_routing"}.issubset(mechanisms),
             int(("pd_disaggregation" in mechanisms) != pd_wanted),
             -len(mechanisms & desired),
             unmet_load(facts, candidate) if facts is not None else 0,
@@ -499,7 +500,7 @@ def candidate_requirement_errors(requirements, candidate) -> list[str]:
         "baseline-vllm",
     }:
         errors.append(
-            "Automatic scaling requires the baseline combined-serving router and cannot be combined with "
+            "Automatic scaling requires the baseline aggregated-serving router and cannot be combined with "
             f"{candidate.provider_ref}."
         )
     if {"prefix_cache", "prefix"} & set(requirements.forbidden_features) and mechanisms & {

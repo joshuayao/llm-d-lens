@@ -26,7 +26,6 @@ from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
 from .configuration import planning_resource_request
 from .models import (
     AgenticApprovalRequest,
-    AgenticCandidateRefinementRequest,
     AgenticCandidateSelectionRequest,
     AgenticDeploymentCreateRequest,
     AgenticDeploymentRun,
@@ -53,8 +52,8 @@ router = APIRouter(prefix="/api/agentic-deployments", tags=["agentic-deployments
         "KV cache offload and Prefill/Decode separation) for the given shared requirements. Optimizations in "
         "requirements.forbidden_features are unchecked and never enabled; every other one is checked. P/D is on "
         "by default with at least two usable accelerators; when a plan has mean input and output tokens, AIC "
-        "compares P/D with combined serving against the TTFT/TPOT targets and the plan records its decision. "
-        "available_accelerators is the caller-reported free capacity and only informs this "
+        "compares disaggregated with aggregated serving against the TTFT/TPOT targets and the plan records "
+        "its decision. available_accelerators is the caller-reported free capacity and only informs this "
         "preview. intended is planning intent, not a guarantee: plan generation and source rendering decide what "
         "is enabled, and a checked optimization they cannot enable is reported as degraded with a reason. Pure "
         "computation; no cluster reads or writes."
@@ -72,8 +71,8 @@ async def preview_deployment_optimizations(body: OptimizationPreviewRequest) -> 
     description=(
         "Render pinned source proposals for an idle Manual or Agentic plan. Requires the current revision, "
         "candidate IDs, scoped model cache and composition inputs. compare=true accounts for every retained "
-        "candidate; Manual ranks by SLA status, then the P/D decision, then verified coverage; Agentic preserves its "
-        "recommendation when valid. "
+        "candidate. Joint simulation recommendations keep their preferred candidate when it passes; otherwise "
+        "structured plans rank compatible combinations by SLA status, the P/D decision and verified coverage. "
         "Validate resources, memory and required/forbidden mechanisms, persist the new reviewed revision and "
         "invalidate previous approval and performance evidence. No deployment starts. Stale revisions or rejected "
         "compositions return 409 without replacing the previous plan; timeouts return 504."
@@ -129,7 +128,7 @@ def _require_plan_evidence_access(run: AgenticDeploymentRun, principal: Principa
         "Evaluate an accessible saved configuration using its saved tool selection and explicit workload. "
         "Return tool-attributed evidence, unknown constraints and conflicting assessments without averaging, "
         "ranking, candidate generation, recommendation calls or deployment. This request-response operation "
-        "does not create or refine an Agentic plan; existing AIC recommendation behavior is unchanged."
+        "does not create or modify an Agentic plan; existing AIC recommendation behavior is unchanged."
     ),
     operation_id="estimate_agentic_configuration",
 )
@@ -149,23 +148,25 @@ async def estimate_agentic_configuration(
     summary="Create a new Agentic Deployment plan.",
     description=(
         "Create a new Agentic Deployment plan. Provide the standard deployment inputs plus planning facts so Lens "
-        "can propose, score, and stage candidate deployment topologies. planning_mode=manual is the rule-based "
-        "planner and needs no AI provider. planning_mode=agentic requires a resolvable AI provider (ai_provider_id, "
-        "or the server environment provider) and returns 422 without one; if AI candidate generation or ranking "
-        "fails, the request fails instead of falling back to rules. Optional shared requirements enforce "
+        "can propose, score, and stage candidate deployment topologies. Structured requirements use joint "
+        "optimization first in both modes. planning_mode=manual needs no AI provider; planning_mode=agentic "
+        "requires a resolvable provider (ai_provider_id or the server environment provider). The AI generator "
+        "invokes the shared joint search through a request-scoped MCP tool, and the AI planner scores validated "
+        "combinations using planner_prompt as its highest discretionary preference. Explicit structured inputs "
+        "remain binding. Requests without structured requirements retain legacy behavior. Shared requirements enforce "
         "model/cluster identity, accelerator limits and required/forbidden mechanisms. A configuration_plan reports "
         "planning checks separately from pending manifest, admission, readiness and performance checks, and lists "
         "optimization_choices: the selectable optimizations, unchecked when forbidden, with their planning intent. "
-        "Both modes can combine native CPU cache with compatible serving/routing topologies. A "
+        "When joint simulation is unavailable, the planner evaluates compatible combinations without it. A "
         "requirements.workload.concurrency target sizes serving replicas from per-replica KV capacity and "
         "max_num_seqs when AIC cannot predict it; when AIC supports the model and hardware, both modes size "
-        "topologies from its load-target predictions. Manual keeps P/D on by default; with mean input and output "
-        "tokens it records AIC's P/D-versus-combined decision in requirements.workload.aicPrefillDecode and marks "
-        "each candidate's slo_status from the AIC prediction for that topology. Manual ranks SLA status first, then "
-        "the P/D decision, then the most checked optimizations, then the load target, then applies "
+        "topologies from its load-target predictions. In non-joint planning, P/D is on by default; with mean input "
+        "and output tokens it records AIC's P/D-versus-combined decision in requirements.workload.aicPrefillDecode "
+        "and marks each candidate's slo_status from the AIC prediction for that topology. Combination planning "
+        "ranks SLA status first, then joint capability support, P/D, other optimizations and load, then applies "
         "requirements.objective "
         "to the topology: balanced and cost use fewer accelerators, latency prefers wider tensor parallelism and "
-        "throughput prefers more replicas. Manual composes precise prefix-cache routing onto compatible serving "
+        "throughput prefers more replicas. Source composition adds precise prefix-cache routing to compatible serving "
         "topologies during source rendering rather than retaining a separate standalone precise seed. Unknown workload "
         "traits remain "
         "unknown; apart from the P/D Auto rule they never exclude a technically compatible combination. "
@@ -262,7 +263,7 @@ async def get_agentic_deployment(run_id: str, http_request: Request) -> AgenticD
     summary="Select one candidate inside an existing Agentic Deployment plan.",
     description=(
         "Select one candidate inside an existing Agentic Deployment plan. Use this when the planner produced "
-        "multiple candidates and you want to pin one before approval or refinement. Optional role, replicas and "
+        "multiple candidates and you want to pin one before approval. Optional role, replicas and "
         "tensor_parallel_size request a live-revalidated topology revision instead. Optional max_model_len, "
         "gpu_memory_utilization, max_num_seqs and max_num_batched_tokens revise all serving roles. "
         "native_cpu_cache_gib edits an already selected CPU KV cache within current host-memory limits. "
@@ -376,58 +377,6 @@ async def select_agentic_candidate(
 
 
 @router.post(
-    "/{run_id}/refine",
-    response_model=AgenticDeploymentRun,
-    summary="Ask Lens to refine an Agentic Deployment plan with a new planner prompt.",
-    description=(
-        "Ask Lens to refine an Agentic Deployment plan with a new planner prompt. Use this to request another "
-        "planning pass with tighter constraints or different priorities."
-    ),
-    operation_id="refine_agentic_plan",
-)
-async def refine_agentic_deployment(
-    run_id: str,
-    request: AgenticCandidateRefinementRequest,
-    http_request: Request,
-) -> AgenticDeploymentRun:
-    try:
-        principal = current_principal(http_request)
-        run = service.get(run_id)
-        if run is not None:
-            _require_plan_evidence_access(run, principal)
-        return await service.refine(run_id, request, principal_id=owner_for_create(principal), principal=principal)
-    except KeyError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-
-
-@router.post("/{run_id}/refine/stream", summary="Refine an Agentic Deployment plan with live progress events.")
-async def stream_refine_agentic_deployment(
-    run_id: str,
-    request: AgenticCandidateRefinementRequest,
-    http_request: Request,
-) -> StreamingResponse:
-    principal = current_principal(http_request)
-    principal_id = owner_for_create(principal)
-    run = service.get(run_id)
-    if run is not None:
-        _require_plan_evidence_access(run, principal)
-
-    return planning_stream_response(
-        lambda on_progress: service.refine(
-            run_id,
-            request,
-            on_progress=on_progress,
-            principal_id=principal_id,
-            principal=principal,
-        ),
-        expected_errors=(KeyError, ValueError),
-        failure_message="Unable to recalculate the Agentic recommendation.",
-    )
-
-
-@router.post(
     "/{run_id}/approve",
     response_model=AgenticDeploymentRun,
     status_code=202,
@@ -439,7 +388,9 @@ async def stream_refine_agentic_deployment(
         "review evidence returns 409. Source compositions also require endpoint to identify a reviewed generated "
         "Service. Deployments requiring preflight first return configuration_plan.validation.preparedDeployment "
         "without starting a run. Confirm with its prepared_plan_id (id) and expected_plan_digest (digest); "
-        "unknown constraints require acknowledge_unknown=true. Capacity and model-cache binding are refreshed."
+        "unknown constraints require acknowledge_unknown=true. Recommendations with performance_gaps require "
+        "a reviewed source configuration and separate acknowledge_performance_gap=true. "
+        "Capacity and model-cache binding are refreshed."
     ),
     operation_id="approve_agentic_plan",
 )

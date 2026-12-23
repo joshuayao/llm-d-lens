@@ -11,30 +11,20 @@ New llm-d Router deployments default to a complete Standalone endpoint, even whe
 
 ## Open the deployment creation flow
 
-Manual proceeds directly to **Deployment plan**; Agentic first offers an objective,
-with all numeric parameters optional.
-No request lengths, prefix reuse or workload shape are invented. These are benefit
-hints, not compatibility gates. Agentic
-can interpret explicitly stated qualitative workload traits from a goal when an
-AI provider is selected; the interpretation is displayed and editable. Without AI,
-use structured inputs. Numeric resource and performance limits are never inferred.
-
-Manual ranks supported combinations by SLA status, then the P/D decision, then the greatest
-source-verified capability coverage, not the first Guide that renders; on equal coverage a P/D combination wins.
-Manual limits `--max-num-seqs` only when you declare request sizes; otherwise vLLM
-admits requests by free KV cache. It does not maximize resource use
-or claim a measured performance optimum. Unsupported combinations remain explicit.
+**Generate plan** prioritizes joint optimization in both Manual and Agentic.
+AI uses the optional **User preference** to score validated
+combinations without changing submitted constraints. If workload details are omitted, simulation labels
+its synthetic assumptions. Source and resource checks are not performance measurements.
 **Ready for your confirmation** is a compact conclusion; failed checks block deployment and
 provide **Retry checks**. Deployment confirmation rechecks current capacity.
 
 Prefix-affinity routing, P/D separation and CPU KV offload can be composed when the
-pinned source adapters support the combination. For P/D plus CPU offload, rendering
-preserves the NIXL transport and adds the source-declared cache connector through
-`MultiConnector`; unsupported transports or images are reported explicitly.
-Manual and Agentic planning can consider P/D with CPU KV offload when the host-memory
-budget permits it. Exact BLIS estimates of the combination require a verified
-`MultiConnector` runtime profile; an older runtime may reject it. Simulation does not
-replace deployment checks.
+pinned source adapters support the combination. Manual and Agentic planning can consider
+P/D with CPU KV offload when the host-memory budget permits it. For P/D plus CPU offload,
+rendering preserves the NIXL transport and adds the source-declared cache connector through
+`MultiConnector`; unsupported transports or images are reported explicitly. Exact BLIS
+estimates of the combination require a verified `MultiConnector` runtime profile; an older
+runtime may reject it. Simulation does not replace deployment checks.
 
 In Manual **Estimate performance**, select both BLIS and AISimulate with vLLM
 to align common settings in their respective JSON editors under **Runtime declarations**.
@@ -67,13 +57,7 @@ capability probe in the selected image; this is not a claim of verified runtime 
 Deployment creation requires models registered in [Model Cache](/user-guide/model-cache).
 Select a registered cache volume containing the ready model and its revision on the
 same cluster. The Advanced configuration editor has only the **Model Cache** source.
-Serving Pods mount the cache source inline at `/model-cache` (`hostPath` for
-local-disk or NFS); no per-namespace storage claim or binding step is required.
-For local-disk storage, Lens does not pin Pods to a node, so the same directory
-must exist on every schedulable node; synchronize new nodes before deployment
-(NFS is recommended). Pod Security admission at `baseline` blocks inline
-hostPath and `restricted` blocks both hostPath and NFS; deployment preflight
-checks the namespace labels and never modifies them. Ordinary provider
+For local-disk storage, synchronize new nodes before deployment. Ordinary provider
 rendering configures offline serving with a read-only cache mount. Download
 or repair the cache in Model Cache first, then create or retry the deployment.
 
@@ -317,18 +301,16 @@ permissions and cluster scope.
 
 To let applications call a ready deployment, [publish a model service](/tutorials/publish-a-model-service).
 
-## Configure and review Manual or Agentic plans
+## Configure and review a deployment plan
 
 The deployment setup card is shown first: cluster, deployment name, model cache and
 Pod placement. Lens preselects a ready cluster when available, generates the
 deployment name and checks the selected model cache. All four fields are edited
 directly in the card; a badge shows the model cache state. An unavailable model
 cache offers **Prepare model cache**.
-Then choose **Manual** or **Agentic** under **Planning mode**. **Workload & limits**
-is always visible and optional; placeholders show the computed defaults (model
-context length, all free accelerators, full-context KV sizing) and blank fields keep them.
-**Reset to defaults** clears every override.
-Neither mode asks for hardware specifications or a Guide before planning.
+Use **Generate plan** (Manual) or **Generate plan with AI** (Agentic) to search
+compatible optimization and serving combinations. Candidates must pass pinned-source
+composition and resource checks; a Guide selection is not required.
 
 Manual starts with CPU KV offload and prefix-aware routing selected as automatic
 optimizations, not as **Required** capabilities. The planner tries them when the
@@ -361,8 +343,12 @@ Manual runs AISimulate joint search by default, comparing CPU KV offload and
 Dynamo prefix routing independently. Turn off one optimization to exclude it;
 turn off both, or disable engine prefix caching, to use regular Manual planning.
 **Shared input prefix (%)** (1–99) optionally sets the simulated shared-prefix ratio.
-Blank workload fields use synthetic defaults; supplied mean token counts and a
-load target refine the search. When the tensor-parallel choices share a host-cache block
+Blank workload fields use labeled synthetic defaults; the shared-prefix ratio uses
+the workload profile when available and otherwise defaults to 0%. Supplied mean
+token counts and a load target refine the search. If joint simulation is unavailable
+for the hardware or constraints, the plan explains why and checks compatible
+combinations without joint simulation; a completed search with no match does not
+fall back to plain-topology planning. When the tensor-parallel choices share a host-cache block
 budget and AISimulate confirms the resulting KV layout, Lens runs one search per
 serving topology and offload setting. Otherwise it searches tensor-parallel sizes separately. P/D
 candidates still use matching tensor parallelism for prefill and decode.
@@ -374,9 +360,9 @@ topology and its offload and routing choices. When prefix routing is selected,
 the deployment uses llm-d precise prefix routing, not Dynamo. Passing manifest
 checks does not verify the deployment's latency SLA.
 
-The generated plan prominently retains **Manual plan** or **Agentic plan** alongside
-the model and cluster. **Change setup** returns to the setup page; existing
-backend plans remain saved under their original mode and target.
+The plan title identifies **Manual plan** or **Agentic plan** alongside the model
+and cluster. **Change setup** returns to the setup page; saved plans remain stored
+under their original mode and target.
 The **Serving flow** shows a horizontal Request → Endpoint selection → Prefill → Decode → Response path.
 Combined serving places both compute phases inside one Model server boundary; P/D uses separate boundaries.
 Cache indexing, KV cache, compute configuration and service management connect to the stages they affect.
@@ -402,10 +388,8 @@ each candidate the server renders the pinned Guide sources with Kustomize, pulls
 templates their Helm charts, binds the model cache and checks devices and memory.
 After it finishes, **Planning log** in the plan header reopens the same timeline.
 
-Manual and Agentic are separate: a Manual plan has no Agentic entry. To use Agentic, go
-back to setup and choose it under **Planning mode**; the previous plan is kept and can be
-restored from the setup page. Recommendations still require resource checks
-and explicit deployment confirmation; no performance result is implied.
+Recommendations still require resource checks and explicit deployment confirmation;
+no performance result is implied.
 
 The **Guides** tab in **Review & deploy** contains the complete
 Guide index from the cluster's pinned llm-d revision.
@@ -433,15 +417,13 @@ The Router's narrowly scoped authentication RBAC is managed with the deployment
 namespace. Cleanup also waits for these resources to be garbage-collected; an
 ownership conflict is an error, never permission to replace an existing grant.
 
-Manual enables every compatible source optimization without using workload benefit
+The shared planner enables compatible source optimizations without using workload benefit
 as a gate, in a fixed priority: prefix caching, chunked prefill, prefix affinity,
 load routing, precise cache indexing, CPU KV cache, flow control. When two are mutually
 exclusive, the higher-priority one stays on and the other explains which optimization
 blocks it; disable that one to switch. Explicit exclusions and edits are preserved.
 External prerequisites, unresolved choices and resource checks still constrain
-generation. Agentic enables only optimizations expected to help the selected
-objective; other compatible ones remain available with that reason. Neither mode
-installs external prerequisites automatically. A compatible optimization that is off
+generation. The planner does not install external prerequisites automatically. A compatible optimization that is off
 offers **Enable and edit parameters**. **Apply changes and check resources**
 creates a new reviewed source snapshot; unapplied edits block deployment. Changing
 selections preserves unrelated final parameter edits by reconciling them with the
@@ -505,9 +487,11 @@ Guide recipe (for example the token load scorer, or the KV transport used by Pre
 separation) with a short description; they are checked, configured and counted the same way.
 Unchecking the KV transport turns off Prefill / Decode separation; other Guide optimizations are
 toggled in the source flow and applied immediately.
-Agentic plans also show **Plan**, **Alternatives** and **Benchmark tests** tabs. Alternatives compares reviewed source configurations and evidence.
+The deployment plan provides **Alternatives** when multiple candidates are retained, and **Benchmark tests**. Alternatives compares reviewed source configurations and evidence.
+If source checks replace the original recommendation with a validated alternative,
+the decision explains the source-check selection instead of carrying over the original AI rationale or its evidence.
 
-For Agentic plans, **Benchmark tests** is a separate optional view. Prepare a
+**Benchmark tests** is a separate optional view. Prepare a
 test-enabled plan there before selecting the workload and confirming tests.
 Its accelerator ceiling starts from the planning constraint or discovered capacity;
 unknown capacity requires an explicit value. Saved tests restore their recorded
@@ -793,9 +777,9 @@ check:
   namespace-scoped RBAC is missing, Lens pauses at **Orchestration administrator
   namespace setup** and generates a self-contained, idempotent bash bootstrap
   script (with zero plaintext secrets).
-  1. Download or copy the bootstrap script and have an orchestration administrator run it. The script authorizes the namespace with a namespace-scoped `Role` and `RoleBinding` for the detected kubeconfig identity (or an explicit subject override if auto-detection is unavailable), the per-namespace EPP `system:auth-delegator` `ClusterRoleBinding`, and a non-secret `lens-deployment-bootstrap` marker `ConfigMap`. RoleBindings are created only when absent, so a hand-made binding with extra subjects is never overwritten. Model Cache storage is mounted inline, so the bootstrap creates no storage PV or PVC and Re-check does not wait for a per-namespace claim.
+  1. Download or copy the bootstrap script and have an orchestration administrator run it. The script authorizes the namespace with a namespace-scoped `Role` and `RoleBinding` for the detected kubeconfig identity (or an explicit subject override if auto-detection is unavailable), the per-namespace EPP `system:auth-delegator` `ClusterRoleBinding`, an optional static `PersistentVolume` and bound `PersistentVolumeClaim` when storage is configured, and a non-secret `lens-deployment-bootstrap` marker `ConfigMap`. RoleBindings are created only when absent, so a hand-made binding with extra subjects is never overwritten.
   2. Click **Re-check & Deploy** to verify the bootstrap marker and permissions.
-  3. Once verified, Lens deploys the workloads into the claimed namespace, copies `HF_TOKEN` from the cluster's lens-namespace Secret if configured, and enables namespace-scoped `ServiceMonitor`/`PodMonitor` resources.
+  3. Once verified, Lens deploys the workloads into the claimed namespace, copies `HF_TOKEN` from the cluster's lens-namespace Secret if configured, and enables namespace-scoped `ServiceMonitor`/`PodMonitor` resources. When a storage volume is mounted, Re-check waits briefly for a just-created satellite PVC to bind; once it is Bound, an unreadable cluster-scoped PV no longer produces a readiness warning for that volume.
 
 The same bootstrap marker is trusted by the permission preflight, pool
 availability, and deploy-time fallback. Inside a pool namespace it stays valid

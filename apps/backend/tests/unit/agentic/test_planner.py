@@ -201,6 +201,66 @@ def test_planner_sends_semantic_technique_hints_without_source_or_case_markers(m
     assert "technique_hints" not in facts.configuration_cases[0]["configuration"]
 
 
+@pytest.mark.parametrize("scores_by_rank", [(1.0, 0.7, 0.4), (0.0, 0.0, 0.0)])
+def test_ai_shortlist_places_winner_first_then_sorts_fallbacks_by_score(monkeypatch, scores_by_rank):
+    facts = PlanningFacts(8, 80, 5)
+    candidates = [
+        item
+        for item in DeterministicPlanner().candidates(facts)
+        if item.deployable and item.provider_ref == "optimized-baseline"
+    ][:3]
+    winner, runner_up, third = (item.id for item in candidates)
+    planner = OpenAICompatiblePlanner("http://provider", "planner")
+
+    async def complete(_client, **_kwargs):
+        return json.dumps(
+            {
+                "candidate_id": winner,
+                "candidate_ids": [third, winner, runner_up],
+                "scores": dict(zip((winner, runner_up, third), scores_by_rank, strict=True)),
+                "confidence": 0.8,
+                "rationale": "Selected the first configuration.",
+            }
+        )
+
+    monkeypatch.setattr(planner, "_complete_with_progress", complete)
+
+    decision, ranked = asyncio.run(planner.recommend(facts, candidates))
+
+    fallbacks = [third, runner_up] if scores_by_rank[0] == 0 else [runner_up, third]
+    assert decision.candidate_id == winner
+    assert decision.fallback_candidate_ids == fallbacks
+    assert [item.id for item in ranked] == [winner, *fallbacks]
+    assert ranked[0].score == 1
+
+
+def test_ai_rejects_winner_missing_from_the_scored_shortlist(monkeypatch):
+    facts = PlanningFacts(8, 80, 5)
+    candidates = [
+        item
+        for item in DeterministicPlanner().candidates(facts)
+        if item.deployable and item.provider_ref == "optimized-baseline"
+    ][:2]
+    winner, alternative = (item.id for item in candidates)
+    planner = OpenAICompatiblePlanner("http://provider", "planner")
+
+    async def complete(_client, **_kwargs):
+        return json.dumps(
+            {
+                "candidate_id": winner,
+                "candidate_ids": [alternative],
+                "scores": {alternative: 1},
+                "confidence": 0.8,
+                "rationale": "Selected a candidate missing from the shortlist.",
+            }
+        )
+
+    monkeypatch.setattr(planner, "_complete_with_progress", complete)
+
+    with pytest.raises(OpenAIPlannerError, match="selected an invalid candidate"):
+        asyncio.run(planner.recommend(facts, candidates))
+
+
 def test_fractional_latency_targets_round_trip_without_integer_serialization_warnings():
     facts = normalize_planning_facts(
         PlanningFacts(8, 32, 1, ttft_slo_ms=12.5, tpot_slo_ms=1.25, end_to_end_latency_slo_ms=125.5),
@@ -391,11 +451,12 @@ def test_request_budget_keeps_informative_case_before_zero_only_cases():
     assert facts.configuration_cases == (zero, useful)
 
 
-def test_request_budget_removes_tail_ranked_case_not_the_fewest_metrics(monkeypatch):
+def test_request_budget_removes_tail_ranked_case_but_keeps_shared_references(monkeypatch):
     cases = tuple(
         {
             "case_id": f"case:{index}",
             "ranking": {"policy": "workload-first-lower-latency-v1"},
+            "evidence_ids": ["benchmark:shared", f"benchmark:{index}", "public-rag:shared"],
             "measurements": [
                 {"evidence_id": f"public-rag:{index}-{metric}", "metric": metric, "value": "10", "unit": "ms"}
                 for metric in (("ttft",) if index == 0 else ("ttft", "latency"))
@@ -403,7 +464,14 @@ def test_request_budget_removes_tail_ranked_case_not_the_fewest_metrics(monkeypa
         }
         for index in range(2)
     )
-    facts = PlanningFacts(8, 80, 8, configuration_cases=cases)
+    facts = PlanningFacts(
+        8,
+        80,
+        8,
+        configuration_cases=cases,
+        public_rag_evidence=({"evidence_id": "public-rag:shared"},),
+        evidence_ids=("benchmark:shared", "benchmark:0", "benchmark:1", "public-rag:shared"),
+    )
 
     def validate(_settings, request, *, completion_tokens):
         if len(request["cases"]) > 1:
@@ -417,6 +485,11 @@ def test_request_budget_removes_tail_ranked_case_not_the_fewest_metrics(monkeypa
         completion_tokens=8192,
     )
     assert selected.configuration_cases == (cases[0],)
+    assert selected.evidence_ids == ("benchmark:shared", "benchmark:0", "public-rag:shared")
+    assert selected.public_rag_evidence == facts.public_rag_evidence
+    assert selected.configuration_case_status["excluded"] == dict.fromkeys(
+        ("case:1", "benchmark:1", "public-rag:1-ttft", "public-rag:1-latency"), "request_context_budget"
+    )
 
 
 def test_planner_records_only_reference_material_in_actual_budgeted_request(monkeypatch):
@@ -707,6 +780,50 @@ def test_planners_exclude_legacy_direct_vllm_candidates_from_ranking():
     assert planner.decide(facts, [legacy]).action == "cannot_satisfy"
     assert planner.score(facts, [legacy]) == []
     assert OpenAICompatiblePlanner._diverse_candidate_catalog(facts, [legacy]) == []
+
+
+def test_deterministic_evaluation_reuses_one_ranking_for_all_outputs(monkeypatch):
+    facts = PlanningFacts(8, 32, 4)
+    planner = DeterministicPlanner()
+    candidates = planner.candidates(facts)
+    expected_decision = planner.decide(facts, candidates)
+    expected_scores = planner.score(facts, candidates)
+    expected_trace = planner.ranking_trace(facts, candidates)
+    ranking_key = planner._ranking_key
+    keyed_ids = []
+
+    def track_key(facts, candidate, *args):
+        keyed_ids.append(candidate.id)
+        return ranking_key(facts, candidate, *args)
+
+    monkeypatch.setattr(planner, "_ranking_key", track_key)
+
+    assert planner.evaluate(facts, candidates) == (expected_decision, expected_scores, expected_trace)
+    assert sorted(keyed_ids) == sorted(candidate.id for candidate in expected_scores)
+    assert len(keyed_ids) > 1
+
+
+def test_ai_catalog_preserves_provider_diversity_without_assigning_scores(monkeypatch):
+    facts = PlanningFacts(8, 32, 4)
+    planner = DeterministicPlanner()
+    candidates = planner.candidates(facts)
+    ranked = planner.score(facts, candidates)
+    strongest_by_provider = {}
+    for candidate in ranked:
+        strongest_by_provider.setdefault(candidate.provider_ref, candidate)
+    strongest = list(strongest_by_provider.values())
+    limit = len(strongest) + 1
+    expected = (strongest + [candidate for candidate in ranked if candidate not in strongest])[:limit]
+    assert len(expected) == limit
+
+    def forbid_scoring(*_args):
+        pytest.fail("AI catalog does not need deterministic scores")
+
+    monkeypatch.setattr(DeterministicPlanner, "score", forbid_scoring)
+    catalog = OpenAICompatiblePlanner._diverse_candidate_catalog(facts, candidates, limit=limit)
+
+    assert [(item.id, item.slo_status) for item in catalog] == [(item.id, item.slo_status) for item in expected]
+    assert all(item.score is None for item in catalog)
 
 
 def test_candidates_use_requested_utilization_for_capacity_and_configuration():
@@ -2197,10 +2314,10 @@ def test_openai_compatible_planner_uses_anthropic_messages_api_when_configured(m
     assert "rank a feasible higher-replica candidate above the resource-preferred candidate" in system_prompt
     assert "GPU memory pressure" in system_prompt
     assert "baseline-vllm" not in system_prompt
-    assert "optimized-baseline: vLLM with llm-d prefix-affinity" in system_prompt
-    assert "pd-disaggregation: separate prefill and decode roles" in system_prompt
-    assert "tiered-prefix-cache: vLLM with tiered prefix caching that uses available CPU buffer" in system_prompt
-    assert "to relieve GPU VRAM pressure" in system_prompt
+    assert "optimized-baseline (agg): aggregated vLLM deployment" in system_prompt
+    assert "pd-disaggregation (disagg): separate prefill and decode roles" in system_prompt
+    assert "native_cpu_cache_gib" in system_prompt
+    assert "prefix_routing" in system_prompt
     assert "historical_benchmarks are immutable measurements from past runs" in system_prompt
     assert "name every other returned candidate ID" in system_prompt
     assert "candidate-specific reason" in system_prompt

@@ -45,7 +45,7 @@ test('optional components remain distinguishable from enabled deployment compone
     assert.equal(graph.capabilities.find(node => node.id === 'speculation').unavailable, true);
 });
 
-test('2D projection merges combined serving, keeps cache off the request path and expands P/D', () => {
+test('2D projection merges aggregated serving, keeps cache off the request path and expands P/D', () => {
     for (const pd of [false, true]) {
         const scene = inferenceScene({ ...createBlueprint(), pd });
         const plan = optimizationFlowPlan(scene);

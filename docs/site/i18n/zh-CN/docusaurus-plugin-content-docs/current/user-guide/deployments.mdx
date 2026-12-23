@@ -15,22 +15,18 @@ description: 查找部署、确认就绪状态、查看日志并删除不再使�
 2. 在页面标题栏，点击**创建**。
 3. 按[创建部署](/user-guide/model-market)完成操作。提交后，新部署会出现在列表中。
 
-Manual 直接进入部署方案；Agentic 先提供目标选项，所有数值参数都可选。不预设请求长度、前缀复用或负载形态，
-这些是收益参考而非兼容性门槛。Agentic 选择 AI 提供方后，
-可从自然语言目标提取明确表达的定性负载特征，提取结果可见、可修改。
-未使用 AI 时依赖结构化输入；数值资源上限和性能目标不会由 AI 推测。
-
-Manual 在已支持组合中依次按 SLA 状态、P/D 决策、源码校验后的优化覆盖排序，而非选第一个能渲染的 Guide；覆盖相同时优先 P/D 组合。
-Manual 仅在你填写请求长度时限制 `--max-num-seqs`，否则由 vLLM 按空闲 KV 缓存接纳请求。
-这不等于占满集群，也不代表实测最优。不支持的组合会明确说明。
+Manual 和 Agentic 的 **Generate plan** 都优先做联合优化。
+AI 可按 **User preference（用户偏好）**给通过校验的组合打分，不修改已提交的约束。省略负载参数时，仿真会标明合成假设。
+源码与资源检查不代表性能实测。
 **Ready for your confirmation（等待确认）**给出简洁结论；检查失败时阻止部署并提供 **Retry checks（重试检查）**。
 部署确认会重新检查当前资源。
 
-固定源码中的适配器支持时，前缀亲和路由、P/D 分离和 CPU KV 卸载可以独立组合。
+固定源码中的适配器支持时，前缀亲和路由、P/D 分离和 CPU KV 卸载可以组合。
+在主机内存预算允许时，手动和 Agentic 规划都可以考虑 P/D 与 CPU KV 卸载的组合。
 P/D 加 CPU 卸载时，渲染会保留 NIXL 传输，并通过 `MultiConnector` 加入源码声明的缓存连接器；
-不支持的传输或镜像会明确报错。在主机内存预算允许时，手动和 Agentic
-规划都可以考虑 P/D 与 CPU KV 卸载的组合。对该组合进行 BLIS 精确估算需要经过验证的
+不支持的传输或镜像会明确报错。对该组合进行 BLIS 精确估算需要经过验证的
 `MultiConnector` 运行时配置；旧版运行时可能拒绝该组合。模拟不能代替部署检查。
+路由组合保留 P/D 调度配置，并使用同一固定源码版本中的亲和插件；插件或镜像不兼容会明确报错。
 
 在 Manual 的 **Estimate performance（性能估算）** 中，使用 vLLM 并同时选择 BLIS 和
 AISimulate 时，Lens 会在 **Runtime declarations（运行时声明）** 的两个 JSON 编辑框中对齐
@@ -51,8 +47,6 @@ token 数除以查询过前缀缓存的 prompt token 数。AISimulate 只统计�
 将首次准入时从 CPU 缓存复用的 token 数除以这些准入的输入 token 数。模拟器无法提供
 数值时，对应单元格显示 **Not reported**，而不是零。
 
-路由组合保留 P/D 调度配置，
-并使用同一固定源码版本中的亲和插件；插件或镜像不兼容会明确报错。
 基础注意力 KV 缓存与跨请求前缀缓存、CPU 卸载不是同一功能。
 vLLM 源码未显式配置的运行开关可在添加强制启动能力检查后配置；
 检查在选定镜像内执行，不代表运行时支持已验证。
@@ -71,7 +65,7 @@ Low latency 与可靠性目标在空闲独占域足够时使用 `ExclusiveTopolo
 推荐会遵循 Pod 放置：选择均匀分布或分散到不同节点时不推荐按节点放置 slice，要求单节点时只保留一个 slice。
 slice 面板会禁用冲突的拓扑键，显式冲突会在应用修改时报错。
 
-创建部署要求模型已在 [Model Cache](/user-guide/model-cache) 中注册。请选择同一集群上包含就绪模型及其修订版本的已注册缓存卷。高级配置编辑器仅提供 **Model Cache** 来源。serving Pod 会把缓存源内联挂载到 `/model-cache`（local-disk 使用 `hostPath`，或使用 NFS）；无需按命名空间的存储 claim 或绑定步骤。对于本地磁盘存储，Lens 不会把 Pod 固定到节点，因此同一目录必须存在于每个可调度节点；请在部署前同步新节点（推荐 NFS）。Pod Security admission 为 `baseline` 时阻止内联 hostPath，为 `restricted` 时同时阻止 hostPath 和 NFS；部署预检会检查命名空间标签且绝不修改它们。常规 Provider 渲染会配置带只读缓存挂载的离线服务。请先在 Model Cache 中下载或修复缓存，然后再创建或重试部署。
+创建部署要求模型已在 [Model Cache](/user-guide/model-cache) 中注册。请选择同一集群上包含就绪模型及其修订版本的已注册缓存卷。高级配置编辑器仅提供 **Model Cache** 来源。对于本地磁盘存储，请在部署前同步新节点。常规 Provider 渲染会配置带只读缓存挂载的离线服务。请先在 Model Cache 中下载或修复缓存，然后再创建或重试部署。
 
 缓存检查遵循当前启用的服务角色：P/D 会分别检查 Prefill 和 Decode；其他 Provider 使用 Decode。每个角色默认使用修订版本 `main`。显式指定的 tokenizer 也必须在同一缓存卷中处于就绪状态；除非提供了 `tokenizer-revision`，否则其修订版本默认与对应角色的模型修订版本一致。存在冲突的依赖参数会被拒绝。在继续部署前，渲染后的模型和 tokenizer 参数必须与已检查的依赖项匹配。
 
@@ -238,36 +232,31 @@ Lens 为模型服务器 Pod 设置 **120 秒**终止宽限期和 **5 秒** preSt
 
 需要让应用调用已就绪的部署时，继续[发布模型服务](/tutorials/publish-a-model-service)。
 
-## 配置和审阅 Manual 或 Agentic 方案
+## 配置和审阅部署方案
 
 页面最上方是部署设置卡片：集群、部署名称、模型缓存和 Pod 放置。
 存在就绪集群时会预选，部署名称自动生成，模型缓存自动检查。
 四项均可在卡片内直接编辑，徽标显示模型缓存状态；模型缓存未就绪时可点击 **Prepare model cache** 准备模型文件。
-然后在 **Planning mode** 中选择 **Manual** 或 **Agentic**。**Workload & limits** 始终可见且可选，
-占位符显示计算出的默认值（模型上下文长度、全部空闲加速卡、按完整上下文估算 KV），留空即使用默认值；
-**Reset to defaults** 清除全部覆盖值。
-两种模式都不要求先填写硬件规格或选择 Guide。
+点击 **Generate plan**（Manual）或 **Generate plan with AI**（Agentic），搜索兼容的优化与服务组合。
+无需选择 Guide；候选必须通过固定源码编排和资源检查。
 
 Manual 默认勾选 CPU KV offload 和前缀感知路由作为自动优化，而不是 **Required**。
 规划器会在拓扑、硬件、固定源码和资源检查支持时尝试启用；不兼容时仍可选择不含这些优化的候选。
 Prefill / Decode 分离也为 **Automatic**，因此聚合与分离服务都可参与比较。取消勾选会明确排除该优化。
 已保存方案的要求保持不变。
-
-**Generate plan**（Manual）在兼容时启用勾选的核心优化，并进入配置审阅。
-**Optimize for** 在同一入口页为两种模式提供 Balanced、Low latency、High throughput：
-Manual 据此选择拓扑，Agentic 还会据此排序优化方案。
-点击 **Generate plan with AI**（Agentic）直接进入生成的方案，没有额外问卷页。保留 Balanced 即可不填参数继续；恢复已有方案时保留其他已支持目标。
-Agentic 需要 AI 提供方，没有时 Agentic 选项不可用。AI 请求失败时规划停止并显示原因，
-可点击 **Use Manual plan** 用相同输入生成 Manual 方案。两者都不代表已经获得实测最优解。
+点击 **Generate plan** 创建 Manual 方案；**Optimize for** 为两种模式提供 Balanced、Low latency 和 High throughput。
+**Generate plan with AI** 创建 Agentic 方案，直接打开生成的方案，无需中间问卷。
+Agentic 需要已配置的 AI 提供方；请求失败时会显示原因，可用相同输入选择 **Use Manual plan**。
+Agentic 推荐有性能缺口时，部署前须审阅并确认当前配置的缺口；这与确认部署预检中的未知项不同。
 
 资源限制、负载、请求长度和 SLA 目标默认收起且可选。两种模式都支持平均输入/输出 token 和 P95 TTFT/TPOT SLA 目标；
 **Load target（负载目标）**开关在并发与 QPS 之间二选一。Agentic 的共享提示词和长输入提示由 AI 从目标推断，规划后可在 Deployment settings 中修正。Manual 另有 **Optimizations（优化）**勾选列表，取消勾选的项会成为禁止的优化。
-P/D 为 **Automatic** 时，填写请求形态可供 AIC 比较分离与合并部署；在部署设置中改为 **Required** 会排除合并部署。留空保持未指定，重新编辑时已保存的约束会展开显示。
+P/D 为 **Automatic** 时，填写请求形态可供 AIC 比较分离与合并部署；在部署设置中改为 **Required** 会排除合并部署。
 
-Manual 默认运行 AISimulate 联合搜索，独立比较 CPU KV offload 和 Dynamo 前缀路由。关闭其中一项优化会将其排除；同时关闭两项，或禁用引擎前缀缓存，则沿用常规 Manual 规划。**Shared input prefix (%)**（1–99）可选设置仿真的共享前缀比例；未填写的负载字段使用合成默认值，填写平均 token 数与负载目标可进一步细化搜索。多个张量并行度使用相同的主机缓存块预算，且 AISimulate 确认所生成的 KV 布局时，Lens 对每种服务拓扑和 offload 设置只搜索一次；否则逐个张量并行度搜索。P/D 候选仍对 Prefill 和 Decode 使用相同的张量并行度。**Balanced** 最大化每张加速卡的输出吞吐量，**Low latency** 最小化平均端到端延迟，**High throughput** 最大化总输出吞吐量。P95 延迟目标为可选项，填写后会约束仿真候选。源码校验会保留候选的拓扑以及其 offload 与路由选择；当选中前缀路由时，实际部署使用 llm-d 精确前缀路由（而非 Dynamo）。清单校验通过不代表部署满足延迟 SLA。
-
-方案标题突出 **Manual plan** 或 **Agentic plan**，同时显示模型和集群。
-**Change setup**返回设置，后端已有方案仍按原模式与目标保存。
+Manual 默认运行 AISimulate 联合搜索，分别比较 CPU KV offload 与 Dynamo 前缀路由的可用开关组合；取消其中一项只会排除对应搜索维度。两项都取消或关闭引擎前缀缓存时，改用常规 Manual 规划。联合搜索即使未填写负载也会使用并标明合成默认值；不支持联合仿真的硬件或约束会说明原因并继续检查兼容组合，已执行搜索没有匹配结果时不会回退到普通拓扑。
+未填写共享前缀比例时，优先使用负载画像中的比例，否则使用 0%。多个张量并行度共用主机缓存块预算且 AISimulate 确认 KV 布局时，每种服务拓扑与卸载设置的组合只搜索一次；否则逐个并行度搜索。P/D 候选的 Prefill 和 Decode 使用相同的张量并行度。P95 延迟目标填写后会约束仿真候选。
+**Balanced** 最大化每卡输出吞吐量，**Low latency** 最小化平均端到端延迟，**High throughput** 最大化总输出吞吐量。最少加速卡目标需要固定负载和延迟目标。实际部署仍使用 llm-d 精确前缀路由；源码校验保留规划拓扑及所选 offload/路由功能，但不代表部署满足延迟 SLA。
+重新编辑时会显示已保存的约束。方案标题突出 **Manual plan** 或 **Agentic plan**，同时显示模型和集群；点击 **Change setup** 返回设置，已保存方案仍按原模式和目标保存。
 **Serving flow（服务流程）**使用横向 Request → Endpoint selection → Prefill → Decode → Response 主路径。
 聚合服务把两个计算阶段放入同一个 Model server 边界，P/D 使用独立边界。
 缓存索引、KV 缓存、计算配置和服务管理连接到实际作用的阶段。
@@ -286,8 +275,6 @@ Recipe setting（通过配方参数调整）和 Unavailable（该源码版本没
 用 Kustomize 渲染固定版本的 Guide 源码、拉取并模板化 Helm chart、绑定模型缓存，再检查设备与内存。
 完成后可通过方案标题栏的 **Planning log** 重新查看同一时间线。
 
-Manual 与 Agentic 相互独立：Manual 方案中没有 Agentic 入口。如需使用 Agentic，请返回设置页在 **Planning mode** 中选择；
-之前的方案会被保留，可在设置页恢复。
 新建议仍需资源检查和明确部署确认，不代表性能实测结果。
 
 **Review & deploy** 中的 **Guides** 标签页
@@ -307,10 +294,10 @@ P/D 变化作为独立候选比较，或在编辑器中明确启用，此时会�
 Router 的受限认证 RBAC 随部署命名空间管理，清理时也会等待这些资源被垃圾回收；
 所有权冲突会明确报错，不会覆盖已有授权。
 
-Manual 不以负载收益为门槛，按固定优先级启用所有兼容的源码优化：前缀缓存、分块预填充、前缀亲和、
+共用规划器不以负载收益为门槛，按固定优先级启用兼容的源码优化：前缀缓存、分块预填充、前缀亲和、
 负载路由、精确缓存索引、CPU KV 缓存、流量控制。两项互斥时保留优先级更高的一项，另一项说明被哪项阻止；
 关闭该项即可切换。明确排除项和用户编辑会保留。外部前置条件、未确定的选项及资源检查仍会限制生成。
-Agentic 只启用预期有助于所选目标的优化，其余兼容项保持可用并说明原因。两种模式都不自动安装外部前置依赖。
+规划器不自动安装外部前置依赖。
 关闭但兼容的优化提供 **Enable and edit parameters（启用并编辑参数）**。
 **Apply changes and check resources（应用修改并检查资源）**生成新的已审阅源码快照；
 未应用修改会阻止部署。改变优化选择时，不相关的最终参数编辑会合并到新渲染资源中；
@@ -355,9 +342,9 @@ Lens 自动选择 **Inference Service（推理服务）**，优先 gateway/route
 在流程图中启用或禁用受支持的优化效果相同，两者保持同步。
 仅方案实际应用的优化处于勾选状态；未应用的优化在所在行显示状态和原因。表格同时列出随 Guide 配方启用的优化（如 token 负载评分、P/D 分离使用的 KV 传输）并附简要说明，
 勾选、设置和计数方式相同。取消勾选 KV 传输会关闭 Prefill / Decode 分离；其他 Guide 优化在源码流程中切换并立即应用。
-Agentic 方案还显示 **Plan（方案）**、**Alternatives（候选方案）**和 **Benchmark tests（基准测试）**标签。候选方案比较已审阅的源码配置及证据。
+有多个候选时，部署方案提供 **Alternatives（候选方案）**，用于比较已审阅的源码配置及证据。方案也提供 **Benchmark tests（基准测试）**。
 
-Agentic 提供独立可选的 **Benchmark tests（基准测试）** 视图，在此准备允许测试的计划，
+**Benchmark tests（基准测试）** 是独立可选视图，在此准备允许测试的计划，
 再选择负载并单独确认执行。加速器上限默认
 来自规划约束或发现的容量；容量未知时需要明确填写。已有测试恢复其记录的负载和预算。
 提交前检查重复次数所需预算、资源上限和数值范围。测试中断或清理失败时，必须先完成清理
@@ -366,6 +353,7 @@ Agentic 提供独立可选的 **Benchmark tests（基准测试）** 视图，在
 源码方案必须先使用 **Check all source candidates（检查全部源码候选）**渲染候选，
 并为每个已选候选选择其审阅过的推理 Service。缓存变体必须在指南配置中编辑并渲染，
 测试不会悄悄添加未经审阅的 native 缓存变体。选择实测优胜方案会恢复其准确源码配置。
+如果源码校验改选通过检查的备选方案，决策会说明源码校验的选定结果，不沿用原首选方案的 AI 理由或证据。
 
 预算包含 **Winner confirmation repetitions（优胜方案复测次数）**，默认 1 次：
 比较结束后重新部署领先候选，使用相同负载独立测量。两个候选各重复两次、再复测一次，
@@ -393,7 +381,6 @@ Guide 可用、配置兼容、运行机制有效和性能收益已验证是不�
 **Change workload & limits（修改负载与限制）** 显示发现的容量与当前上下文设置，不虚构流量值。
 加速器限制会影响哪些组合能够容纳；请求长度与并发用于细化容量估计；
 QPS 和延迟设置性能目标。留空不增加约束，点击 **Rebuild plan（重建方案）** 应用覆盖值。
-Manual 不再显示单独无意义的 **Plan** 导航按钮。
 在成功生成替代方案前保留当前方案；
 **Keep existing plan（保留现有方案）** 返回原方案。新配置修订需要重新审阅。
 **Back to edit** 返回方案。
@@ -549,9 +536,9 @@ Overview 和 3D 分别展示每个角色的传输及本地 CPU 缓存。Agentic 
 
 - **管理员 kubeconfig**：当所有必需的命名空间、工作负载、RBAC 和 Lease 检查均通过时，部署直接继续，无需额外步骤。
 - **非管理员（`edit`）kubeconfig**：如果已声明的命名空间或其命名空间级 RBAC 缺失，Lens 会暂停在**编排平台管理员命名空间初始化**阶段，并生成一份自包含、幂等的 bash 初始化脚本（不包含任何明文密钥）。
-  1. 下载或复制该初始化脚本并交由编排平台管理员运行。脚本为命名空间授权：面向检测到的 kubeconfig 身份（或在无法自动检测时使用显式主体覆盖）创建命名空间级 `Role` 与 `RoleBinding`、按命名空间的 EPP `system:auth-delegator` `ClusterRoleBinding`，以及非密钥的 `lens-deployment-bootstrap` 标记 `ConfigMap`。RoleBinding 仅在不存在时创建，绝不会覆盖手工添加了额外主体的绑定。Model Cache 存储采用内联挂载，因此初始化脚本不创建存储 PV 或 PVC，Re-check 也不会等待按命名空间的 claim。
+  1. 下载或复制该初始化脚本并交由编排平台管理员运行。脚本为命名空间授权：面向检测到的 kubeconfig 身份（或在无法自动检测时使用显式主体覆盖）创建命名空间级 `Role` 与 `RoleBinding`、按命名空间的 EPP `system:auth-delegator` `ClusterRoleBinding`、在配置存储时创建可选的静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及非密钥的 `lens-deployment-bootstrap` 标记 `ConfigMap`。RoleBinding 仅在不存在时创建，绝不会覆盖手工添加了额外主体的绑定。
   2. 点击 **Re-check & Deploy** 验证初始化标记与权限。
-  3. 验证通过后，Lens 会将工作负载部署到已声明的命名空间，在配置了 HF token 时从集群 Lens 命名空间复制 `HF_TOKEN`，并启用命名空间级 `ServiceMonitor`/`PodMonitor` 资源。
+  3. 验证通过后，Lens 会将工作负载部署到已声明的命名空间，在配置了 HF token 时从集群 Lens 命名空间复制 `HF_TOKEN`，并启用命名空间级 `ServiceMonitor`/`PodMonitor` 资源。挂载存储卷时，Re-check 会短暂等待刚创建的 satellite PVC 绑定；一旦 PVC 为 Bound，即使无法读取集群级 PV，也不会再为该存储卷产生就绪警告。
 
 同一个初始化标记由权限预检、池可用性检查和部署时回退共同信任。在池命名空间内，
 同一物理集群的其他 Lens 注册写入的标记仍然有效；非池命名空间仍会拒绝不同的集群 ID。

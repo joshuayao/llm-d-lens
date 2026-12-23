@@ -542,30 +542,61 @@ def test_compare_requires_all_candidates_and_rejects_midflight_revisions(workflo
     assert run.configuration_plan.source_bundle is None
 
 
-def test_agentic_preserves_selected_candidate_instead_of_maximizing_coverage(workflow):
+def test_ai_assisted_plan_uses_same_source_coverage_selection(workflow):
     service, run, proposals = workflow
     run.request.planning_mode = "agentic"
-    result = asyncio.run(
-        source.render_source_plan(
-            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
-        )
-    )
-    assert result.selected_candidate.id == "a"
-    assert len(result.configuration_plan.source_candidates) == 2
-
-
-def test_agentic_can_select_a_checked_alternative_with_explicit_reason(workflow):
-    service, run, proposals = workflow
-    run.request.planning_mode = "agentic"
-    proposals[0]["error"] = "This source variant has unsupported prerequisites."
     result = asyncio.run(
         source.render_source_plan(
             service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
         )
     )
     assert result.selected_candidate.id == "b"
-    assert "first recommendation failed" in result.configuration_plan.validation["warnings"][-1]
-    assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate_id"] == "a"
+    assert len(result.configuration_plan.source_candidates) == 2
+
+
+@pytest.mark.parametrize("reject_first", [False, True])
+def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_choice(workflow, reject_first):
+    service, run, proposals = workflow
+    run.request.planning_mode = "agentic"
+    run.planner = "openai-compatible"
+    run.decision = PlannerDecision(
+        action="select_candidate",
+        candidate_id="a",
+        fallback_candidate_ids=["b"],
+        confidence=0.9,
+        rationale="AI prefers candidate a based on its benchmark.",
+        evidence_ids=["benchmark:first"],
+        reference_material_ids=["case:first"],
+    )
+    run.decision_evidence_ids = ["cluster-overview:cluster", "benchmark:first"]
+    run.decision_metadata = service._decision_metadata(run.planner, None, 2)
+    if reject_first:
+        proposals[0]["error"] = "This source variant has unsupported prerequisites."
+    result = asyncio.run(
+        source.render_source_plan(
+            service, run.id, source.SourcePlanRequest(revision=1, compare=True, candidates=proposals), None
+        )
+    )
+    assert result.decision.candidate_id == result.selected_candidate.id
+    if reject_first:
+        assert result.selected_candidate.id == "b"
+        assert "Source checks selected compatible alternative b." in result.decision.rationale
+        assert run.decision.rationale not in result.decision.rationale
+        assert result.decision.evidence_ids == result.decision_evidence_ids == []
+        assert result.decision.reference_material_ids == []
+        assert result.decision.confidence == 0
+        assert "Source" in result.decision_metadata.selection_method
+        assert "first recommendation failed" in result.configuration_plan.validation["warnings"][-1]
+        assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate_id"] == "a"
+        assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate"]["replicas"] == 1
+        assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate"]["provider_ref"] == (
+            "optimized-baseline"
+        )
+    else:
+        assert result.selected_candidate.id == "a"
+        assert result.decision.rationale == run.decision.rationale
+        assert result.decision.evidence_ids == run.decision.evidence_ids
+        assert result.decision_evidence_ids == run.decision_evidence_ids
 
 
 def test_memory_and_required_exclusion_use_final_manifest(workflow):

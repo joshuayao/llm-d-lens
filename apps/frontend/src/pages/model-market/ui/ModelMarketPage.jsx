@@ -1,20 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Copy, Database, Download, HardDrive, Layers, Network, Pencil, RefreshCw, Rocket, Search, Server, SlidersHorizontal, Sparkles, Tag, Wrench } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Copy, Database, Download, HardDrive, Layers, Network, Pencil, RefreshCw, Rocket, Search, Server, SlidersHorizontal, Tag, Wrench } from 'lucide-react';
 import { MODELS, CONTEXT_BUCKETS, PARAMETER_BUCKETS, TOKEN_LIMIT_BUCKETS, INPUT_MODALITIES, OUTPUT_MODALITIES, defaultServing, filterCatalogModels, formatParameterCount, formatTokenCount, modalityLabel, normalizePrecision, publisherFacets, taskLabel } from '@repo/shared/catalog';
 import { useModelCatalog } from '../../../shared/lib/useModelCatalog';
 import CatalogModelEditor from './CatalogModelEditor';
 import ModelParametersForm from './ModelParametersForm';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { Badge, Button, Checkbox, EmptyState, Input, Modal, ModuleHeader, ModulePage, MultiSelectDropdown, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
+import { Badge, Button, Checkbox, EmptyState, Input, Modal, ModuleHeader, ModulePage, MultiSelectDropdown, Panel, Select, Spinner, StorageVolumeSelect, ToggleGroup } from '../../../shared/ui';
 import { cn } from '../../../shared/lib/cn';
 import { PickerSelect } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { listStorageVolumes } from '../../storage';
 import { listModelCacheEntries, modelCacheActionKind, modelCacheCardState, modelCacheStatusTone, modelCacheSyncEntry, orderCachedFirst, resolveModelCacheVolume } from '../../model-cache';
 import { AgenticDeploymentWorkspace, AutoscalingControl, autoscalingRequested, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, requirementsFromRun, servingArguments } from '../../deployment';
+import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from '../../deployment/ui/AgenticPlanningControls';
 import { useAuth } from '../../auth';
-import { listAIProviders } from '../../ai-providers';
 import { consumePendingModelMarketCluster } from '../model/transfer';
 import { standardRecommendation } from '../model/standardRecommendation';
 import PodPlacementControl from '../../../shared/ui/PodPlacementControl';
@@ -355,15 +355,18 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [formError, setFormError] = useState('');
     const clearLoadError = useCallback(source => setLoadErrors(current => (current[source] ? { ...current, [source]: '' } : current)), []);
     const recordLoadError = useCallback((source, message) => setLoadErrors(current => ({ ...current, [source]: message })), []);
-    const loadError = ['clusters', 'providers', 'overview', 'volumes', 'entries'].map(key => loadErrors[key]).filter(Boolean).join('; ');
-    const [mode, setMode] = useState('manual'), [draft, setDraft] = useState(null);
+    const loadError = ['clusters', 'overview', 'volumes', 'entries'].map(key => loadErrors[key]).filter(Boolean).join('; ');
+    const [draft, setDraft] = useState(null);
     const [objective, setObjective] = useState('balanced');
     const [placement, setPlacement] = useState('prefer-same-node'), [placementNode, setPlacementNode] = useState('');
     const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '', sharedPrefixPercent: '', requestTtftMs: '', requestTpotMs: '' });
     const [allowAdmission, setAllowAdmission] = useState(false);
     const [loadTarget, setLoadTarget] = useState('concurrency');
     const [serving, setServing] = useState(() => defaultServing(selected));
-    const [planner, setPlanner] = useState({ provider: '', prompt: '' }), [providers, setProviders] = useState([]);
+    const [mode, setMode] = useState('manual');
+    const [planner, setPlanner] = useState({ provider: '', prompt: '' });
+    const providers = usePlanningProviders(isActive && Boolean(selected) && !draft && mode === 'agentic');
+    const provider = selectedPlanningProvider(providers, planner.provider);
     const [forbidden, setForbidden] = useState([]), [choices, setChoices] = useState([]);
     const [autoscaling, setAutoscaling] = useState(false);
     const [workloadInitiallyOpen, setWorkloadInitiallyOpen] = useState(false);
@@ -396,18 +399,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     }, [pendingCluster, clearLoadError, recordLoadError]);
     useEffect(() => { if (isActive) loadClusters(); }, [loadClusters, isActive]);
     useEffect(() => {
-        if (!isActive) return undefined;
-        let active = true;
-        listAIProviders().then(items => {
-            if (!active) return;
-            setProviders(items);
-            clearLoadError('providers');
-            setPlanner(current => (current.provider || !items.length ? current : { ...current, provider: items[0].id }));
-        }).catch(failure => { if (active) recordLoadError('providers', `Unable to load AI providers: ${failure.message}`); });
-        return () => { active = false; };
-    }, [isActive, clearLoadError, recordLoadError]);
-    useEffect(() => {
-        if (!isActive || !selected || mode !== 'manual') return undefined;
+        if (!isActive || !selected) return undefined;
         let active = true;
         const timer = setTimeout(() => {
             previewOptimizations({
@@ -485,11 +477,25 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const selectedCardState = selected ? modelCacheCardState({ cacheTarget, entriesState, model: selected }) : null;
     const cacheReady = selectedCardState?.status === 'ready';
     const checkingCache = selectedCardState?.status === 'checking';
-    const choose = model => { setFormError(''); setSelected(model); setDescription(''); setDraft(null); setMode('manual'); setPreviousPlans([]); setServing(defaultServing(model)); setForbidden([]); setAllowAdmission(false); setAutoscaling(false); setWorkloadInitiallyOpen(false); };
+    const choose = model => {
+        setFormError('');
+        setSelected(model);
+        setDescription('');
+        setDraft(null);
+        setMode('manual');
+        setPlanner(current => ({ ...current, prompt: '' }));
+        setPreviousPlans([]);
+        setServing(defaultServing(model));
+        setForbidden([]);
+        setAllowAdmission(false);
+        setAutoscaling(false);
+        setWorkloadInitiallyOpen(false);
+    };
     const syncSetupFromRun = run => {
         if (!run?.request) return;
         const restored = requirementsFromRun(run);
         const nextAutoscaling = autoscalingRequested(restored) || Boolean(run.configuration_plan?.source_draft?.autoscalingEnabled);
+        const nextMode = run.request.planning_mode || (run.request.ai_provider_id || restored.plannerPrompt ? 'agentic' : 'manual');
         const defaultMaxLen = standardRecommendation(selected, hardware).maxModelLen;
         const nextWorkload = {
             contextLength: run.request.max_model_len != null && run.request.max_model_len !== defaultMaxLen ? String(run.request.max_model_len) : '',
@@ -505,6 +511,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             requestTpotMs: restored.requestTpotMs || '',
         };
         const nextAllowAdmission = !nextAutoscaling && Boolean(restored.allowStreamingAdmission);
+        setMode(nextMode);
         setAutoscaling(nextAutoscaling);
         setAllowAdmission(nextAllowAdmission);
         setWorkload(nextWorkload);
@@ -512,12 +519,10 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         else if (restored.concurrency) setLoadTarget('concurrency');
         if (OBJECTIVES.some(item => item.value === restored.objective)) setObjective(restored.objective);
         setForbidden(restored.forbiddenFeatures || []);
-        if (run.request.ai_provider_id || restored.plannerPrompt) {
-            setPlanner(current => ({
-                provider: run.request.ai_provider_id || current.provider,
-                prompt: restored.plannerPrompt,
-            }));
-        }
+        setPlanner(current => ({
+            provider: run.request.ai_provider_id || current.provider,
+            prompt: restored.plannerPrompt,
+        }));
         setWorkloadInitiallyOpen(nextAutoscaling || nextAllowAdmission || Object.values(nextWorkload).some(Boolean));
     };
     const begin = event => {
@@ -531,7 +536,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         });
         if (invalid) { setFormError(invalid[0] === 'sharedPrefixPercent' ? 'sharedPrefixPercent must be a whole number between 1 and 99.' : `${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
         if (!autoscaling && allowAdmission && !(workload.requestTtftMs && workload.requestTpotMs)) { setFormError('SLO-aware admission needs both the TTFT and TPOT request budgets.'); return; }
-        if (mode === 'agentic' && !planner.provider) { setFormError('Agentic planning requires an AI provider. Add one under AI Providers, or use Manual.'); return; }
+        if (mode === 'agentic' && !provider) { setFormError('Select an AI provider or switch back to Manual.'); return; }
         const plannerPrompt = mode === 'agentic' ? planner.prompt.trim() : '';
         let vllmArguments;
         try { vllmArguments = servingArguments(serving, selected.vllmArguments || []); }
@@ -546,12 +551,15 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             contextLength: contextLength ? Number(contextLength) : defaults.maxModelLen, gpuMemoryUtilization: 0.9,
             maxNumSeqs: 256, maxNumBatchedTokens: 8192, vllmArguments,
             placementReplicas: placement, placementNodeLabel: placement === 'same-node' && placementNode ? { key: 'kubernetes.io/hostname', value: placementNode } : null,
-            initialProvider: mode === 'agentic' ? planner.provider : '',
+            initialProvider: mode === 'agentic' ? provider : '',
+            planningMode: mode,
             initialRequirements: {
                 ...Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== '')),
                 requiredFeatures: autoscaling ? ['autoscaling'] : [],
                 ...(!autoscaling && allowAdmission ? { allowStreamingAdmission: true, requestTtftMs, requestTpotMs } : {}),
-                ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden, sharedPrefixPercent }),
+                ...(mode === 'agentic' ? { plannerPrompt } : {}),
+                forbiddenFeatures: forbidden,
+                ...(mode === 'manual' ? { sharedPrefixPercent } : {}),
             },
         });
     };
@@ -651,7 +659,8 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         const previous = previousPlans.at(-1);
         if (!previous) return;
         setPreviousPlans(current => [...current.slice(0, -1), ...(draft && run?.id ? [{ mode, draft: { ...draft, resumeRunId: run.id } }] : [])]);
-        setMode(previous.mode); setDraft(previous.draft);
+        setMode(previous.mode || previous.draft.planningMode || 'manual');
+        setDraft(previous.draft);
     };
     const workloadField = (key, label, placeholder, max) => <label key={key} className="block text-xs font-medium text-theme-text">{label}<Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={workload[key]} placeholder={placeholder} onChange={event => setWorkload(current => ({ ...current, [key]: event.target.value }))} /></label>;
     const customCount = Object.entries(workload).filter(([key, value]) => Boolean(value) && (mode === 'manual' || key !== 'sharedPrefixPercent')).length;
@@ -664,7 +673,9 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         const effective = new Map(servingArguments(serving).map(item => [item.name, item.value]));
         toolSummary = effective.get('enable-auto-tool-choice') === 'true' ? `Tool calling on · ${effective.get('tool-call-parser')}` : 'Tool calling off';
     } catch { /* Invalid settings are reported when the user generates a plan. */ }
-    const restoreLabel = previousPlans.length ? `Back to ${previousPlans.at(-1).mode === 'manual' ? 'Manual' : 'Agentic'} plan` : '';
+    const restoreLabel = previousPlans.length
+        ? `Back to ${previousPlans.at(-1).mode === 'manual' ? 'Manual' : 'Agentic'} plan`
+        : 'Back to saved plan';
     const Workspace = mode === 'manual' ? ManualDeploymentWorkspace : AgenticDeploymentWorkspace;
     return <ModulePage contentClassName="mx-auto flex max-w-7xl flex-col gap-5">
         {!draft && <ModuleHeader icon={Rocket} title="Create deployment" />}
@@ -672,10 +683,10 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         {!allowed ? <EmptyState title="Your role cannot create deployments" message="Use an existing deployment or request deployment-create permission." action={<Button onClick={() => onNavigate('optimization-deployments')}>Open Deployments</Button>} /> : draft ? <>
             <Workspace key={`${mode}:${draft.clusterId}:${draft.model}:${draft.deploymentName}:${draft.planningAttemptId || 'initial'}`} mode={mode} embedded draft={draft} onBack={run => {
                 if (run) syncSetupFromRun(run);
-                if (run?.id) setPreviousPlans(current => [...current.filter(item => item.draft?.resumeRunId !== run.id), { mode, draft: { ...draft, resumeRunId: run.id } }]);
+                const completedMode = run?.request?.planning_mode || mode;
+                if (run?.id) setPreviousPlans(current => [...current.filter(item => item.draft?.resumeRunId !== run.id), { mode: completedMode, draft: { ...draft, planningMode: completedMode, resumeRunId: run.id } }]);
                 setDraft(null);
             }}
-                onSwitchToManual={mode === 'agentic' ? () => { setMode('manual'); setDraft({ ...draft, initialProvider: '', resumeRunId: undefined, planningAttemptId: crypto.randomUUID() }); } : undefined}
                 onRestorePlan={previousPlans.length ? restorePlan : undefined} restoreLabel={restoreLabel} onDeploymentStarted={run => { sessionStorage.setItem(HIGHLIGHT_DEPLOYMENT_KEY, run?.request?.deployment_name || draft.deploymentName); onNavigate('optimization-deployments'); }} />
         </> : <form onSubmit={begin} onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} className="space-y-5">
             {previousPlans.length > 0 && <Panel padding="sm" tone="soft" className="flex flex-wrap items-center justify-between gap-3 shadow-none"><span className="text-sm text-theme-muted">Your {previousPlans.at(-1).mode === 'manual' ? 'Manual' : 'Agentic'} plan is saved.</span><Button type="button" size="sm" variant="secondary" onClick={() => restorePlan()}><ArrowLeft size={14} />{restoreLabel}</Button></Panel>}
@@ -696,50 +707,15 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                 {!clusters.length && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border px-5 py-3 text-sm"><span className="text-theme-muted">Connect a cluster to deploy.</span><Button type="button" size="sm" variant="secondary" onClick={() => onNavigate('clusters')}>Connect cluster<ArrowRight size={14} /></Button></div>}
                 {cluster && !cacheReady && !loadingStorage && !checkingCache && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border px-5 py-3 text-sm"><span className="text-theme-muted">Download {selected.repository} into this model cache before building a plan.</span>{canDownload && <Button type="button" size="sm" variant="secondary" onClick={() => downloadModel(selected)}>Prepare model cache<ArrowRight size={14} /></Button>}</div>}
             </Panel>
-            <Panel id="deployment-mode" padding="none" aria-label="Planning mode">
+            <Panel id="deployment-mode" padding="none" aria-label="Deployment planning">
                 <div className="space-y-6 p-5 sm:p-6">
-                    <section>
-                    <p className="deployment-section-label">Planning mode</p>
-                    <div className="mt-3 grid gap-3 md:grid-cols-2">
-                        {[
-                            ['manual', 'Manual', 'Rule-based plan, core optimizations on', <SlidersHorizontal key="manual" size={18} />,
-                                <p key="body" className="text-sm text-theme-muted">Turns on the checked llm-d optimizations when compatible; P/D separation is Auto. Edit any setting before deploying.</p>],
-                            ['agentic', 'Agentic', 'AI recommends a plan for your goal', <Sparkles key="agentic" size={18} />,
-                                providers.length ? <p key="body" className="text-sm text-theme-muted">Chooses optimizations and topology for your goal and workload.</p>
-                                    : <div key="body" className="space-y-2"><p className="text-sm text-theme-text">Requires an AI provider. Add an OpenAI-compatible provider in External providers, then return here.</p><Button type="button" size="sm" variant="secondary" onClick={event => { event.stopPropagation(); onNavigate('ai-providers'); }}>Add AI provider<ArrowRight size={14} /></Button></div>],
-                        ].map(([id, label, hint, icon, body]) => {
-                            const unavailable = id === 'agentic' && !providers.length;
-                            return <div key={id} className={cn('deployment-mode-option', unavailable ? 'is-unavailable' : 'cursor-pointer', mode === id && 'is-selected')} onClick={() => { if (!unavailable) setMode(id); }}>
-                                <Button type="button" variant="ghost" className="deployment-mode-head" aria-pressed={mode === id} disabled={unavailable} title={unavailable ? 'Add an AI provider to use Agentic planning.' : undefined} onClick={() => setMode(id)}>
-                                    <span className="deployment-mode-radio" aria-hidden="true" />
-                                    <span className="deployment-mode-icon">{icon}</span>
-                                    <span className="min-w-0"><span className="block text-base font-semibold text-theme-text">{label}</span><span className="block text-xs font-normal text-theme-muted">{hint}</span></span>
-                                </Button>
-                                <div className="deployment-mode-body">{body}</div>
-                            </div>;
-                        })}
-                    </div>
-                    </section>
-                    <section id="deployment-objective" className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 border-t border-theme-border pt-5">
+                    <section id="deployment-objective" className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
                         <div className="min-w-0">
                             <p className="deployment-section-label">Optimize for</p>
                             <p className="mt-1 text-sm text-theme-muted">{OBJECTIVE_HINTS[objective]}</p>
                         </div>
                         <ToggleGroup value={objective} onChange={setObjective} options={OBJECTIVES} />
                     </section>
-                    {mode === 'agentic' && <section id="deployment-planner" className="border-t border-theme-border pt-5">
-                        <p className="deployment-section-label"><Sparkles size={13} aria-hidden="true" />AI planner</p>
-                        <div className="mt-3 grid gap-4 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
-                            <div>
-                                <label className="block text-xs font-medium text-theme-text">AI provider<Select className="mt-1.5" aria-label="AI provider" required value={planner.provider} onChange={event => setPlanner(current => ({ ...current, provider: event.target.value }))}>
-                                    <option value="" disabled>Select an AI provider</option>
-                                    {providers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-                                </Select></label>
-                                <button type="button" className="mt-1.5 text-xs text-orange-500 underline underline-offset-2 hover:text-orange-600" onClick={() => onNavigate('ai-providers')}>Open External providers</button>
-                            </div>
-                            <label className="block text-xs font-medium text-theme-text">Goal (optional)<Textarea className="mt-1.5" rows={3} maxLength={1800} value={planner.prompt} placeholder="For example: serve document analysis with long inputs and short responses." onChange={event => setPlanner(current => ({ ...current, prompt: event.target.value }))} /></label>
-                        </div>
-                    </section>}
                     <section className="border-t border-theme-border pt-5">
                     <p className="deployment-section-label">Optional settings</p>
                     <div className="deployment-options mt-3">
@@ -761,7 +737,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     </div>
                                 </div>
                             </WorkloadGroup>
-                            <WorkloadGroup title="Request shape" hint={mode === 'manual' ? 'With mean input and output tokens, AIC compares P/D with combined serving.' : 'The AI infers prefix reuse and prefill-heavy traffic from your goal and these token counts.'}>
+                            <WorkloadGroup title="Request shape" hint="If omitted, joint search uses synthetic inputs and labels its assumptions.">
                                 <div className="grid gap-4 sm:grid-cols-2">
                                     {workloadField('inputTokens', 'Mean input tokens', 'Full context')}
                                     {workloadField('outputTokens', 'Mean output tokens', 'Full context')}
@@ -771,7 +747,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     </div>}
                                 </div>
                             </WorkloadGroup>
-                            <WorkloadGroup title="SLA targets" hint={mode === 'manual' ? 'AIC checks each candidate topology against the TTFT and TPOT targets; the plan shows whether the selected one meets them.' : 'Requirements, not predicted results. Blank targets stay unspecified.'}>
+                            <WorkloadGroup title="SLA targets" hint="Requirements, not predicted results. Blank targets stay unspecified.">
                                 <div className="grid gap-4 sm:grid-cols-2">
                                     {workloadField('ttftMs', 'P95 TTFT target (ms)', 'No target')}
                                     {workloadField('tpotMs', 'P95 TPOT target (ms)', 'No target')}
@@ -786,14 +762,14 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                             {(customCount > 0 || autoscaling || allowAdmission) && <Button type="button" size="xs" variant="ghost" onClick={() => { setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, '']))); setAutoscaling(false); setAllowAdmission(false); }}>Reset to defaults</Button>}
                         </div>
                     </details>
-                    {mode === 'manual' && <details id="deployment-optimizations" className="deployment-workload">
+                    <details id="deployment-optimizations" className="deployment-workload">
                         <OptionSummary icon={<Layers size={15} aria-hidden="true" />} title="Optimizations"
                             detail={forbidden.length ? `${forbidden.length} turned off` : 'Core llm-d optimizations on'} />
                         <div className="deployment-workload-body space-y-3">
-                            <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements. Source and resource checks determine whether they are applied. Other checked optimizations follow the same compatibility checks; unchecked optimizations are excluded.</p>
+                            <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing start selected as automatic optimizations for aggregated or disaggregated serving, not as requirements. Source and resource checks determine whether they are applied. Other checked optimizations follow the same compatibility checks; unchecked optimizations are excluded.</p>
                             <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} locked={autoscaling ? ['pd_disaggregation'] : []} />
                         </div>
-                    </details>}
+                    </details>
                     <details id="deployment-serving" className="deployment-workload">
                         <OptionSummary icon={<Wrench size={15} aria-hidden="true" />} title="Model parameters"
                             detail={`${toolSummary} · ${JSON.stringify(serving) === JSON.stringify(defaultServing(selected)) ? 'Model defaults' : 'Deployment overrides'}`} />
@@ -806,9 +782,12 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     </div>
                     </section>
                 </div>
+                <AgenticPlanningControls enabled={mode === 'agentic'} onEnabledChange={value => { setMode(value ? 'agentic' : 'manual'); setFormError(''); }}
+                    providers={providers} provider={provider} onProviderChange={value => setPlanner(current => ({ ...current, provider: value }))}
+                    preference={planner.prompt} onPreferenceChange={value => setPlanner(current => ({ ...current, prompt: value }))} />
                 <div id="deployment-continue" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border px-5 py-4">
                     <p className="text-sm text-theme-muted">Nothing is deployed until you confirm the reviewed plan.</p>
-                    <Button type="submit" size="md" disabled={!cluster || !name || !cacheReady || checkingCache || !selected.vllmSupported || (mode === 'agentic' && !planner.provider)}>{mode === 'manual' ? 'Generate plan' : 'Generate plan with AI'}<ArrowRight size={15} /></Button>
+                    <Button type="submit" size="md" disabled={!cluster || !name || !cacheReady || checkingCache || !selected.vllmSupported || (mode === 'agentic' && !provider)}>Generate plan<ArrowRight size={15} /></Button>
                 </div>
             </Panel>
             <FormError message={loadError} />

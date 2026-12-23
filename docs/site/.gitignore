@@ -18,6 +18,14 @@
 # directly or commit; regenerated on every `start`/`build`.
 /src/data/github-stats.json
 
+# Generated from Git release tags by scripts/sync-release-docs.mjs - do not commit.
+/versioned_docs/
+/versioned_sidebars/
+/versions.json
+/static/img/versioned/
+/i18n/zh-CN/docusaurus-plugin-content-docs/version-*/
+/i18n/zh-CN/docusaurus-plugin-content-docs/version-*.json
+
 # Misc
 .DS_Store
 .env.local
