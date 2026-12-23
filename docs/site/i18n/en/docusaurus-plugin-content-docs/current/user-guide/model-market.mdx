@@ -37,10 +37,12 @@ page header. The selectors are announced with the accessible names **Cluster** a
 **Model cache**. The panel places **Cluster** and **Model cache** on the left, each label to
 the left of its control, and **Add custom model** at the right inside the panel; the button
 height matches the **Model cache** selector. When the user cannot create catalog entries,
-**Add custom model** is hidden and the panel still spans the full width. The selectors
-default to the first ready cluster and the first ready model-cache storage; when there is
-no selectable option, they stay empty. Changing **Cluster** reloads the storage list and
-selects its first ready storage.
+**Add custom model** is hidden and the panel still spans the full width. Opening from
+**Deploy a model** on Clusters preselects that cluster and preserves it in the entry URL;
+if that cluster is no longer present or ready, Model Catalog falls back to the first ready
+cluster. Otherwise the selectors default to the first ready cluster and the first ready
+model-cache storage. When there is no selectable option, they stay empty. Changing **Cluster** reloads
+the storage list and selects its first ready storage.
 
 When a cluster and a ready model-cache storage are selected, each card is checked
 against the cache entries in that storage. A card whose model is ready and synchronized

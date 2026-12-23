@@ -15,7 +15,6 @@ import { listModelCacheEntries, modelCacheActionKind, modelCacheCardState, model
 import { AgenticDeploymentWorkspace, AutoscalingControl, autoscalingRequested, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, requirementsFromRun, servingArguments } from '../../deployment';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from '../../deployment/ui/AgenticPlanningControls';
 import { useAuth } from '../../auth';
-import { consumePendingModelMarketCluster } from '../model/transfer';
 import { standardRecommendation } from '../model/standardRecommendation';
 import PodPlacementControl from '../../../shared/ui/PodPlacementControl';
 import { listDeploymentNodeLabels } from '../../optimization/ui/OptimizationWorkspace/remoteDeployBackend';
@@ -332,7 +331,7 @@ export function ModelCard({ model, onSelect, onEdit, action, cacheStatus, cacheD
     );
 }
 
-export default function ModelMarketPage({ onNavigate, isActive = true }) {
+export default function ModelMarketPage({ onNavigate, isActive = true, initialClusterId = '' }) {
     const { can } = useAuth();
     const catalog = useModelCatalog(isActive);
     const [editingModel, setEditingModel] = useState(undefined);
@@ -371,7 +370,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [autoscaling, setAutoscaling] = useState(false);
     const [workloadInitiallyOpen, setWorkloadInitiallyOpen] = useState(false);
     const [previousPlans, setPreviousPlans] = useState([]);
-    const [pendingCluster] = useState(() => consumePendingModelMarketCluster());
+    const preferredClusterRef = useRef(initialClusterId || '');
     const [hardware, setHardware] = useState(null);
     const cacheRequest = useRef(0);
     useEffect(() => {
@@ -384,7 +383,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             const values = JSON.parse(saved);
             setName(values.deployName || deploymentName(selected));
             setDescription(values.description || '');
-            setCluster(values.cluster || '');
+            setCluster(current => current || values.cluster || '');
         } catch { setFormError('The saved model draft could not be restored. Choose deployment requirements again.'); }
     }, [selected]);
     const loadClusters = useCallback(async () => {
@@ -393,10 +392,15 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             const items = payload.items || [];
             setClusters(items);
             clearLoadError('clusters');
-            setCluster(current => current || (items.some(item => item.id === pendingCluster) ? pendingCluster : items.find(item => item.ready)?.id) || '');
+            const preferred = preferredClusterRef.current;
+            preferredClusterRef.current = '';
+            setCluster(current => {
+                if (preferred && items.some(item => item.id === preferred && item.ready)) return preferred;
+                return current || items.find(item => item.ready)?.id || '';
+            });
         } catch (failure) { recordLoadError('clusters', failure.message); }
         finally { setLoadingClusters(false); }
-    }, [pendingCluster, clearLoadError, recordLoadError]);
+    }, [clearLoadError, recordLoadError]);
     useEffect(() => { if (isActive) loadClusters(); }, [loadClusters, isActive]);
     useEffect(() => {
         if (!isActive || !selected) return undefined;

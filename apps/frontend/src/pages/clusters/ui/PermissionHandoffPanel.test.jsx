@@ -1568,6 +1568,12 @@ test('OptimizationClusterOverview shows one compact empty state instead of the s
     assert.doesNotMatch(splitLayout, /title="No clusters yet"/);
 });
 
+test('OptimizationClusterOverview carries the selected cluster to Model Catalog through the navigation param', () => {
+    const source = fs.readFileSync(new URL('./OptimizationClusterOverview.jsx', import.meta.url), 'utf8');
+    assert.match(source, /onClick=\{\(\) => onNavigate\?\.\('model-market', \{ clusterId: selectedId \}\)\}/);
+    assert.doesNotMatch(source, /storePendingModelMarketCluster/);
+});
+
 test('advisory-only reports render a neutral optional section with download and copy controls without a token', () => {
     const advisoryReport = {
         status: 'ready',

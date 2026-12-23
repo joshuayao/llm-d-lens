@@ -9,7 +9,7 @@ description: 通过统一规划流程创建部署，并在审批前审阅配置�
 
 模型卡片显示内联 SVG 发布方图标（识别到发布方时显示其标志，否则显示字母标记），图标中不显示发布方文字，也不发起外部图片请求；同时显示模型名称，名称下方以小字显示模型类型。属性按两列标签 / 值排列：Input type、Output type、Context window、Token limits、Precision 和 Parameters（例如 `6B`、`70B`）。Token limits 显示模型公布的输出上限（例如 `128K output`），未公布时显示 `Not listed`；不会从上下文窗口推断。
 
-**Cluster** 和 **Model cache** 选择器位于页面标题行下方的全宽控件面板中。这些选择器的可访问名称分别为 **Cluster** 和 **Model cache**。面板左侧是 **Cluster** 和 **Model cache**，每个标签显示在其控件左侧；右侧是 **Add custom model**，按钮高度与 **Model cache** 选择器一致。用户没有创建目录条目的权限时，**Add custom model** 会被隐藏，面板仍占满全宽。它们默认选中第一个就绪集群和第一个就绪的模型缓存存储；没有可选项时保持为空。更改 **Cluster** 会重新加载存储列表，并选中其中第一个就绪的存储。
+**Cluster** 和 **Model cache** 选择器位于页面标题行下方的全宽控件面板中。这些选择器的可访问名称分别为 **Cluster** 和 **Model cache**。面板左侧是 **Cluster** 和 **Model cache**，每个标签显示在其控件左侧；右侧是 **Add custom model**，按钮高度与 **Model cache** 选择器一致。用户没有创建目录条目的权限时，**Add custom model** 会被隐藏，面板仍占满全宽。从 Clusters 页点击 **Deploy a model** 进入时会预选该集群，并将其保留在入口 URL 中；如果该集群已不存在或未就绪，Model Catalog 会回退到第一个就绪集群。否则默认选中第一个就绪集群和第一个就绪的模型缓存存储。没有可选项时保持为空。更改 **Cluster** 会重新加载存储列表，并选中其中第一个就绪的存储。
 
 同时选中集群和就绪的模型缓存存储后，页面会对照该存储中的缓存条目检查每个模型卡片。模型在缓存中已就绪且已同步的卡片可点击：选择后会打开创建部署设置表单，并预选该集群和模型缓存；点击 **Generate plan** 会将它们带入方案。每张卡片会在左下角显示模型缓存状态标签，与右下角的 **Built-in** 或 **Custom** 标签位于同一行；标签值为：`Checking model cache…`、`In model cache`、`Needs sync to new nodes`、`Downloading…`、`Download failed`、`Removing from model cache`、`Model cache unavailable` 或 `Not in model cache`。模型不可用的卡片仍留在页面上，但不能打开设置表单。缓存状态在成功加载后的定时刷新失败时，卡片继续显示上次已知的状态，并保持相应排序和可用性限制，同时页面显示错误；首次加载失败则显示 `Model cache unavailable`。
 

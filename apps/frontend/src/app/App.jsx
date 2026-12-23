@@ -224,7 +224,7 @@ function AuthenticatedApp({ initialView = null, theme, onToggleTheme }) {
       resolvedParams.taskId = null;
     }
     if (
-      ['welcome', 'welcome/issues', 'admin/usage', 'storage-management', 'model-cache',
+      ['welcome', 'welcome/issues', 'admin/usage', 'storage-management', 'model-cache', 'model-market',
         'clusters', 'cluster-monitoring-stack', 'optimization-deployments', 'admin/model-service'].includes(view)
       && extraParams?.clusterId
     ) {
@@ -361,7 +361,7 @@ function AuthenticatedApp({ initialView = null, theme, onToggleTheme }) {
             {(currentView === 'model-market' || (currentView === 'model-cache' && cacheFromModelMarket)) && (
               <PageHeadingProvider target={currentView === 'model-market' ? pageHeadingTarget : null}>
               <div hidden={currentView !== 'model-market'}>
-                <ModelMarketPage onNavigate={handleNavigate} isActive={currentView === 'model-market'} />
+                <ModelMarketPage onNavigate={handleNavigate} isActive={currentView === 'model-market'} initialClusterId={navigationParams.clusterId || ''} />
               </div>
               </PageHeadingProvider>
             )}

@@ -1577,7 +1577,7 @@ async function selectModelMarketCluster(doc, clusterName) {
     await act(async () => { modelMarketReactProps(option).onClick?.({}); });
 }
 
-async function withModelMarketDom(t, fetchHandler, run, { auth = modelMarketAuth, component = ModelMarketPage } = {}) {
+async function withModelMarketDom(t, fetchHandler, run, { auth = modelMarketAuth, component = ModelMarketPage, sessionStorage: sessionStorageSeed = {} } = {}) {
     const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
     const prevDoc = globalThis.document;
     const prevWin = globalThis.window;
@@ -1592,9 +1592,14 @@ async function withModelMarketDom(t, fetchHandler, run, { auth = modelMarketAuth
     globalThis.HTMLElement = win.HTMLElement;
     globalThis.SVGElement = win.SVGElement;
     globalThis.fetch = fetchHandler;
+    const storageValues = new Map(Object.entries(sessionStorageSeed || {}));
     Object.defineProperty(globalThis, 'sessionStorage', {
         configurable: true,
-        value: { getItem: () => null, setItem() {}, removeItem() {} },
+        value: {
+            getItem: key => (storageValues.has(key) ? storageValues.get(key) : null),
+            setItem(key, value) { storageValues.set(key, String(value)); },
+            removeItem(key) { storageValues.delete(key); },
+        },
     });
     const container = doc.createElement('div');
     doc.body.appendChild(container);
@@ -1740,6 +1745,146 @@ test('catalog selects the first ready cluster and volume and fetches model cache
         const missingCard = modelMarketCardButton(doc, MODELS[1]);
         assert.ok(missingCard);
         assert.match(missingCard.textContent, /Not in model cache/);
+    });
+});
+
+test('catalog preselects an explicit initial cluster and uses it for storage and entries', async (t) => {
+    const requests = [];
+    const clusters = [
+        { id: 'cluster-a', name: 'Cluster A', ready: true },
+        { id: 'cluster-b', name: 'Cluster B', ready: true },
+    ];
+    const volumes = [{ id: 'vol-ready', name: 'Ready Cache', status: 'ready', kind: 'local-disk' }];
+    const base = modelMarketFetchHandler({
+        clusters,
+        volumes,
+        entries: () => ({ items: [readyCatalogEntry()] }),
+    });
+    const handler = (url, options) => {
+        requests.push(String(url));
+        return base(url, options);
+    };
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage({ initialClusterId: 'cluster-b' });
+        await flush(8);
+        const clusterGroup = findModelMarketElements(doc.body, (element) => element.getAttribute('role') === 'group' && element.getAttribute('aria-labelledby') === 'model-market-cluster-label')[0];
+        assert.ok(clusterGroup, 'Expected the catalog cluster group');
+        const clusterTrigger = findModelMarketElements(clusterGroup, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.ok(clusterTrigger, 'Expected the catalog cluster trigger');
+        assert.match(clusterTrigger.textContent, /Cluster B/);
+        assert.ok(requests.some(url => url.startsWith('/api/v1/storage/volumes') && url.includes('cluster_id=cluster-b')), 'Expected the storage request for the preselected cluster');
+        assert.ok(requests.some(url => url.startsWith('/api/v1/model-cache/entries') && url.includes('cluster_id=cluster-b')), 'Expected the entries request for the preselected cluster');
+        assert.equal(requests.some(url => url.includes('cluster_id=cluster-a')), false);
+        const readyCard = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(readyCard);
+        await act(async () => { modelMarketReactProps(readyCard).onClick?.({ preventDefault() {}, stopPropagation() {} }); });
+        await flush(4);
+        const form = findModelMarketElements(doc.body, (element) => element.tagName === 'FORM')[0];
+        assert.ok(form, 'Expected the deployment setup form');
+        const setupClusterTrigger = findModelMarketElements(form, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.ok(setupClusterTrigger, 'Expected the setup cluster picker');
+        assert.match(setupClusterTrigger.textContent, /Cluster B/);
+    });
+});
+
+test('catalog explicit initial cluster beats a saved draft cluster', async (t) => {
+    const clusters = [
+        { id: 'cluster-a', name: 'Cluster A', ready: true },
+        { id: 'cluster-b', name: 'Cluster B', ready: true },
+    ];
+    const volumes = [{ id: 'vol-ready', name: 'Ready Cache', status: 'ready', kind: 'local-disk' }];
+    const handler = modelMarketFetchHandler({
+        clusters,
+        volumes,
+        entries: () => ({ items: [readyCatalogEntry()] }),
+    });
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage({ initialClusterId: 'cluster-b' });
+        await flush(8);
+        const form = findModelMarketElements(doc.body, (element) => element.tagName === 'FORM')[0];
+        assert.ok(form, 'Expected the restored draft setup form');
+        const setupClusterTrigger = findModelMarketElements(form, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.ok(setupClusterTrigger, 'Expected the setup cluster picker');
+        assert.match(setupClusterTrigger.textContent, /Cluster B/);
+        const nameInput = findModelMarketElements(form, (element) => element.tagName === 'INPUT' && element.getAttribute('aria-label') === 'Deployment name')[0];
+        assert.ok(nameInput, 'Expected the restored deployment name input');
+        assert.equal(modelMarketReactProps(nameInput).value, 'Saved deployment');
+    }, {
+        sessionStorage: {
+            prism_model_market_return_draft: JSON.stringify({ model: MODELS[0].repository }),
+            prism_model_market_return_draft_values: JSON.stringify({
+                deployName: 'Saved deployment',
+                description: 'Saved description',
+                cluster: 'cluster-a',
+            }),
+        },
+    });
+});
+
+test('catalog keeps a restored draft cluster when no initial cluster is given', async (t) => {
+    const clusters = [
+        { id: 'cluster-a', name: 'Cluster A', ready: true },
+        { id: 'cluster-b', name: 'Cluster B', ready: true },
+    ];
+    const volumes = [{ id: 'vol-ready', name: 'Ready Cache', status: 'ready', kind: 'local-disk' }];
+    const requests = [];
+    const base = modelMarketFetchHandler({
+        clusters,
+        volumes,
+        entries: () => ({ items: [readyCatalogEntry()] }),
+    });
+    const handler = (url, options) => {
+        requests.push(String(url));
+        return base(url, options);
+    };
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage();
+        await flush(8);
+        const form = findModelMarketElements(doc.body, (element) => element.tagName === 'FORM')[0];
+        assert.ok(form, 'Expected the restored draft setup form');
+        const setupClusterTrigger = findModelMarketElements(form, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.ok(setupClusterTrigger, 'Expected the setup cluster picker');
+        assert.match(setupClusterTrigger.textContent, /Cluster B/);
+        assert.ok(requests.some(url => url.startsWith('/api/v1/storage/volumes') && url.includes('cluster_id=cluster-b')), 'Expected the storage request for the restored draft cluster');
+        assert.ok(requests.some(url => url.startsWith('/api/v1/model-cache/entries') && url.includes('cluster_id=cluster-b')), 'Expected the entries request for the restored draft cluster');
+    }, {
+        sessionStorage: {
+            prism_model_market_return_draft: JSON.stringify({ model: MODELS[0].repository }),
+            prism_model_market_return_draft_values: JSON.stringify({
+                deployName: 'Saved deployment',
+                description: 'Saved description',
+                cluster: 'cluster-b',
+            }),
+        },
+    });
+});
+
+test('catalog falls back to the first ready cluster when the explicit initial cluster is not ready', async (t) => {
+    const clusters = [
+        { id: 'cluster-a', name: 'Cluster A', ready: false },
+        { id: 'cluster-b', name: 'Cluster B', ready: true },
+        { id: 'cluster-c', name: 'Cluster C', ready: true },
+    ];
+    const volumes = [{ id: 'vol-ready', name: 'Ready Cache', status: 'ready', kind: 'local-disk' }];
+    const entriesUrls = [];
+    const handler = modelMarketFetchHandler({
+        clusters,
+        volumes,
+        entries: () => ({ items: [readyCatalogEntry()] }),
+        onEntries: url => entriesUrls.push(url),
+    });
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage({ initialClusterId: 'cluster-a' });
+        await flush(8);
+        const clusterGroup = findModelMarketElements(doc.body, (element) => element.getAttribute('role') === 'group' && element.getAttribute('aria-labelledby') === 'model-market-cluster-label')[0];
+        assert.ok(clusterGroup, 'Expected the catalog cluster group');
+        const clusterTrigger = findModelMarketElements(clusterGroup, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.ok(clusterTrigger, 'Expected the catalog cluster trigger');
+        assert.match(clusterTrigger.textContent, /Cluster B/);
+        assert.deepEqual(entriesUrls, ['/api/v1/model-cache/entries?cluster_id=cluster-b&storage_volume_id=vol-ready']);
+        assert.doesNotMatch(doc.body.textContent, /Create deployment/);
+        const form = findModelMarketElements(doc.body, (element) => element.tagName === 'FORM')[0];
+        assert.equal(form, undefined);
     });
 });
 
@@ -1999,29 +2144,42 @@ test('recovered cache entry loading clears its error without masking another loa
     });
 });
 
-test('recovered cluster discovery clears its error banner', async (t) => {
-    const clusters = [{ id: 'cluster-a', name: 'Cluster A', ready: true }];
+test('recovered cluster discovery clears its error banner and keeps the preferred initial cluster', async (t) => {
+    const clusters = [
+        { id: 'cluster-a', name: 'Cluster A', ready: true },
+        { id: 'cluster-b', name: 'Cluster B', ready: true },
+    ];
     const volumes = [{ id: 'vol-a', name: 'Cache One', status: 'ready', kind: 'local-disk' }];
+    const requests = [];
     let failClusters = true;
     const base = modelMarketFetchHandler({ clusters, volumes });
     const handler = async (url, options = {}) => {
+        requests.push(String(url));
         if (String(url) === '/api/cluster/clusters' && failClusters) {
             return Response.json({ detail: 'Cluster discovery failed' }, { status: 503 });
         }
         return base(url, options);
     };
     await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
-        await renderPage();
+        await renderPage({ initialClusterId: 'cluster-b' });
         await flush(8);
         assert.match(doc.body.textContent, /Cluster discovery failed/);
+        assert.equal(requests.some(url => url.includes('cluster_id=cluster-b')), false);
         failClusters = false;
         await renderPage({ isActive: false });
         await flush(2);
         await renderPage({ isActive: true });
         await flush(8);
         assert.doesNotMatch(doc.body.textContent, /Cluster discovery failed/);
-        assert.match(doc.body.textContent, /Cluster A/);
+        const clusterGroup = findModelMarketElements(doc.body, (element) => element.getAttribute('role') === 'group' && element.getAttribute('aria-labelledby') === 'model-market-cluster-label')[0];
+        assert.ok(clusterGroup, 'Expected the catalog cluster group');
+        const clusterTrigger = findModelMarketElements(clusterGroup, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.ok(clusterTrigger, 'Expected the catalog cluster trigger');
+        assert.match(clusterTrigger.textContent, /Cluster B/);
         assert.match(doc.body.textContent, /Cache One/);
+        assert.ok(requests.some(url => url.startsWith('/api/v1/storage/volumes') && url.includes('cluster_id=cluster-b')), 'Expected the storage request for the preferred cluster after retry');
+        assert.ok(requests.some(url => url.startsWith('/api/v1/model-cache/entries') && url.includes('cluster_id=cluster-b')), 'Expected the entries request for the preferred cluster after retry');
+        assert.equal(requests.some(url => url.includes('cluster_id=cluster-a')), false);
     });
 });
 

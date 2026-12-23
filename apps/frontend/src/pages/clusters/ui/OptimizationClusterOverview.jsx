@@ -15,7 +15,6 @@ import { deleteCluster, parseDeleteCleanupHandoff, previewClusterDeletion } from
 import { clusterOverviewRequestKey, isClusterStatusLoading } from './clusterPlan';
 import { deletionKeepsGatewayNamespace, deletionKeepsLensNamespace } from './clusterWizardState';
 import { CleanupHandoffPanel } from './PermissionHandoffPanel';
-import { storePendingModelMarketCluster } from '../../model-market';
 import { PermissionGate, useAuth } from '../../auth';
 import { VIEW_PERMISSIONS } from '../../auth/permissions';
 import {
@@ -1049,10 +1048,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                     size="sm"
                                     className="w-full"
                                     disabled={!selectedId}
-                                    onClick={() => {
-                                        storePendingModelMarketCluster(selectedId);
-                                        onNavigate?.('model-market');
-                                    }}
+                                    onClick={() => onNavigate?.('model-market', { clusterId: selectedId })}
                                 >
                                     Deploy a model
                                 </Button>

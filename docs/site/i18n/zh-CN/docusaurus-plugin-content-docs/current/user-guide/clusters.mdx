@@ -607,6 +607,10 @@ Clusters 页面仅展示基础设施健康状态和工作节点，不再显示�
 [模型服务页面](/user-guide/model-services)，并在服务拓扑过滤器中自动选中当前集群。
 该过滤器同样可以更改或清除；刷新页面或使用浏览器前进、后退时，入口 URL 会恢复集群条件。
 
+点击 **Target cluster** 面板中的 **Deploy a model**，可打开
+[Model Catalog（模型目录）](/user-guide/model-market)，并自动选中当前集群。刷新页面或使用
+浏览器前进、后退时，入口 URL 会保留该集群。
+
 配置监控后，Lens 会直接通过 HTTP 从 Prometheus 获取实时节点、CPU、内存、磁盘和加速器遥测数据，
 支持无集群级 `nodes` RBAC 权限的受限命名空间作用域 kubeconfig。
 
