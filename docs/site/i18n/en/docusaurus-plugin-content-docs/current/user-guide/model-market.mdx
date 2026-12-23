@@ -32,6 +32,61 @@ shows the model's published output limit (for example `128K output`), or
 `Not listed` when no output limit is published; it is not derived from the context
 window.
 
+The **Cluster** and **Model cache** selectors sit in a full-width controls panel below the
+page header. The selectors are announced with the accessible names **Cluster** and
+**Model cache**. The panel places **Cluster** and **Model cache** on the left, each label to
+the left of its control, and **Add custom model** at the right inside the panel; the button
+height matches the **Model cache** selector. When the user cannot create catalog entries,
+**Add custom model** is hidden and the panel still spans the full width. The selectors
+default to the first ready cluster and the first ready model-cache storage; when there is
+no selectable option, they stay empty. Changing **Cluster** reloads the storage list and
+selects its first ready storage.
+
+When a cluster and a ready model-cache storage are selected, each card is checked
+against the cache entries in that storage. A card whose model is ready and synchronized
+in the cache is enabled: selecting it opens the Create deployment setup form with that
+cluster and model cache preselected, and **Generate plan** carries them into the plan.
+Each card shows its model cache status as a tag in the bottom-left corner, on the same
+row as the **Built-in** or **Custom** tag at the bottom-right; the status labels are
+`Checking model cache…`, `In model cache`, `Needs sync to new nodes`, `Downloading…`,
+`Download failed`, `Removing from model cache`, `Model cache unavailable`, or
+`Not in model cache`. Cards whose model is not usable stay on the page and cannot open
+the setup form. If a periodic cache status refresh fails after an earlier successful load,
+cards keep their last known status, ordering and availability gating while the page shows
+an error; an initial load failure shows `Model cache unavailable`.
+
+When a model cache storage is selected and its entries have loaded, models that are
+ready in that cache are listed first in the card grid; **Sort** still applies within
+each group. The order is unchanged when no cache is selected or cache entries are
+unavailable.
+
+Any card action button sits directly below the **Copy & customize** or **Edit defaults**
+icon:
+
+- A **Download** icon button (accessible name `Download <model name>`) appears when the
+  model is not in the selected cache where download applies: `Not in model cache`,
+  `Download failed`, `Removing from model cache`, `Model cache unavailable`, or no model
+  cache selected. It requires create and read permission for model-cache entries.
+- A **Sync** icon button (accessible name `Sync <model name>`) appears instead for a
+  `Needs sync to new nodes` card. It requires sync and read permission for model-cache
+  entries. Clicking it opens the [Model Cache](/user-guide/model-cache) page, shows the
+  matching cached model and starts the same **Sync new nodes** action as that entry's
+  button; errors appear on that page, and returning to **Model Catalog** refreshes cache
+  status.
+- Cards that are in the model cache, are being checked, or are downloading show neither
+  action.
+
+Clicking a blocked card flashes the present **Download** or **Sync** button three times as a
+hint (or shows a short static highlight when reduced motion is enabled), clearing
+afterwards. **Download** opens the
+[Model Cache](/user-guide/model-cache) page and the prefilled **Download a model** dialog
+with the card's model repository and revision plus the selected cluster and storage;
+confirm **Start download** there. It also works when no cluster or storage is selected
+yet: choose them in the dialog. When no cluster or ready model-cache storage is selected,
+cards remain enabled for the setup form; **Generate plan** still requires the model to be
+ready in the selected model cache. Returning to **Model Catalog** from **Model Cache**
+keeps the chosen cluster and storage and refreshes cache status.
+
 ## Manage custom models
 
 Administrators and maintainers can use **Add custom model** to save a Hugging Face
@@ -73,10 +128,12 @@ do not establish every possible Guide combination.
 
 ## Choose the target
 
-1. Select a model. The deployment setup card at the top shows cluster, deployment
-   name, model cache and Pod placement as directly editable fields. A ready cluster
-   is preselected when available; the deployment name is generated. With no cluster,
-   choose **Connect cluster**.
+1. Choose the target **Cluster** and **Model cache** in the controls panel below the page
+   header, then select a model. The deployment setup card at the top shows cluster, deployment
+   name, model cache and Pod placement as directly editable fields; its **Cluster** and
+   **Model cache** fields stay in sync with the catalog selectors. A ready cluster and
+   its first ready model-cache storage are preselected when available; the deployment
+   name is generated. With no cluster, choose **Connect cluster**.
 2. Choose **Manual** or **Agentic** under **Planning mode**. Agentic is unavailable until
    an AI provider exists; its card then shows **Add AI provider**, which opens
    **External providers**. When a provider exists, the **AI planner** section links
@@ -85,9 +142,11 @@ do not establish every possible Guide combination.
 3. Choose **Optimize for**: Balanced, Low latency or High throughput. Both modes use
    it. Manual uses the goal to choose the topology; Agentic
    also uses it to choose optimizations. **Generate plan** (Manual) or
-   **Generate plan with AI** (Agentic) opens the generated plan directly. No numeric parameters are required.
+   **Generate plan with AI** (Agentic) opens the generated plan directly. The selected
+   cluster and model cache carry into the plan. No numeric parameters are required.
 
-Use **Prepare model cache** when files are missing. See
+Use **Prepare model cache** when files are missing; it uses the same download dialog
+and is shown to users who can create and read model-cache entries. See
 [Model Cache](/user-guide/model-cache) and [Storage](/user-guide/storage).
 
 The initial context length is the model card's exact `contextLength`, with `4096`

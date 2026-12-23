@@ -29,8 +29,8 @@ description: 连接集群、下载模型权重并启动 llm-d 部署。
 
 ## 3. 创建部署
 
-1. 打开 **Model Catalog（模型目录）**，选择 `Qwen/Qwen3-0.6B`。
-2. 填写部署名称，例如 `qwen-demo`，选择刚才的集群和缓存卷。
+1. 打开 **Model Catalog（模型目录）**，在页面标题行下方的控件面板中选择集群和 **Model cache** 存储，再选择 `Qwen/Qwen3-0.6B`。
+2. 填写部署名称，例如 `qwen-demo`；集群和模型缓存会带入设置表单。
 3. 点击 **Manual → Configure deployment**。
 4. 在 **Guide template** 中选择 **optimized-baseline** 和集群使用的加速器。
 5. 检查预填的 **Runtime image**、**Replicas** 和 **TP**，使用集群支持的推荐资源。

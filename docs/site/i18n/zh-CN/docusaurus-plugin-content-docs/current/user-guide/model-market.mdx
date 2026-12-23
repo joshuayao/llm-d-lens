@@ -9,6 +9,20 @@ description: 根据需求创建 Manual 或 Agentic 部署，在审批前审阅�
 
 模型卡片显示内联 SVG 发布方图标（识别到发布方时显示其标志，否则显示字母标记），图标中不显示发布方文字，也不发起外部图片请求；同时显示模型名称，名称下方以小字显示模型类型。属性按两列标签 / 值排列：Input type、Output type、Context window、Token limits、Precision 和 Parameters（例如 `6B`、`70B`）。Token limits 显示模型公布的输出上限（例如 `128K output`），未公布时显示 `Not listed`；不会从上下文窗口推断。
 
+**Cluster** 和 **Model cache** 选择器位于页面标题行下方的全宽控件面板中。这些选择器的可访问名称分别为 **Cluster** 和 **Model cache**。面板左侧是 **Cluster** 和 **Model cache**，每个标签显示在其控件左侧；右侧是 **Add custom model**，按钮高度与 **Model cache** 选择器一致。用户没有创建目录条目的权限时，**Add custom model** 会被隐藏，面板仍占满全宽。它们默认选中第一个就绪集群和第一个就绪的模型缓存存储；没有可选项时保持为空。更改 **Cluster** 会重新加载存储列表，并选中其中第一个就绪的存储。
+
+同时选中集群和就绪的模型缓存存储后，页面会对照该存储中的缓存条目检查每个模型卡片。模型在缓存中已就绪且已同步的卡片可点击：选择后会打开创建部署设置表单，并预选该集群和模型缓存；点击 **Generate plan** 会将它们带入方案。每张卡片会在左下角显示模型缓存状态标签，与右下角的 **Built-in** 或 **Custom** 标签位于同一行；标签值为：`Checking model cache…`、`In model cache`、`Needs sync to new nodes`、`Downloading…`、`Download failed`、`Removing from model cache`、`Model cache unavailable` 或 `Not in model cache`。模型不可用的卡片仍留在页面上，但不能打开设置表单。缓存状态在成功加载后的定时刷新失败时，卡片继续显示上次已知的状态，并保持相应排序和可用性限制，同时页面显示错误；首次加载失败则显示 `Model cache unavailable`。
+
+选中模型缓存存储并加载其条目后，在该缓存中已就绪的模型会排在卡片网格前面；**Sort** 仍在已缓存和其余模型组内生效。未选择缓存或缓存条目不可用时，顺序保持不变。
+
+卡片操作按钮位于 **Copy & customize** 或 **Edit defaults** 图标正下方：
+
+- 当模型不在所选缓存中且可以下载时（`Not in model cache`、`Download failed`、`Removing from model cache`、`Model cache unavailable`，或未选择模型缓存），卡片显示 **Download** 图标按钮（可访问名称为 `Download <模型名称>`）。该操作需要模型缓存条目的创建和读取权限。
+- `Needs sync to new nodes` 卡片会在同一操作位置显示 **Sync** 图标按钮（可访问名称为 `Sync <模型名称>`）。该操作需要模型缓存条目的同步和读取权限。点击后会打开 [Model Cache](/user-guide/model-cache) 页面，显示对应的已缓存模型，并启动与该条目按钮相同的 **Sync new nodes** 操作；错误会显示在该页面，返回 **Model Catalog** 时会刷新缓存状态。
+- 模型已在缓存中、正在检查缓存或正在下载的卡片不显示上述任一操作。
+
+点击被缓存状态阻止的卡片会让当前显示的 **Download** 或 **Sync** 按钮闪烁三次作为提示（启用减少动态效果时显示短暂的静态高亮），随后恢复。点击 **Download** 会打开 [Model Cache](/user-guide/model-cache) 页面及其预填的 **Download a model** 对话框，带入卡片的模型仓库和版本以及当前选中的集群和存储；请在对话框中确认 **Start download**。尚未选择集群或存储时也可使用：在对话框中选择即可。未选择集群或没有就绪的模型缓存存储时，卡片仍可点击进入设置表单；**Generate plan** 仍要求模型在所选模型缓存中就绪。从 **Model Cache** 返回 **Model Catalog** 时会保留已选集群和存储，并刷新缓存状态。
+
 ## 管理自定义模型
 
 管理员和维护者可通过 **Add custom model（添加自定义模型）**保存 Hugging Face 仓库、revision、显示信息和模型默认参数。
@@ -41,7 +55,7 @@ API 模式名仍为 `manual` 和 `agentic`。
 
 ## 选择目标
 
-1. 选择模型后，顶部的部署设置卡片直接提供集群、部署名称、模型缓存和 Pod 放置的编辑控件：有就绪集群时自动预选，部署名称自动生成。
+1. 在页面标题行下方的控件面板中选择目标 **Cluster** 和 **Model cache**，然后选择模型。顶部部署设置卡片直接提供集群、部署名称、模型缓存和 Pod 放置的编辑控件；其中的 **Cluster** 和 **Model cache** 与目录选择器保持同步。有就绪集群和第一个就绪的模型缓存存储时会自动预选，部署名称自动生成。
    没有集群时可点击 **Connect cluster**。
 2. 在 **Planning mode** 中选择 **Manual** 或 **Agentic**。没有 AI 提供方时 Agentic 不可用，其卡片中会显示
    **Add AI provider** 按钮，点击后进入 **External providers**。已有提供方时，**AI planner** 区域提供
@@ -49,9 +63,9 @@ API 模式名仍为 `manual` 和 `agentic`。
    **Workload & limits** 直接可见且可选，占位符显示计算出的默认值。
 3. 在 **Optimize for** 中选择 Balanced、Low latency 或 High throughput，两种模式都使用该目标。
    Manual 由目标决定拓扑；Agentic 还会据此选择优化。点击 **Generate plan**（Manual）或
-   **Generate plan with AI**（Agentic）直接进入生成的方案，无需填写数值参数。
+   **Generate plan with AI**（Agentic）直接进入生成的方案，所选集群和模型缓存会带入方案，无需填写数值参数。
 
-模型文件缺失时使用 **Prepare model cache**。
+模型文件缺失时使用 **Prepare model cache**；它使用相同的下载对话框，并且仅对有创建和读取模型缓存条目权限的用户显示。
 参阅[模型缓存](/user-guide/model-cache)和[存储](/user-guide/storage)。
 
 初始上下文长度使用模型卡片的准确 `contextLength`，仅缺失时使用 `4096`。

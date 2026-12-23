@@ -125,4 +125,109 @@ export function storageVolumeOptions(items) {
     return [...new Set(items.map((item) => item?.storageVolumeId).filter(Boolean))].sort();
 }
 
+// True when a model cache entry (already scoped to one storage volume) refers
+// to the same Hugging Face repository revision as a Model Market entry.
+export function matchesModelCacheModel(entry, model) {
+    if (entry?.source?.kind !== 'huggingface') return false;
+    const entryRepo = String(entry.source.huggingface?.repoId || '').trim().toLowerCase();
+    const modelRepo = String(model?.repository || '').trim().toLowerCase();
+    if (entryRepo !== modelRepo) return false;
+    return (entry.source.huggingface?.revision || 'main') === (model?.revision || 'main');
+}
+
+function modelCacheEntryPriority(entry) {
+    if (entry.status === 'ready') return hasPendingSync(entry) ? 1 : 0;
+    if (entry.status === 'pending' || entry.status === 'downloading') return 2;
+    if (entry.status === 'failed') return 3;
+    if (entry.status === 'deleting') return 4;
+    return null;
+}
+
+const MODEL_CACHE_AVAILABILITY = {
+    0: { status: 'ready', label: 'In model cache' },
+    1: { status: 'syncPending', label: 'Needs sync to new nodes' },
+    2: { status: 'downloading', label: 'Downloading…' },
+    3: { status: 'failed', label: 'Download failed' },
+    4: { status: 'deleting', label: 'Removing from model cache' },
+};
+
+// Availability of a Model Market model within the currently selected model
+// cache storage volume, given its loaded entries.
+export function modelCacheAvailability(entries, model) {
+    let bestPriority = null;
+    for (const entry of entries || []) {
+        if (!matchesModelCacheModel(entry, model)) continue;
+        const priority = modelCacheEntryPriority(entry);
+        if (priority === null) continue;
+        if (bestPriority === null || priority < bestPriority) bestPriority = priority;
+    }
+    if (bestPriority === null) return { status: 'missing', label: 'Not in model cache' };
+    return { ...MODEL_CACHE_AVAILABILITY[bestPriority] };
+}
+
+// Card-level state for a Model Market model's model cache badge/action. Both
+// `ready` and `stale` snapshots compute availability from retained entries.
+export function modelCacheCardState({ cacheTarget, entriesState, model }) {
+    if (!cacheTarget) return { status: 'unchecked', label: '', disabled: false };
+    if (
+        !entriesState
+        || entriesState.target !== cacheTarget
+        || entriesState.status === 'loading'
+        || entriesState.status === 'idle'
+    ) {
+        return { status: 'checking', label: 'Checking model cache…', disabled: true };
+    }
+    if (entriesState.status === 'error') {
+        return { status: 'unavailable', label: 'Model cache unavailable', disabled: true };
+    }
+    const { status, label } = modelCacheAvailability(entriesState.entries || [], model);
+    return { status, label, disabled: status !== 'ready' };
+}
+
+// Resolves the selectable storage volume for a model cache target: keep the
+// current one when it is ready, otherwise fall back to the first ready volume.
+export function resolveModelCacheVolume(volumes, current) {
+    if (!Array.isArray(volumes)) return '';
+    const isReadyCurrent = volumes.some((volume) => volume?.id === current && volume?.status === 'ready');
+    if (isReadyCurrent) return current;
+    const firstReady = volumes.find((volume) => volume?.status === 'ready');
+    return firstReady ? firstReady.id : '';
+}
+
+// Badge tone for a Model Market card's model cache availability state.
+export function modelCacheStatusTone(status) {
+    if (status === 'ready') return 'success';
+    if (status === 'syncPending' || status === 'unavailable') return 'warning';
+    if (status === 'downloading') return 'info';
+    if (status === 'failed') return 'danger';
+    return 'neutral';
+}
+
+// Which secondary card action the cache state offers: download, sync, or none.
+export function modelCacheActionKind(status) {
+    if (status === 'syncPending') return 'sync';
+    if (['checking', 'ready', 'downloading'].includes(status || '')) return null;
+    return 'download';
+}
+
+// Entry whose pending node sync the Model Catalog card's Sync action targets.
+export function modelCacheSyncEntry(entries, model) {
+    for (const entry of entries || []) {
+        if (entry?.status === 'ready' && hasPendingSync(entry) && matchesModelCacheModel(entry, model)) return entry;
+    }
+    return null;
+}
+
+// Stable partition: cached models first, preserving the catalog order within
+// each group and never mutating the input.
+export function orderCachedFirst(models, isCached) {
+    const cached = [];
+    const others = [];
+    for (const model of models || []) {
+        if (isCached(model)) cached.push(model);
+        else others.push(model);
+    }
+    return [...cached, ...others];
+}
+
 export { errorMessage } from '../../../../shared/lib/errorMessage';

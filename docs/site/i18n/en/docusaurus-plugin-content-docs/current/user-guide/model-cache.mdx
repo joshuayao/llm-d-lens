@@ -42,6 +42,16 @@ still downloading, or failed -- and waits for you:
 
 ## Download a model from Model Catalog
 
+From [Model Catalog](/user-guide/model-market), a model card's **Download** action is
+offered only for models that are not yet cached in the selected storage. It opens this page
+and the **Download a model** dialog prefilled with that model's repository and
+revision and the cluster and storage selected on the catalog page. Confirm
+**Start download** to begin; if no cluster or storage was selected, choose them in the dialog.
+The page's back button returns to **Model Catalog**, keeping the chosen cluster and
+storage and refreshing cache status.
+
+To start from this page:
+
 1. Click **Download model**.
 2. In **Download a model**, set **Model source** to **Model Market** (which opens the Model Catalog picker).
 3. Click **Browse Model Market**.
@@ -80,6 +90,13 @@ before retrying.
 
 1. If the page shows the header action **Sync new nodes (...)**, click it to start syncing every cached model that still needs to be copied to new nodes. Watch for the notice **Sync started for N models** (count of models queued), or **Nothing to sync — all models are up to date** if none needed it.
 2. To sync only one model, find a card that says new nodes need the model and click the action with the tooltip **Sync new nodes**. Watch for the notice **Sync started for new nodes**.
+3. For users who can sync model-cache entries, a [Model Catalog](/user-guide/model-market)
+   card tagged `Needs sync to new nodes` offers a **Sync** action. It opens this page, lands
+   on the page containing the matching cached model, and starts the same **Sync new nodes**
+   action as that entry's button. Sync and retry errors appear above the **Cached models**
+   list while the list stays visible. If the cached models list fails to load, retrying the
+   load starts the **Sync new nodes** action once the list is available; returning to
+   **Model Catalog** refreshes cache status.
 
 ## Delete a cached model
 

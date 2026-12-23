@@ -2722,6 +2722,11 @@ html:not(.dark) .welcome-page .cluster-scope-chip[aria-pressed="true"] {
 .plan-step-icon.is-done { border-color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); color: #10b981; }
 @media (prefers-reduced-motion: reduce) { .plan-progress-indeterminate, .plan-step-icon.is-active { animation: none; } }
 
+/* Model Catalog: three slow flashes on a card's action button when a blocked card is clicked. */
+@keyframes model-card-action-hint { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+.model-card-action-hint { animation: model-card-action-hint 1.4s ease-in-out 3; }
+@media (prefers-reduced-motion: reduce) { .model-card-action-hint { animation: none; box-shadow: 0 0 0 2px var(--brand-accent); } }
+
 /* ==========================================================================
    Task t138 — Online Post-Run Workspace Light Mode (McKinsey Design System)
    Strictly scoped to html:not(.dark) .simulation-details-page and

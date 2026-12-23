@@ -42,6 +42,7 @@ export function StorageVolumeSelect({
     buttonClassName = '',
     optionDetail,
     clearable = false,
+    ...props
 }) {
     const [open, setOpen] = useState(false);
     const [search, setSearch] = useState('');
@@ -102,6 +103,7 @@ export function StorageVolumeSelect({
                     if (open) setSearch('');
                     setOpen(!open);
                 }}
+                {...props}
                 className={cn(
                     'flex h-10 w-full items-center justify-between gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 text-left text-sm text-slate-200 outline-none transition hover:border-slate-600 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/10 disabled:cursor-not-allowed disabled:opacity-60',
                     buttonClassName,

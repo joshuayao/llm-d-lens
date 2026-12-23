@@ -99,6 +99,7 @@ function AuthenticatedApp({ initialView = null, theme, onToggleTheme }) {
       executionId: params.get('executionId') || null,
       volumeId: params.get('volumeId') || null,
       entryId: params.get('entryId') || null,
+      syncModelCacheEntry: null,
       purpose: params.get('purpose') || null,
       severity: params.get('severity') || '',
       category: params.get('category') || '',
@@ -156,6 +157,7 @@ function AuthenticatedApp({ initialView = null, theme, onToggleTheme }) {
         executionId: params.get('executionId') || null,
         volumeId: params.get('volumeId') || null,
         entryId: params.get('entryId') || null,
+        syncModelCacheEntry: null,
         purpose: params.get('purpose') || null,
         severity: params.get('severity') || '',
         category: params.get('category') || '',
@@ -191,6 +193,7 @@ function AuthenticatedApp({ initialView = null, theme, onToggleTheme }) {
     params.delete('intent');
     const resolvedParams = {
       downloadModel: view === 'model-cache' ? extraParams.downloadModel || null : null,
+      syncModelCacheEntry: view === 'model-cache' ? extraParams.syncModelCacheEntry || null : null,
     };
     if (view === 'optimization-deployments' && extraParams?.deploymentSearch) {
       params.set('deploymentSearch', extraParams.deploymentSearch);
@@ -348,7 +351,7 @@ function AuthenticatedApp({ initialView = null, theme, onToggleTheme }) {
             {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} initialProfileDeployment={navigationParams.profileDeployment} />}
             {currentView === 'clusters' && <OptimizationClusterOverview onNavigate={handleNavigate} initialClusterId={navigationParams.clusterId || ''} initialAction={navigationParams.action || ''} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'storage-management' && <StorageManagementPage onNavigate={handleNavigate} initialClusterId={navigationParams.clusterId || ''} initialVolumeId={navigationParams.volumeId || ''} initialAction={navigationParams.action || ''} initialPurpose={navigationParams.purpose || ''} />}
-            {currentView === 'model-cache' && <ModelCachePage onNavigate={handleNavigate} initialClusterId={navigationParams.clusterId || ''} initialEntryId={navigationParams.entryId || ''} initialAction={navigationParams.action || ''} initialDownload={navigationParams.downloadModel} onDownloadHandled={() => setNavigationParams((current) => ({ ...current, downloadModel: null }))} onNavigateBack={cacheFromModelMarket ? () => handleNavigate('model-market') : undefined} />}
+            {currentView === 'model-cache' && <ModelCachePage onNavigate={handleNavigate} initialClusterId={navigationParams.clusterId || ''} initialEntryId={navigationParams.entryId || ''} initialAction={navigationParams.action || ''} initialDownload={navigationParams.downloadModel} onDownloadHandled={() => setNavigationParams((current) => ({ ...current, downloadModel: null }))} initialSync={navigationParams.syncModelCacheEntry} onSyncHandled={() => setNavigationParams((current) => ({ ...current, syncModelCacheEntry: null }))} onNavigateBack={cacheFromModelMarket ? () => handleNavigate('model-market') : undefined} />}
             {currentView === 'ai-providers' && <AIProvidersPage initialAction={navigationParams.action || ''} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'model-service' && <ModelServicePage onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'api-keys' && <ApiKeysPage initialAction={navigationParams.action || ''} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}

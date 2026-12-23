@@ -14,6 +14,7 @@ import { EmptyState } from '../../../../shared/ui/EmptyState';
 import { Button, RefreshButton } from '../../../../shared/ui/Button';
 import { StatCardRow } from '../../../../shared/ui/StatCard';
 import { Input, Select } from '../../../../shared/ui/FormControls';
+import { FormError } from '../../../../shared/ui/FormError';
 import { SectionLabel } from '../../../../shared/ui/SectionLabel';
 import { ModuleHeader } from '../../../../shared/ui/ModuleHeader';
 import { ModulePage } from '../../../../shared/ui/ModulePage';
@@ -41,7 +42,7 @@ function StatCard({ label, value, tone = 'text-white' }) {
     );
 }
 
-export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHandled, initialClusterId = '', initialEntryId = '', initialAction = '' } = {}) {
+export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHandled, initialSync, onSyncHandled, initialClusterId = '', initialEntryId = '', initialAction = '' } = {}) {
     const { models: catalogModels } = useModelCatalog();
     const [searchInput, setSearchInput] = useState('');
     const query = useDebouncedValue(searchInput, SEARCH_DEBOUNCE_MS).trim();
@@ -53,10 +54,13 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
     const [mutatingId, setMutatingId] = useState(null);
     const [syncingAll, setSyncingAll] = useState(false);
     const [notice, setNotice] = useNotice();
+    const [actionError, setActionError] = useState('');
     const [page, setPage] = useState(0);
     const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
     const focusedEntryId = useRef('');
     const handledInitialAction = useRef(false);
+    const handledSyncEntry = useRef('');
+    const handleSyncNodesRef = useRef(null);
 
     const { clusters, clusterNameById } = useClusterNames();
     const [volumeNameById, setVolumeNameById] = useState({});
@@ -116,7 +120,7 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
 
 
     const fetchItems = useCallback(({ signal }) => listModelCacheEntries({ clusterId, signal }), [clusterId]);
-    const { items, setItems, loading, refreshing, error, setError, load } = useResourceList(fetchItems, {
+    const { items, setItems, loading, refreshing, error, load } = useResourceList(fetchItems, {
         errorFallback: 'Failed to load model cache entries',
     });
 
@@ -190,12 +194,12 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
 
     useEffect(() => {
         if (!initialEntryId || focusedEntryId.current === initialEntryId) return;
-        const index = items.findIndex((item) => item.id === initialEntryId);
+        const index = filteredItems.findIndex((item) => item.id === initialEntryId);
         if (index >= 0) {
             focusedEntryId.current = initialEntryId;
             setPage(Math.floor(index / pageSize));
         }
-    }, [initialEntryId, items, pageSize]);
+    }, [initialEntryId, filteredItems, pageSize]);
 
     const closeDialog = () => {
         setDialog(null);
@@ -214,6 +218,7 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
     };
 
     const handleCreate = async (payload) => {
+        setActionError('');
         const created = await createModelCacheEntry(payload);
         setItems((current) => {
             const withoutDuplicate = current.filter((item) => item.id !== created.id);
@@ -224,32 +229,53 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
     };
 
     const handleRetry = async (item) => {
+        setActionError('');
         setMutatingId(item.id);
         try {
             const updated = await retryModelCacheEntry(item.id);
             setItems((current) => current.map((existing) => (existing.id === updated.id ? updated : existing)));
             setNotice('Retry started');
         } catch (failure) {
-            setError(errorMessage(failure, 'Failed to retry download'));
+            setActionError(errorMessage(failure, 'Failed to retry download'));
         } finally {
             setMutatingId(null);
         }
     };
 
     const handleSyncNodes = async (item) => {
+        setActionError('');
         setMutatingId(item.id);
         try {
             const updated = await syncModelCacheEntryNodes(item.id);
             setItems((current) => current.map((existing) => (existing.id === updated.id ? updated : existing)));
             setNotice('Sync started for new nodes');
         } catch (failure) {
-            setError(errorMessage(failure, 'Failed to sync new nodes'));
+            setActionError(errorMessage(failure, 'Failed to sync new nodes'));
         } finally {
             setMutatingId(null);
         }
     };
 
+    useEffect(() => {
+        handleSyncNodesRef.current = handleSyncNodes;
+    });
+
+    useEffect(() => {
+        const entryId = initialSync?.entryId || '';
+        if (!entryId) {
+            handledSyncEntry.current = '';
+            return undefined;
+        }
+        if (handledSyncEntry.current === entryId || loading || error) return undefined;
+        handledSyncEntry.current = entryId;
+        onSyncHandled?.();
+        const item = items.find((entry) => entry.id === entryId);
+        if (item && hasPendingSync(item)) handleSyncNodesRef.current?.(item);
+        return undefined;
+    }, [initialSync, items, loading, error, onSyncHandled]);
+
     const handleSyncAllNodes = async () => {
+        setActionError('');
         setSyncingAll(true);
         try {
             const changed = await syncAllModelCacheEntryNodes({ clusterId: clusterId || undefined });
@@ -263,7 +289,7 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
                 setNotice('Nothing to sync — all models are up to date');
             }
         } catch (failure) {
-            setError(errorMessage(failure, 'Failed to sync new nodes'));
+            setActionError(errorMessage(failure, 'Failed to sync new nodes'));
         } finally {
             setSyncingAll(false);
         }
@@ -271,6 +297,7 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
 
     const handleDelete = async () => {
         const entryId = selected.id;
+        setActionError('');
         setMutatingId(entryId);
         try {
             const updated = await deleteModelCacheEntry(entryId);
@@ -285,6 +312,7 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
 
     const handleDeleted = async () => {
         const entryId = selected.id;
+        setActionError('');
         // Replace any older list request before removing the confirmed deletion.
         await load();
         setItems((current) => current.filter((item) => item.id !== entryId));
@@ -449,6 +477,7 @@ export function ModelCachePage({ onNavigateBack, initialDownload, onDownloadHand
                         ))}
                     </div>
                 </div>
+                {actionError && <div className="mt-3 shrink-0"><FormError message={actionError} /></div>}
                 <div className="mt-4 min-h-0 flex-1 overflow-y-auto pr-1">
                 <AsyncState loading={loading} error={error} empty={filteredItems.length === 0}
                     loadingContent={(
