@@ -27,6 +27,14 @@ export const requirementCapability = id => ({
     'cache-implementation': 'external_kv_cache',
 }[id]);
 
+/** Joint candidates must be re-planned before a P/D toggle can change their serving topology. */
+export function designerRequirement(id, draft, capabilities, jointCandidate) {
+    if (id === 'cache') return undefined;
+    if (id === 'transfer' && !jointCandidate && draft.capabilityOverrides?.transfer !== false
+        && capabilities.some(item => item.id === 'index' && item.enabled)) return undefined;
+    return requirementCapability(id);
+}
+
 // Bump the version whenever the backend composition adapter starts accepting new transports.
 const UNSUPPORTED_KEY = 'lens-unsupported-source-combinations:v3';
 // Rejections fixed by the pinned source transport, not by cluster state.
@@ -192,5 +200,7 @@ export function deploymentPlanManifest(plan) {
 export function deploymentEditorSnapshot(run) {
     const plan = run.configuration_plan;
     if (!plan?.source_bundle || !plan.source_draft) throw new Error('Generate the current source composition before editing.');
-    return { draft: plan.source_draft, result: compositionResult(plan.source_bundle, plan.source_draft) };
+    const candidate = run.selected_candidate;
+    const jointCandidate = candidate?.evidence?.includes(JOINT_SEARCH_EVIDENCE_ID) ? candidate : undefined;
+    return { draft: plan.source_draft, result: compositionResult(plan.source_bundle, plan.source_draft), jointCandidate };
 }

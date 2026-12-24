@@ -26,6 +26,24 @@ export function automaticSliceSizing(runtime) {
     return { slices: undefined, prefillReplicas: runtime.prefillReplicas == null ? undefined : runtime.prefillReplicas * slices, replicas: runtime.replicas == null ? undefined : runtime.replicas * slices };
 }
 
+/** Joint search records role totals. The manifest stores replicas per slice. */
+export function jointSliceLayouts(candidate, runtime, reviewedLayout) {
+    const prefill = candidate.prefill_replicas, decode = candidate.replicas;
+    // A larger slice may no longer fit the original node. Recompute only inferred placement.
+    const policy = runtime.placementPolicy;
+    const inferred = reviewedLayout?.explicit?.placementPolicy === false
+        && policy?.type === reviewedLayout.placementPolicy?.type
+        && policy?.topology === reviewedLayout.placementPolicy?.topology;
+    const placementPolicy = inferred ? undefined : policy;
+    const layouts = [{ slices: undefined, prefillReplicas: prefill, replicas: decode, placementPolicy }];
+    for (let slices = 1; slices <= Math.min(64, prefill, decode); slices++) {
+        if (prefill % slices === 0 && decode % slices === 0) {
+            layouts.push({ slices, prefillReplicas: prefill / slices, replicas: decode / slices, placementPolicy });
+        }
+    }
+    return layouts;
+}
+
 export function matchesSliceRecommendation(runtime, recommendation) {
     const policy = runtime.placementPolicy || { type: 'None' };
     return Boolean(recommendation && ['slices', 'prefillReplicas', 'replicas'].every(key => recommendation[key] === runtime[key])

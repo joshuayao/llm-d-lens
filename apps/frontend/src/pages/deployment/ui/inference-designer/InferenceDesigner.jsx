@@ -9,7 +9,7 @@ import { compositionDisplayDraft } from '../../model/inference-designer/composit
 import { inferenceScene, optimizationFlowPlan } from '../../model/inference-designer/sceneGraph';
 import { nodeResourceKinds } from '../../model/inference-designer/nodeParameters';
 import { OPTIMIZATION_STATES } from '../../model/deploymentPlan';
-import { requirementCapability } from '../../model/inference-designer/deploymentPlanning';
+import { designerRequirement } from '../../model/inference-designer/deploymentPlanning';
 import { loadSourceCatalog, estimateCapacity } from './sourceCompositionBackend';
 import { InferenceFlowMap2D } from './InferenceFlowMap2D';
 import { InferenceGuidePresets } from './InferenceGuidePresets';
@@ -40,7 +40,7 @@ function Reason({ text }) {
 }
 
 /** Edits one source-backed workflow snapshot; deployment stays approval-gated. */
-export function InferenceDesigner({ initialDraft, initialResult, clusterName, disabled, onReview, onEditingChange, review, focus, onFocusOpened, configuredCount, onToggleRequirement, flowOverlay, toggleRequest, onToggleHandled, capacityContext }) {
+export function InferenceDesigner({ initialDraft, initialResult, jointCandidate, clusterName, disabled, onReview, onEditingChange, review, focus, onFocusOpened, configuredCount, onToggleRequirement, flowOverlay, toggleRequest, onToggleHandled, capacityContext }) {
     const { can } = useAuth();
     const [intent, setIntent] = useState(() => ({ ...createBlueprint(), ...initialDraft }));
     const [catalog, setCatalog] = useState(null);
@@ -125,7 +125,7 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     };
     // Core optimizations are plan requirements; toggling them here must rebuild the plan like the checkboxes do.
     const toggleRequirement = (id, enabled) => {
-        const requirement = onToggleRequirement && requirementCapability(id);
+        const requirement = onToggleRequirement && designerRequirement(id, draft, graph.capabilities, jointCandidate);
         if (!requirement) return false;
         if (dirty) setError('Apply or discard your changes first.');
         else onToggleRequirement(requirement, enabled);
@@ -135,8 +135,7 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
         select(id);
         const cap = graph.capabilities.find(item => item.id === id);
         if (!cap || locked) return;
-        const keepPreciseComposition = id === 'transfer' && graph.capabilities.some(item => item.id === 'index' && item.enabled) && draft.capabilityOverrides?.transfer !== false;
-        if (id !== 'cache' && !keepPreciseComposition && toggleRequirement(id, !cap.enabled)) return;
+        if (toggleRequirement(id, !cap.enabled)) return;
         if (blocked[id]) { setError(blocked[id]); return false; }
         const patch = capabilityTogglePatch(cap, draft, catalog);
         return patch ? change(patch) : false;
@@ -145,8 +144,7 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
         select(id);
         const item = [...graph.nodes, ...graph.capabilities].find(item => item.id === id);
         const open = !locked && item && !item.unavailable && canConfigure(item) && (enable || !enableable(item));
-        const keepPreciseComposition = id === 'transfer' && graph.capabilities.some(cap => cap.id === 'index' && cap.enabled) && draft.capabilityOverrides?.transfer !== false;
-        if (open && enableable(item) && id !== 'cache' && !keepPreciseComposition && toggleRequirement(id, true)) return;
+        if (open && enableable(item) && toggleRequirement(id, true)) return;
         if (open && enableable(item) && !change(capabilityTogglePatch(item, draft))) return;
         setParameters(open ? 'node' : null);
     };
@@ -280,7 +278,7 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
                     />
                 </InferenceParameterField>
             )}
-            {isDisaggregatedDraft(draft) && entity.id === 'transfer' && <InferenceSliceParameters draft={draft} change={change} disabled={locked} recommendation={initialResult?.sliceLayout?.recommended || draft.sliceRecommendation} tpErrors={tpValidation.errors} tpChecking={tpValidation.checking} />}
+            {isDisaggregatedDraft(draft) && entity.id === 'transfer' && <InferenceSliceParameters draft={draft} jointCandidate={jointCandidate} change={change} disabled={locked} reviewedLayout={initialResult?.sliceLayout} tpErrors={tpValidation.errors} tpChecking={tpValidation.checking} />}
             <InferenceSourceComposer key={`source:${entity.id}`} draft={draft} change={change} catalog={catalog} entity={entity} assetPaths={nodeParameterPaths(entity, draft)} loading={loading} error={error} controlsOnly={Boolean(draft.runtimeConfiguration)} onBusyChange={setSourceBusy} />
             {draft.runtimeConfiguration && nodeResourceKinds(entity)?.[0] !== 'values' && <InferenceDeploymentParameters key={`deployment:${entity.id}`} draft={draft} change={change} entity={entity} reviewedResult={selectionChanged ? null : initialResult} onBusyChange={setPreviewBusy} hideSliceTopologyFields={isDisaggregatedDraft(draft) && entity.id === 'transfer'} />}
         </fieldset>}

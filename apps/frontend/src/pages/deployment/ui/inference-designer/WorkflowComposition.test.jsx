@@ -139,6 +139,19 @@ test('formatTpCapacityIssue explains KV cache, OOM, and invalid TP in plain lang
     assert.match(headMsg, /1, 2, 4, 8/);
 });
 
+test('joint P/D restricts slicing to whole replicas and leaves ordinary layouts editable', () => {
+    const draft = { clusterId: 'c1', runtimeConfiguration: { slices: 2, prefillReplicas: 2, prefillTp: 2, replicas: 1, tp: 2 } };
+    const render = jointCandidate => renderToStaticMarkup(<InferenceSliceParameters draft={draft} jointCandidate={jointCandidate} change={() => {}} />);
+    const html = render({ prefill_replicas: 4, replicas: 2 });
+    assert.match(html, /1 × 4P \/ 2D/);
+    assert.match(html, /2 × 2P \/ 1D/);
+    assert.match(html, /Total: 12 accelerators/);
+    assert.equal((html.match(/<input[^>]*disabled=""/g) || []).length, 4);
+    const ordinary = render();
+    assert.equal((ordinary.match(/<input/g) || []).length, 5);
+    assert.doesNotMatch(ordinary, /disabled=""|Joint recommendation/);
+});
+
 test('InferenceSliceParameters renders inline TP validation errors under TP inputs', () => {
     const html = renderToStaticMarkup(
         <InferenceSliceParameters

@@ -469,8 +469,16 @@ A changed source revision requires an
 explicit decision to discard source edits and adopt the current revision.
 
 Rejected numeric edits restore the last accepted value and display the validation error.
-Clearing an explicit **Slices** count returns to automatic sizing while preserving total
-Prefill and Decode replicas. A layout is **Recommended** only when both role counts,
+For a joint recommendation, toggling P/D in the serving flow generates a new plan.
+Switching the infrastructure provider to RDMA keeps the current topology.
+**Slices** offers counts that divide both role totals evenly. Selecting a count adjusts
+replicas per slice and recalculates automatic placement. For example, two slices of
+2 Prefill and 1 Decode become one slice of 4 Prefill and 2 Decode. Check that a whole
+slice fits the selected placement domain, or choose **Auto** for placement.
+Generate a new plan to change total replicas or TP.
+
+Choosing **Auto** or clearing an explicit **Slices** count returns to automatic sizing
+while preserving total Prefill and Decode replicas. A layout is **Recommended** only when both role counts,
 slice count and placement policy match the recommendation.
 Pod placement and target-node selectors are included before the source snapshot is reviewed;
 selected-node capacity is checked rather than relying only on total cluster capacity.

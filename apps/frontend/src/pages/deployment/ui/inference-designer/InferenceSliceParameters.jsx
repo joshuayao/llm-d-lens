@@ -3,7 +3,7 @@ import { Badge, Button, Input, Select } from '../../../../shared/ui/index';
 import { FormError } from '../../../../shared/ui/FormError';
 import { cn } from '../../../../shared/lib/cn';
 import { listDeploymentNodeLabels } from '../../../optimization/ui/OptimizationWorkspace/remoteDeployBackend';
-import { automaticSliceSizing, matchesSliceRecommendation, podPlacementConflict, sliceTopologyKeys } from '../../model/inference-designer/sliceLayout';
+import { automaticSliceSizing, jointSliceLayouts, matchesSliceRecommendation, podPlacementConflict, sliceTopologyKeys } from '../../model/inference-designer/sliceLayout';
 
 const TYPES = [
     ['None', 'None: scheduler decides'],
@@ -20,8 +20,10 @@ const FIELDS = [
 const TP_FIELDS = new Set(['prefillTp', 'tp']);
 
 /** P/D slice sizing and placement; omitted values are recommended from current cluster topology. */
-export function InferenceSliceParameters({ draft, change, recommendation, disabled, tpErrors = {}, tpChecking = false }) {
+export function InferenceSliceParameters({ draft, jointCandidate, change, reviewedLayout, disabled, tpErrors = {}, tpChecking = false }) {
     const runtime = draft.runtimeConfiguration || {};
+    const recommendation = reviewedLayout?.recommended || draft.sliceRecommendation;
+    const layouts = jointCandidate ? jointSliceLayouts(jointCandidate, runtime, reviewedLayout) : null;
     const [keys, setKeys] = useState([]), [error, setError] = useState('');
     const [draftInputs, setDraftInputs] = useState({});
     useEffect(() => {
@@ -32,6 +34,11 @@ export function InferenceSliceParameters({ draft, change, recommendation, disabl
         return () => controller.abort();
     }, [draft.clusterId]);
     const policy = runtime.placementPolicy || { type: 'None' };
+    const selectPolicy = type => {
+        if (type === 'auto') update({ placementPolicy: undefined });
+        else if (type === 'None') update({ placementPolicy: { type } });
+        else update({ placementPolicy: { type, topology: policy.topology || recommendation?.placementPolicy?.topology || firstKey || 'kubernetes.io/hostname' } });
+    };
     const update = values => change({ runtimeConfiguration: { ...runtime, ...values } });
     const clearDraftInput = key => setDraftInputs(current => {
         if (!(key in current)) return current;
@@ -78,23 +85,35 @@ export function InferenceSliceParameters({ draft, change, recommendation, disabl
     const firstKey = keys.find(key => !(hostnameBlocked && key === 'kubernetes.io/hostname'));
     return <section aria-label="P/D slice settings" className="space-y-3 pb-3 border-b border-theme-border">
         <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold">P/D slices and placement</h4><Badge tone={matches || auto ? 'success' : 'neutral'} size="xs">{auto ? 'Auto' : matches ? 'Recommended' : 'Custom'}</Badge></div>
+        {layouts && <p className="text-xs text-theme-muted">Joint recommendation keeps {jointCandidate.prefill_replicas} Prefill and {jointCandidate.replicas} Decode replicas in total. Choose a slice count to split both roles evenly. Generate a new plan to change totals or TP.</p>}
         {recommendation && <div className="space-y-2 text-xs text-theme-muted">
             <p>Recommended: {recommendation.slices} slice{recommendation.slices > 1 ? 's' : ''} × {recommendation.prefillReplicas}P/{recommendation.replicas}D · {recommendation.placementPolicy?.type}{recommendation.placementPolicy?.topology ? ` on ${recommendation.placementPolicy.topology}` : ''}. {recommendation.reason}</p>
             {!matches && <Button size="xs" variant="secondary" disabled={disabled} onClick={() => { setDraftInputs({}); update({ slices: recommendation.slices, prefillReplicas: recommendation.prefillReplicas, replicas: recommendation.replicas, placementPolicy: recommendation.placementPolicy }); }}>Use recommendation</Button>}
         </div>}
         <div className="grid gap-3 sm:grid-cols-2">
             {FIELDS.map(([key, label, hint]) => {
+                if (layouts && key === 'slices') {
+                    return <label key={key} className="block sm:col-span-2">{label}
+                        <Select className="mt-1" aria-label="Slices" value={runtime.slices ?? ''} disabled={disabled}
+                            onChange={event => update(layouts.find(layout => String(layout.slices ?? '') === event.target.value))}>
+                            {layouts.map(layout => <option key={layout.slices ?? 'auto'} value={layout.slices ?? ''}>
+                                {layout.slices ? `${layout.slices} × ${layout.prefillReplicas}P / ${layout.replicas}D` : 'Auto (recommended on apply)'}
+                            </option>)}
+                        </Select>
+                    </label>;
+                }
                 const fieldError = TP_FIELDS.has(key) ? tpErrors[key] : '';
                 const value = key in draftInputs ? draftInputs[key] : (runtime[key] == null ? '' : String(runtime[key]));
                 return <label key={key} className={cn('block text-sm', key === 'slices' && 'sm:col-span-2')}>{label}
-                    <Input className={cn('mt-1', fieldError && 'border-rose-500 focus:border-rose-500 focus:ring-rose-500/30 dark:border-rose-500 dark:focus:border-rose-500 dark:focus:ring-rose-500/30')} type="number" min="1" max={key === 'slices' ? 64 : undefined} placeholder={key === 'slices' ? 'Auto (recommended on apply)' : undefined} disabled={disabled} aria-invalid={Boolean(fieldError) || undefined} value={value} onChange={event => handleNumberChange(key, event.target.value)} onBlur={event => handleNumberBlur(key, event.target.value)} />
+                    <Input className={cn('mt-1', fieldError && 'border-rose-500 focus:border-rose-500 focus:ring-rose-500/30 dark:border-rose-500 dark:focus:border-rose-500 dark:focus:ring-rose-500/30')} type="number" min="1" max={key === 'slices' ? 64 : undefined} placeholder={key === 'slices' ? 'Auto (recommended on apply)' : undefined} disabled={disabled || Boolean(layouts)} aria-invalid={Boolean(fieldError) || undefined} value={value} onChange={event => handleNumberChange(key, event.target.value)} onBlur={event => handleNumberBlur(key, event.target.value)} />
                     {hint && <span className="mt-1 block text-xs text-theme-muted">{hint}</span>}
                     {TP_FIELDS.has(key) && tpChecking && !fieldError && <span className="mt-1 block text-xs text-theme-muted">Checking accelerator memory…</span>}
                     {fieldError && <div className="mt-1.5"><FormError message={fieldError} /></div>}
                 </label>;
             })}
             <label className="block text-sm">Slice placement policy
-                <Select className="mt-1" aria-label="Slice placement policy" disabled={disabled} value={policy.type} onChange={event => update({ placementPolicy: event.target.value === 'None' ? { type: 'None' } : { type: event.target.value, topology: policy.topology || recommendation?.placementPolicy?.topology || firstKey || 'kubernetes.io/hostname' } })}>
+                <Select className="mt-1" aria-label="Slice placement policy" disabled={disabled} value={layouts && !runtime.placementPolicy ? 'auto' : policy.type} onChange={event => selectPolicy(event.target.value)}>
+                    {layouts && <option value="auto">Auto (recommended on apply)</option>}
                     {TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </Select>
             </label>
