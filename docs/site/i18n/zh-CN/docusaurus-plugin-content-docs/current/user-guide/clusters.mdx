@@ -77,7 +77,8 @@ kubeconfig 自身命名空间；也不能使用保留的 `lens-deploy-` 池前�
 执行已开始或 operation ledger 非空后，Lens 命名空间不可更改：`PATCH /clusters/{id}` 和保存计划
 会返回 `409 lens_namespace_immutable`，API 会报告 `lensNamespaceImmutable`。Gateway
 命名空间在同一时刻变为不可更改；此后修改会返回 `409 gateway_namespace_immutable`。在向导
-中，不可变后 **General Settings** 中的 Lens namespace 字段会被禁用并显示说明；后续步骤以
+中，不可变后 **General Settings**（**Custom**）或 **Namespaces** 子步骤（**Basic**）中的
+Lens namespace 字段会被禁用并显示说明；后续步骤以
 只读方式展示命名空间，但 HF token 步骤在引用已有外部 Secret 时会显示该 Secret 的显式
 命名空间。
 同一 Kubernetes API 服务器上的两个存活集群不能将同一命名空间用作 Lens 命名空间或
@@ -231,7 +232,30 @@ kubectl create rolebinding lens-monitoring-operator \
 
 ### 配置计划
 
-8 步创建集群向导只保存 provisioning plan，不会在目标集群安装任何内容。
+创建集群向导提供两种模式。新建集群且没有可恢复的 draft 时，先选择 **Basic**（单屏精简设置）
+或 **Custom**；存在可恢复 draft 时会跳过选择并恢复已保存的模式。两种模式最后都会进入共享的
+**Review** 和 **Execute** 步骤；集群仍为 draft 期间可以在 **Basic** 与 **Custom** 之间切换
+（**Switch to Custom** / **Switch to Basic**），向导会尽量保留 draft 配置，并提示将展开或重置的步骤。
+
+- **Basic** 将配置集中在一个 **Basic setup** 屏幕，包含六个子步骤：**1 Cluster**（集群名称与上传
+  kubeconfig）、**2 Namespaces**（必填的 Lens 命名空间；可选的 Gateway、Monitoring 和 Grafana
+  命名空间位于可折叠的 **Configure additional namespaces** 区域，留空时跟随 Lens 命名空间）、
+  **3 Hugging Face token**、**4 Accelerator**（由硬件 profile 驱动的 **Accelerator** 与
+  **Device plugin** 下拉框）、**5 Model server**（仅 vLLM）和 **6 Model storage**（hostPath 或
+  NFS 及容量；容量留空默认 `1Ti`；已有可复用存储卷会显示为带 **Change** 的摘要）。Basic 不显示
+  General Settings 的 **Proxy** 与 **Advanced** 标签页、Gateway 详细设置（ext_authz 与 Lens 地址）、
+  Kubespray bootstrap、独立的 llm-d stack 与可观测性配置，以及独立的 Model Cache 步骤；这些使用
+  默认值（例如 Istio 网关、托管监控、硬件 profile 默认 runtime image 和默认预拉取策略）或复用已有资源。
+- **Custom** 保留分步向导：**General Settings**、**Onboard cluster**、**Gateway**、**Accelerator**、
+  **llm-d stack**、**Model Storage**、**Review** 和 **Execute**。
+
+在 **Basic** 模式下，子步骤 1 和 2 配置有效后（约 500 ms 无输入后）会自动运行复用检查：向导会自动
+创建 draft，并检查 Lens 与 Gateway 命名空间中的可复用资源，无需先点击 **Next**。可复用的已有
+HF Secret、加速器或存储等会以只读复用摘要显示并提供 **Change**，复用提示条会列出复用的来源命名空间
+并提供 **Clear reuse defaults**；修改 Lens 或 Gateway 命名空间会自动重新检查。
+
+在 **Custom** 模式下，8 步创建集群向导只保存 provisioning plan，不会在目标集群安装任何内容；
+**Basic** 通过单屏表单保存同一份计划。
 **Review** 分为两个标签页：**Plan** 显示已保存计划预览（包含监控配置摘要，以及
 **Namespaces** 行，列出实际生效的 Lens、Gateway、Prometheus 与 Grafana 命名空间；
 除非单独配置，Grafana 与 Prometheus 共用同一命名空间；以及 **llm-d stack** 行，
@@ -239,7 +263,7 @@ kubectl create rolebinding lens-monitoring-operator \
 列出集群上已存在的组件，并提供 **Re-detect** 按钮刷新该报告——当列表中有组件阻塞
 执行时，该标签页会显示警告标记。两个标签页都不会运行权限检查。
 
-在 **General Settings** 中，**General** 标签页设置集群名称、Lens 命名空间和可选描述；
+在 **Custom** 模式下，**General Settings** 的 **General** 标签页设置集群名称、Lens 命名空间和可选描述；
 **Proxy** 标签页可选择自动检测（沿用 Lens 后端代理环境变量），或为该集群填写自定义
 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY`；**Advanced** 标签页设置
 **Node inotify limit**（`fs.inotify.max_user_instances`），这是应用于每个节点的集群级设置。
@@ -328,7 +352,7 @@ fail-closed **version-mismatch**，绝不自动升级。若两个 Lens 拥有命
 controller，检测会 fail closed 为 **unhealthy** 并同时列出两个命名空间；升级前需移除
 重复项。全新安装仍以计划 Lens 命名空间为目标。
 
-**llm-d stack** 步骤分为三个子步骤：**1 Select model server**、**2 Confirm llm-d stack** 和 **3 Configure observability**。**Select model server** 以带 logo 图标的方块展示 **vLLM**、**vLLM-omni** 和 **SGLang**；目前仅 vLLM 支持集群安装，vLLM-omni 与 SGLang 显示为禁用并置灰（鼠标悬停时提示 **Not supported yet**），因此计划始终安装 vLLM。
+在 **Custom** 模式下，**llm-d stack** 步骤分为三个子步骤：**1 Select model server**、**2 Confirm llm-d stack** 和 **3 Configure observability**。**Select model server** 以带 logo 图标的方块展示 **vLLM**、**vLLM-omni** 和 **SGLang**；目前仅 vLLM 支持集群安装，vLLM-omni 与 SGLang 显示为禁用并置灰（鼠标悬停时提示 **Not supported yet**），因此计划始终安装 vLLM。
 
 在 **2 Confirm llm-d stack** 中，**Model server images (hardware profile defaults)** 分组只显示一次集群的 **vLLM runtime image**：所选加速器对应的硬件配置文件默认镜像（若选择了多个默认值不同的加速器，则每个不同的默认镜像各占一行），或点击 **Edit** 后设置的自定义镜像。点击 vLLM runtime image 旁的 **Edit** 可设置自定义 OCI 容器镜像引用（需包含 `:tag` 或 `@sha256:` 摘要），点击 **Reset to default** 可清除并使用默认值；留空时，默认镜像来自所选硬件配置文件（`runtime_image`）。镜像预拉取（包括直接管理员执行与编排平台管理员脚本）以及模型部署都会使用该集群镜像，其中单次部署的显式覆盖优先级最高，其次是集群 `vllmImage`，最后是硬件配置文件默认值。
 
@@ -384,7 +408,7 @@ controller，检测会 fail closed 为 **unhealthy** 并同时列出两个命名
   身份需要在其命名空间中具有 `monitoring.coreos.com` `prometheuses` get/list；
   Kubernetes 内置 `edit` 不包含该权限。
 
-**Model Storage** 步骤分为三个子步骤：**1 Configure storage**、**2 Configure HF token** 和 **3 Pre-download a model (optional)**。**Configure storage** 配置将成为该集群 Model Cache storage 的存储卷。**Configure HF token** 配置下载模型所需的 HF_TOKEN Secret。**Pre-download a model (optional)** 在启用时于 Execute 阶段向该存储预下载模型，否则保持存储为空。
+在 **Custom** 模式下，**Model Storage** 步骤分为三个子步骤：**1 Configure storage**、**2 Configure HF token** 和 **3 Pre-download a model (optional)**。**Configure storage** 配置将成为该集群 Model Cache storage 的存储卷。**Configure HF token** 配置下载模型所需的 HF_TOKEN Secret。**Pre-download a model (optional)** 在启用时于 Execute 阶段向该存储预下载模型，否则保持存储为空。在 **Basic** 模式下，**6 Model storage** 以 hostPath/NFS 字段和容量配置同一存储卷（容量留空默认 `1Ti`），或显示带 **Change** 的可复用存储摘要。
 
 点击 **Preflight** 会打开 **Execute** 步骤，并针对 edit kubeconfig 评估计划，将其拆分为：
 
@@ -538,6 +562,8 @@ draft，运行 **Preflight**，然后再次执行 operation 列表。仅有完�
 仅用于凭据轮换。它不会重新运行权限检查，也不会更改 provisioning plan。
 
 ## 通过 Kubespray 创建新集群
+
+Kubespray bootstrap 仅在 **Custom** 模式下提供，**Basic** 不显示该选项。请启动向导并选择 **Custom**，然后：
 
 1. 打开 **Clusters → Add**，在 **General Settings** 中填写 **Lens cluster name** 和 **Lens namespace**。**Description** 可选。
 2. 在 **Onboard cluster** 中保持 **Kubernetes** 选中，并选择 **Bootstrap a new cluster via Kubespray（通过 Kubespray 创建新集群）**。

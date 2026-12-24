@@ -8,16 +8,21 @@ publish as a model service. Sign in with access to create clusters and deploymen
 
 ## 1. Connect your cluster
 
-1. Open **Clusters → Add**.
-2. On **General Settings**, enter the **Lens cluster name** and **Lens namespace**; **Description** is optional. Use the **Proxy** tab if this cluster needs a custom proxy.
-3. On **Onboard cluster**, keep **Kubernetes** selected, choose **I already have a kubeconfig**, and upload the file.
-4. Complete **Gateway**, **Accelerator**, and **llm-d stack**. Keep the gateway on **Istio** and choose your cluster's accelerator. In the **llm-d stack** step, keep **vLLM** selected in **1 Select model server**, confirm the stack in **2 Confirm llm-d stack**, and review monitoring in **3 Configure observability**.
-5. On **Model Cache**, complete the token settings. A storage volume is required: choose **hostPath** or **NFS**, then enter its path and capacity.
-6. Follow **Review → Preflight → Execute → Complete**, wait for completion, then click **Done**.
-7. Select the new cluster and check its workers and **Deployable GPU**.
+1. Open **Clusters → Add**. When no resumable draft exists, choose **Basic** (the condensed one-screen setup) or **Custom**.
+2. In **Basic setup**, complete the six substeps:
+   1. **Cluster**: enter the **Lens cluster name** and upload the kubeconfig.
+   2. **Namespaces**: enter the required **Lens namespace**. Gateway, Monitoring, and Grafana namespaces are optional under **Configure additional namespaces** and follow the Lens namespace when left empty.
+   3. **Hugging Face token**: enter your token, or keep a reused existing secret.
+   4. **Accelerator**: choose the cluster's accelerator and device plugin.
+   5. **Model server**: keep **vLLM**.
+   6. **Model storage**: choose **hostPath** or **NFS** and enter its path and capacity (empty capacity defaults to `1Ti`).
+3. Follow **Review → Preflight → Execute → Complete**, wait for completion, then click **Done**.
+4. Select the new cluster and check its workers and **Deployable GPU**.
 
-No Kubernetes cluster yet? Follow [Bootstrap with Kubespray](/user-guide/clusters)
-first, then finish the same registration wizard. For storage field examples,
+In **Custom** mode, the same settings live in separate steps: **General Settings** (including proxy and advanced options), **Onboard cluster**, **Gateway**, **Accelerator**, **llm-d stack**, and **Model Storage**.
+
+No Kubernetes cluster yet? Switch to **Custom** mode and follow [Bootstrap with Kubespray](/user-guide/clusters)
+first, then finish the registration steps. For storage field examples,
 see [Storage](/user-guide/storage).
 
 ## 2. Download the model

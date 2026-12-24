@@ -16,7 +16,7 @@ Lens supports three ways to operate llm-d (plus OpenAI/Anthropic model clients c
 Yes:
 
 - **Non-Admin (`edit`) onboarding:** Register the cluster with a namespace-scoped kubeconfig. Lens runs Preflight, pauses at **Orchestration administrator namespace setup** to generate an idempotent, zero-secret bootstrap script for your cluster admin to run once, falls back to Prometheus-synthesized node and accelerator inventory when cluster-wide `kubectl get nodes` returns `403`, and uses a two-phase flow for deployment deletion. See [Clusters](/user-guide/clusters) and [Deployments](/user-guide/deployments).
-- **Custom vLLM image:** Under **Clusters → Edit cluster** (or the **llm-d stack** onboarding step), set a custom OCI **vLLM image** (`vllmImage` with a `:tag` or `@sha256:` digest), or leave it empty to inherit the selected hardware profile's `runtime_image`. Per-deployment overrides take highest precedence, followed by the cluster `vllmImage`, then the hardware profile default.
+- **Custom vLLM image:** Under **Clusters → Edit cluster** (or, in **Custom** mode, the **llm-d stack** onboarding step), set a custom OCI **vLLM image** (`vllmImage` with a `:tag` or `@sha256:` digest), or leave it empty to inherit the selected hardware profile's `runtime_image`. Per-deployment overrides take highest precedence, followed by the cluster `vllmImage`, then the hardware profile default.
 
 ### Can I add custom models and serving defaults to the Model Catalog?
 

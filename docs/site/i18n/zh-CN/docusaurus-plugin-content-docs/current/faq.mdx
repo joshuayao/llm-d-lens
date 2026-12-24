@@ -16,7 +16,7 @@ Lens 支持三种操作 llm-d 的方式（此外 OpenAI/Anthropic 模型客户�
 可以：
 
 - **非管理员（`edit`）接入：** 使用按命名空间授权的 kubeconfig 注册集群。Lens 会运行 Preflight，在**编排平台管理员命名空间配置**步骤生成一份不含明文密钥的幂等引导脚本交由集群管理员一次性执行；当集群级 `kubectl get nodes` 返回 `403` 时自动回退到基于 Prometheus 合成的节点与加速器库存；并在删除部署时使用两阶段清理流程。参见[集群](/user-guide/clusters)和[部署](/user-guide/deployments)。
-- **自定义 vLLM 镜像：** 在**集群 → 编辑集群**（或接入向导的 **llm-d stack** 步骤）中，设置自定义 OCI **vLLM image**（`vllmImage`，需带 `:tag` 或 `@sha256:` 摘要），或留空以继承所选硬件 profile 的 `runtime_image`。单次部署中的显式覆盖优先级最高，其次是集群 `vllmImage`，最后是硬件 profile 默认值。
+- **自定义 vLLM 镜像：** 在**集群 → 编辑集群**（或在 **Custom** 模式下接入向导的 **llm-d stack** 步骤）中，设置自定义 OCI **vLLM image**（`vllmImage`，需带 `:tag` 或 `@sha256:` 摘要），或留空以继承所选硬件 profile 的 `runtime_image`。单次部署中的显式覆盖优先级最高，其次是集群 `vllmImage`，最后是硬件 profile 默认值。
 
 ### 可以向模型目录（Model Catalog）添加自定义模型和服务默认值吗？
 

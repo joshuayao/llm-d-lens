@@ -35,6 +35,54 @@ export const WIZARD_STEP_IDS = [
     'execute',
 ];
 
+// Express mode condenses the configuration steps into a single setup step
+// before the shared Review and Execute steps. Custom mode keeps the original
+// eight-step sequence above.
+export const EXPRESS_STEP_IDS = ['express', 'review', 'execute'];
+
+export const EXPRESS_STEPS = [
+    { id: 'express', label: 'Express setup' },
+    { id: 'review', label: 'Review' },
+    { id: 'execute', label: 'Execute' },
+];
+
+// Labels for the custom wizard steps, matching `STEPS` in the wizard component.
+const WIZARD_STEP_LABELS = {
+    basics: 'General Settings',
+    onboard: 'Onboard cluster',
+    gateway: 'Gateway',
+    accelerator: 'Accelerator',
+    versions: 'llm-d stack',
+    storage: 'Model Storage',
+    review: 'Review',
+    execute: 'Execute',
+};
+
+/** Ordered step ids for the selected create mode. */
+export function activeStepIds(mode) {
+    return mode === 'express' ? [...EXPRESS_STEP_IDS] : [...WIZARD_STEP_IDS];
+}
+
+/** Previous step id in the active mode, or null at the first step/unknown id. */
+export function previousStepId(mode, stepId) {
+    const ids = activeStepIds(mode);
+    const index = ids.indexOf(stepId);
+    return index > 0 ? ids[index - 1] : null;
+}
+
+/** Next step id in the active mode, or null at the last step/unknown id. */
+export function nextStepId(mode, stepId) {
+    const ids = activeStepIds(mode);
+    const index = ids.indexOf(stepId);
+    return index >= 0 && index < ids.length - 1 ? ids[index + 1] : null;
+}
+
+/** Human label for a step id; unknown ids are returned unchanged as text. */
+export function stepLabel(stepId) {
+    const express = EXPRESS_STEPS.find((step) => step.id === stepId);
+    return express?.label || WIZARD_STEP_LABELS[stepId] || String(stepId ?? '');
+}
+
 // Target-cluster providers offered on the onboard step. Only providers that
 // are not disabled can be selected; future providers plug in through this list.
 export const ONBOARD_PROVIDERS = [
@@ -75,6 +123,7 @@ export const LAST_CONFIGURATION_STEP = 'storage';
 
 export const RESUME_STORAGE_KEY = 'lens.createCluster.draftId';
 export const RESUME_STEP_KEY = 'lens.createCluster.step';
+export const RESUME_MODE_KEY = 'lens.createCluster.mode';
 export const EXECUTION_TOKEN_KEY_PREFIX = 'lens.createCluster.executionToken.';
 
 // The current UI has no inputs for the gateway namespace/name, while the plan
@@ -267,6 +316,20 @@ export function proxyStepValid(state = {}) {
     if (mode === 'auto') return true;
     return mode === 'custom'
         && Boolean(text(state.httpProxy) || text(state.httpsProxy) || text(state.noProxy));
+}
+
+/**
+ * True when Basic substeps 1 (Cluster) and 2 (Namespaces) are configured,
+ * independent of the reuse-satisfied substeps 3-6 and hardware profiles.
+ */
+export function expressReuseReady(state = {}) {
+    const base = state && typeof state === 'object' ? state : {};
+    return Boolean(text(base.name))
+        && (Boolean(base.file) || Boolean(base.clusterId))
+        && lensNamespaceValid(base.lensNamespace, { kubeconfigNamespace: base.kubeconfigNamespace })
+        && (!gatewayNamespaceValidationError(base) || gatewayNamespaceNeedsReuseInspection(base))
+        && monitoringStepValid(base)
+        && proxyStepValid(base);
 }
 
 /** Build the cluster proxy PATCH/POST payload from the wizard's proxy fields. */
@@ -856,13 +919,47 @@ export function clearResumeDraftId(storage = defaultResumeStorage()) {
     }
 }
 
+/** Read the persisted create mode, tolerating disabled/unavailable storage. */
+export function loadResumeMode(storage = defaultResumeStorage()) {
+    try {
+        const value = storage?.getItem?.(RESUME_MODE_KEY);
+        const normalized = typeof value === 'string' ? value.trim() : '';
+        return normalized === 'express' || normalized === 'custom' ? normalized : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Persist the create mode so a refresh or later visit keeps the same wizard. */
+export function saveResumeMode(mode, storage = defaultResumeStorage()) {
+    if (mode !== 'express' && mode !== 'custom') return;
+    try {
+        storage?.setItem?.(RESUME_MODE_KEY, mode);
+    } catch {
+        // Resume is unavailable when storage is disabled.
+    }
+}
+
+/** Clear the remembered create mode after finalize or discard. */
+export function clearResumeMode(storage = defaultResumeStorage()) {
+    try {
+        storage?.removeItem?.(RESUME_MODE_KEY);
+    } catch {
+        // Nothing to clean up when storage is unavailable.
+    }
+}
+
+function isResumeStepId(stepId) {
+    return WIZARD_STEP_IDS.includes(stepId) || EXPRESS_STEP_IDS.includes(stepId);
+}
+
 /** Read the last configuration step the user was on. */
 export function loadResumeStep(storage = defaultResumeStorage()) {
     try {
         const value = storage?.getItem?.(RESUME_STEP_KEY);
         // Older drafts stored the separate Model Cache step before Storage.
         const normalized = value === 'modelCache' ? 'storage' : value;
-        return normalized && WIZARD_STEP_IDS.includes(normalized) ? normalized : null;
+        return normalized && isResumeStepId(normalized) ? normalized : null;
     } catch {
         return null;
     }
@@ -870,7 +967,7 @@ export function loadResumeStep(storage = defaultResumeStorage()) {
 
 /** Persist the step the wizard should reopen on the next visit. */
 export function saveResumeStep(stepId, storage = defaultResumeStorage()) {
-    if (!stepId || !WIZARD_STEP_IDS.includes(stepId)) return;
+    if (!stepId || !isResumeStepId(stepId)) return;
     try {
         storage?.setItem?.(RESUME_STEP_KEY, String(stepId));
     } catch {
@@ -878,9 +975,10 @@ export function saveResumeStep(stepId, storage = defaultResumeStorage()) {
     }
 }
 
-/** Clear the draft id and the remembered step (finalize/discard). */
+/** Clear the draft id, remembered step and create mode (finalize/discard). */
 export function clearResumeState(storage = defaultResumeStorage()) {
     clearResumeDraftId(storage);
+    clearResumeMode(storage);
     try {
         storage?.removeItem?.(RESUME_STEP_KEY);
     } catch {
@@ -1150,6 +1248,63 @@ export function resumeStepForPlan(plan, { finished = false, lastStep = null } = 
         return plan ? normalized : 'onboard';
     }
     return 'basics';
+}
+
+function hasNonEmptyPlan(plan) {
+    return Boolean(plan && typeof plan === 'object' && Object.keys(plan).length > 0);
+}
+
+/**
+ * True when an express plan has enough configured state to open Review.
+ * A partial early plan (no storage, accelerators or HF source, or missing
+ * namespace/monitoring sections) returns to the Basic step instead.
+ */
+export function expressPlanReadyForReview(plan, { draftHfTokenSaved = false } = {}) {
+    if (!hasNonEmptyPlan(plan)) return false;
+    const storage = plan.storage && typeof plan.storage === 'object' ? plan.storage : {};
+    const storageKind = text(storage.kind);
+    if (!storageKind || storageKind === 'none') return false;
+    const accelerators = Array.isArray(plan.accelerators) ? plan.accelerators : [];
+    if (accelerators.length === 0) return false;
+    const secret = plan.hfTokenSecret || plan.hf_token_secret || {};
+    const tokenSource = text(secret.tokenSource ?? secret.token_source);
+    const existingSecret = tokenSource.startsWith('existing-secret:')
+        && Boolean(text(tokenSource.slice('existing-secret:'.length)));
+    if (!existingSecret && draftHfTokenSaved !== true) return false;
+    const lensNamespace = text(plan.lensNamespace ?? plan.lens_namespace);
+    const gateway = plan.gateway;
+    const monitoring = plan.monitoring;
+    if (!lensNamespace) return false;
+    if (!gateway || typeof gateway !== 'object' || Object.keys(gateway).length === 0) return false;
+    if (!monitoring || typeof monitoring !== 'object' || Object.keys(monitoring).length === 0) return false;
+    return true;
+}
+
+/**
+ * Resolve the mode and step a resumed wizard should open on. A finished cluster
+ * always opens Execute in its remembered mode. Express opens Review only when
+ * the saved plan is complete enough for review; partial early plans return to
+ * the Basic step. Custom keeps the plan/step heuristic from `resumeStepForPlan`.
+ */
+export function resolveResumeSession({
+    mode,
+    step,
+    plan,
+    finished,
+    draftHfTokenSaved = false,
+} = {}) {
+    const resumeMode = mode === 'express' ? 'express' : 'custom';
+    if (finished) return { mode: resumeMode, step: 'execute' };
+    if (resumeMode === 'express') {
+        return {
+            mode: 'express',
+            step: expressPlanReadyForReview(plan, { draftHfTokenSaved }) ? 'review' : 'express',
+        };
+    }
+    return {
+        mode: 'custom',
+        step: resumeStepForPlan(plan, { lastStep: step }),
+    };
 }
 
 export function storageSpecValid(state = {}) {
@@ -1563,6 +1718,185 @@ const HF_REUSE_FIELD_KEYS = Object.freeze([
     'secretNamespaceMode',
 ]);
 
+const MONITORING_REUSE_FIELD_KEYS = Object.freeze([
+    'monitoringMode',
+    'monitoringNamespace',
+    'grafanaNamespace',
+    'prometheusUrl',
+    'grafanaUrl',
+    'prometheusNodePort',
+    'grafanaNodePort',
+    'monitoringHost',
+    'installAcceleratorExporters',
+]);
+
+function scopeFlag(scopes, name) {
+    if (!scopes) return false;
+    if (Array.isArray(scopes)) return scopes.includes(name);
+    if (scopes instanceof Set) return scopes.has(name);
+    if (typeof scopes === 'object') return scopes[name] === true;
+    return false;
+}
+
+function acceleratorSelectionExplicit(state = {}) {
+    const source = text(state.acceleratorSelectionSource);
+    if (source) return source === 'user' || source === 'resume';
+    return state.acceleratorSelectionTouched === true
+        || state.selectedAcceleratorsTouched === true;
+}
+
+function hfManualOverride(state = {}) {
+    return state.hfTokenManual === true || Boolean(text(state.hfToken));
+}
+
+function hasExplicitStorageInput(state = {}) {
+    if (!state || typeof state !== 'object') return false;
+    return state.storageEdited === true || state.storageTouched === true;
+}
+
+function expressReuseKeyApplicable(state = {}, key) {
+    const base = state && typeof state === 'object' ? state : {};
+    if (key === 'gatewayAuthzHost') return true;
+    if (MONITORING_REUSE_FIELD_KEYS.includes(key)) {
+        if (scopeFlag(base.reuseScopeOverrides, 'monitoring')) return false;
+        if (key === 'monitoringNamespace' && base.monitoringNamespaceEdited === true) return false;
+        if (key === 'grafanaNamespace' && base.grafanaNamespaceEdited === true) return false;
+        if (key === 'monitoringMode' && base.monitoringModeEdited === true) return false;
+        return true;
+    }
+    if (key === 'selectedAccelerators') {
+        return !scopeFlag(base.reuseScopeOverrides, 'accelerators')
+            && !acceleratorSelectionExplicit(base);
+    }
+    if (HF_REUSE_FIELD_KEYS.includes(key)) {
+        return !scopeFlag(base.reuseScopeOverrides, 'hfSecret')
+            && !hfManualOverride(base);
+    }
+    if (STORAGE_REUSE_FIELD_KEYS.includes(key)) {
+        return !scopeFlag(base.reuseScopeOverrides, 'storage')
+            && !hasExplicitStorageInput(base);
+    }
+    return true;
+}
+
+/**
+ * Merge inspection reuse fields into an express wizard state. Express mode keeps
+ * explicit user edits per value flag/scope override while gateway
+ * identity/authz, HF Secret reuse, Lens namespace reuse and auto-supported
+ * scopes follow the inspection like
+ * `applyReuseDefaults`/`applyGatewayNamespaceReuseDefaults`. An empty
+ * `gatewayAuthzHost` always applies (reusing a namespace without ext_authz
+ * explicitly clears the cluster default). Storage fields already touched by the
+ * operator are preserved as a group. Unknown applied keys pass through.
+ */
+export function mergeExpressAppliedFields(state = {}, appliedFields = {}) {
+    const base = state && typeof state === 'object' ? state : {};
+    const applied = appliedFields && typeof appliedFields === 'object' ? appliedFields : {};
+    const merged = { ...base };
+    for (const [key, value] of Object.entries(applied)) {
+        if (value === undefined) continue;
+        if (!expressReuseKeyApplicable(base, key)) continue;
+        merged[key] = value;
+    }
+    return merged;
+}
+
+/**
+ * Resolve the express Gateway ext_authz host without issuing a request: an
+ * applied inspection value (including an explicit empty string), then the
+ * current state, then the cluster record, then the first discovered host.
+ */
+export function resolveExpressAuthzHost({
+    currentState,
+    appliedFields,
+    cluster,
+    listHosts,
+} = {}) {
+    if (
+        appliedFields
+        && typeof appliedFields === 'object'
+        && Object.prototype.hasOwnProperty.call(appliedFields, 'gatewayAuthzHost')
+        && appliedFields.gatewayAuthzHost !== undefined
+    ) {
+        return String(appliedFields.gatewayAuthzHost ?? '');
+    }
+    const stateHost = text(currentState?.gatewayAuthzHost);
+    if (stateHost) return stateHost;
+    const clusterHost = text(cluster?.gatewayAuthzHost);
+    if (clusterHost) return clusterHost;
+    const firstHost = Array.isArray(listHosts) ? text(listHosts[0]) : '';
+    return firstHost || '';
+}
+
+/**
+ * Mode switching is always allowed before a cluster draft exists. With a draft
+ * it stays available only while the draft is unfinished, not finalizing, and
+ * execution is not blocked.
+ */
+export function canSwitchMode({
+    hasCluster = false,
+    draft,
+    finishing = false,
+    executionBlocked = false,
+} = {}) {
+    if (!hasCluster) return true;
+    return draft !== false && !finishing && !executionBlocked;
+}
+
+const EXPRESS_HIDDEN_CUSTOM_FIELD_CHECKS = Object.freeze([
+    ['description', (state) => Boolean(text(state.description))],
+    ['proxyMode', (state) => {
+        const mode = text(state.proxyMode);
+        return Boolean(mode) && mode !== 'auto';
+    }],
+    ['httpProxy', (state) => Boolean(text(state.httpProxy))],
+    ['httpsProxy', (state) => Boolean(text(state.httpsProxy))],
+    ['noProxy', (state) => Boolean(text(state.noProxy))],
+    ['monitoringMode', (state) => Boolean(text(state.monitoringMode))],
+    ['gatewayProvider', (state) => Boolean(text(state.gatewayProvider))],
+    ['gatewayName', (state) => Boolean(text(state.gatewayName))],
+    ['gatewayClassName', (state) => Boolean(text(state.gatewayClassName))],
+    ['gatewayPort', (state) => Boolean(text(state.gatewayPort))],
+    ['gatewayServiceType', (state) => Boolean(text(state.gatewayServiceType))],
+    ['gatewayPublicUrl', (state) => Boolean(text(state.gatewayPublicUrl))],
+    ['gatewayAuthzHost', (state) => Boolean(text(state.gatewayAuthzHost))],
+    ['vllmImage', (state) => Boolean(text(state.vllmImage))],
+    ['prewarmEnabled', (state) => state.prewarmEnabled === true],
+    ['repoId', (state) => Boolean(text(state.repoId))],
+]);
+
+/**
+ * Summarize a mode switch for the confirmation dialog.
+ *
+ * `kept` lists non-empty state field keys that the target mode preserves but
+ * does not display (custom -> express hides custom-only controls such as the
+ * description, a non-auto proxy, monitoring mode, gateway identity and image
+ * overrides). `reset` lists the extra target-mode step ids the operator will be
+ * asked to edit (express -> custom expands Gateway, Accelerator, llm-d stack and
+ * Model Storage again). Same-mode or unknown transitions return empty lists.
+ */
+export function modeSwitchDiff(fromMode, toMode, state = {}) {
+    if (fromMode === toMode) return { kept: [], reset: [] };
+    const source = state && typeof state === 'object' ? state : {};
+    if (toMode === 'express') {
+        return {
+            kept: EXPRESS_HIDDEN_CUSTOM_FIELD_CHECKS
+                .filter(([, isPresent]) => isPresent(source))
+                .map(([key]) => key),
+            reset: [],
+        };
+    }
+    if (fromMode === 'express' && toMode === 'custom') {
+        // Steps that custom mode asks for in addition to the shared basics,
+        // onboard, review and execute steps.
+        return {
+            kept: [],
+            reset: ['gateway', 'accelerator', 'versions', 'storage'],
+        };
+    }
+    return { kept: [], reset: [] };
+}
+
 /**
  * HF token Secret reuse defaults for a resumed draft that still plans to create
  * its Secret and has no saved draft token. Saved gateway/monitoring/storage/
@@ -1813,47 +2147,72 @@ export function reuseSummaries(inspection = {}) {
 }
 
 // Reuse summaries are grouped by the namespace scope that produced them. The
-// Gateway group is identified by the full namespace pair; the Lens group only by
-// the Lens namespace, because a Gateway edit keeps Lens-scoped fields applied.
+// Gateway group is identified by the full namespace pair; the Lens namespace
+// group by the Lens-namespace key. Within the Lens group, each reusable item
+// also has its own applied marker so a scope can be overridden or cleared
+// without hiding the other scopes.
 const REUSE_GATEWAY_SCOPE_FIELDS = Object.freeze([
     'gateway',
     'gatewayCandidates',
     'gatewayProviderKnown',
     'authz',
 ]);
-const REUSE_LENS_SCOPE_FIELDS = Object.freeze([
-    'inotify',
-    'accelerators',
-    'monitoring',
-    'monitoringCandidates',
-    'hfSecret',
-    'storage',
-    'storageCandidates',
-]);
+const REUSE_SCOPE_FIELDS = Object.freeze({
+    inotify: Object.freeze(['inotify']),
+    accelerators: Object.freeze(['accelerators']),
+    monitoring: Object.freeze(['monitoring', 'monitoringCandidates']),
+    hfSecret: Object.freeze(['hfSecret']),
+    storage: Object.freeze(['storage', 'storageCandidates']),
+});
+const REUSE_LENS_SCOPE_FIELDS = Object.freeze(
+    Object.values(REUSE_SCOPE_FIELDS).flat(),
+);
 
 /**
  * Hide the summary groups whose defaults are no longer applied, restoring that
  * group's empty values so every `.length`, truthiness and `?.` call site keeps
- * working. Applied groups are returned as inspected.
+ * working. Applied groups are returned as inspected. Per-item flags default to
+ * the Lens namespace flag for backwards compatibility with callers that only
+ * track the Lens/Gateway namespace markers.
  */
-export function reuseSummariesForAppliedScopes(summaries = {}, { gateway = false, lens = false } = {}) {
+export function reuseSummariesForAppliedScopes(
+    summaries = {},
+    {
+        gateway = false,
+        lens = false,
+        inotify,
+        accelerators,
+        monitoring,
+        hfSecret,
+        storage,
+    } = {},
+) {
     const empty = emptyReuseSummaries();
     const result = { ...empty, ...(summaries || {}) };
+    const lensApplied = Boolean(lens);
     if (!gateway) {
         for (const key of REUSE_GATEWAY_SCOPE_FIELDS) result[key] = empty[key];
     }
-    if (!lens) {
+    if (!lensApplied) {
         for (const key of REUSE_LENS_SCOPE_FIELDS) result[key] = empty[key];
+        return result;
+    }
+    const scopeApplied = (flag) => flag === undefined ? true : Boolean(flag);
+    const flags = { inotify, accelerators, monitoring, hfSecret, storage };
+    for (const [scope, keys] of Object.entries(REUSE_SCOPE_FIELDS)) {
+        if (scopeApplied(flags[scope])) continue;
+        for (const key of keys) result[key] = empty[key];
     }
     return result;
 }
 
 /**
  * The summaries and notice state that describe the reuse decision which produced
- * the fields currently on screen. A scope is summarised only while the defaults
- * applied for that scope still match the namespaces selected now: the Lens scope
- * by Lens-namespace key, the Gateway scope by the full pair key. Evidence alone
- * never re-derives a summary after a reset or a namespace change.
+ * the fields currently on screen. A scope is summarised only while the evidence
+ * matches the current namespaces, its applied marker is set and it is not
+ * overridden: the Lens namespace by Lens-namespace key, the Gateway scope by
+ * the full pair key. Evidence alone never re-derives a summary after a reset or
+ * a namespace change.
  */
 export function reuseDisplay({
     evidence = {},
@@ -1862,14 +2221,49 @@ export function reuseDisplay({
     pairKey = null,
     optedOut = false,
     clearedScopes = [],
+    overriddenScopes = null,
+    reuseAppliedScopes = undefined,
 } = {}) {
     const lensApplied = Boolean(lensKey) && applied?.lensKey === lensKey;
     const gatewayApplied = Boolean(pairKey) && applied?.pairKey === pairKey;
+    const markersProvided = reuseAppliedScopes !== undefined && reuseAppliedScopes !== null;
+    const markerHasKey = (scope) => {
+        if (Array.isArray(reuseAppliedScopes)) return reuseAppliedScopes.includes(scope);
+        if (reuseAppliedScopes instanceof Set) return reuseAppliedScopes.has(scope);
+        return typeof reuseAppliedScopes === 'object'
+            && Object.prototype.hasOwnProperty.call(reuseAppliedScopes, scope);
+    };
+    const scopeMarker = (scope, fallback) => (
+        markersProvided ? scopeFlag(reuseAppliedScopes, scope) : fallback
+    );
+    const override = (scope) => scopeFlag(overriddenScopes, scope);
+    const lensScopeApplied = scopeMarker('lens', lensApplied) && !override('lens');
+    const gatewayScopeApplied = scopeMarker('gateway', gatewayApplied) && !override('gateway');
+    const applicable = (scope) => lensScopeApplied
+        && scopeMarker(scope, true)
+        && !override(scope);
+    const monitoringShown = applicable('monitoring');
+    const acceleratorsShown = applicable('accelerators');
+    const hfSecretShown = applicable('hfSecret');
+    const storageShown = applicable('storage');
+    // The reconcile markers track the scopes that carry wizard fields; the
+    // inotify summary follows the Lens scope unless an explicit marker or
+    // override is supplied.
+    const inotifyShown = lensScopeApplied
+        && (markersProvided && markerHasKey('inotify')
+            ? scopeFlag(reuseAppliedScopes, 'inotify')
+            : true)
+        && !override('inotify');
     const summaries = reuseSummariesForAppliedScopes(evidence, {
-        gateway: gatewayApplied,
-        lens: lensApplied,
+        gateway: gatewayScopeApplied,
+        lens: lensScopeApplied,
+        inotify: inotifyShown,
+        monitoring: monitoringShown,
+        accelerators: acceleratorsShown,
+        hfSecret: hfSecretShown,
+        storage: storageShown,
     });
-    const reused = lensApplied || gatewayApplied;
+    const reused = lensScopeApplied || gatewayScopeApplied;
     return {
         summaries,
         banner: {
@@ -2155,6 +2549,20 @@ export function wizardStepCanAdvance(stepId, state = {}) {
             return monitoringStepValid(state) && !vllmImageValidationError(state);
         case 'storage':
             return storageStepValid(state) && modelCacheStepValid(state);
+        case 'express':
+            return Boolean(text(state.name))
+                && (Boolean(state.file) || Boolean(state.clusterId))
+                && lensNamespaceValid(state.lensNamespace, { kubeconfigNamespace: state.kubeconfigNamespace })
+                && (!gatewayNamespaceValidationError(state) || gatewayNamespaceNeedsReuseInspection(state))
+                && monitoringStepValid(state)
+                && (
+                    state.acceleratorsReused === true
+                    || Object.values(state.selectedAccelerators || {}).some(
+                        (modes) => Array.isArray(modes) && modes.length > 0,
+                    )
+                )
+                && storageStepValid(state)
+                && proxyStepValid(state);
         case 'review':
             return Boolean(
                 state.permissionsSufficient

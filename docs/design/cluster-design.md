@@ -975,6 +975,124 @@ See the [database design](database-design.md) for relational boundaries.
 
 ---
 
+### Creation modes: Basic (express) and Custom
+
+The current wizard starts at a creation-mode chooser and then runs one of two
+mode-specific step sequences (`CreateClusterWizard.jsx:288-310`, `:4304-4363`;
+`clusterWizardState.js:41-84`):
+
+- **Basic** has internal id `express` and step ids `express`, `review`,
+  `execute`. The UI labels the setup step **Basic setup**; `EXPRESS_STEPS`
+  itself calls it **Express setup**. Basic is one screen with six substeps:
+  1. **Cluster** (Lens cluster name and kubeconfig), 2. **Namespaces** (Lens
+  namespace plus an optional expandable Gateway/Monitoring/Grafana section),
+  3. **Hugging Face token**, 4. **Accelerator**, 5. **Model server**, and
+  6. **Model storage**. Review and Execute are shared with Custom.
+- **Custom** has internal id `custom` and keeps the eight-step sequence
+  `basics`, `onboard`, `gateway`, `accelerator`, `versions`, `storage`,
+  `review`, `execute`.
+
+Choosing a mode records it with the resume state and opens the mode's first
+step (`express` for Basic, `basics` for Custom). Mode switching stays available
+through `canSwitchMode`: always before a draft exists, and with a draft only
+while it is unfinished, not finalizing, and execution is not blocked. The
+header **Switch to …** action opens a confirmation dialog using
+`modeSwitchDiff`; switching changes the active step set and returns to the
+target mode's first step. Basic computes effective values for Custom fields it
+does not display -- empty description, auto proxy, Gateway identity/defaults,
+monitoring mode/namespaces, accelerator exporter install, prewarm disabled,
+empty repo id with `main` revision, and default `1Ti` storage capacity
+(`CreateClusterWizard.jsx:1544-1689`) -- while preserving the underlying Custom
+inputs so a later switch back to Custom keeps them. The dialog lists
+Custom-to-Basic fields kept but hidden, and asks the operator to review the
+Gateway, Accelerator, llm-d stack and Model Storage steps when returning to
+Custom. Model-server selection is visible in both modes but is neither part of
+namespace reuse nor written into the saved plan by `planConfigFromWizardState`.
+
+Early reuse detection in Basic is automatic. Readiness for the probe requires
+only a non-empty name, a kubeconfig file or an existing draft id, a valid Lens
+namespace, a valid Gateway namespace (or one still awaiting inspection), and
+valid monitoring and proxy state; substeps 3-6 and hardware-profile loading are
+deliberately excluded. When ready, a 500 ms debounce creates the draft if none
+exists (uploading the kubeconfig and checking the Kubernetes version, removing
+an unusable draft), persists any entered HF token as the draft's saved token,
+and saves the plan with applied reuse fields. A failed auto-create records the
+name, namespaces and kubeconfig identity as a failed input key so the same
+inputs do not retry automatically; changing those inputs or pressing **Retry**
+clears the failure and re-arms the effect. With an existing draft, the same
+500 ms debounce inspects the Lens/Gateway pair whenever its pair key changes,
+skips a cached pair, and stays idle while the Lens namespace is immutable or
+another operation is busy. The Basic screen shows **Checking reusable
+resources…**, **Could not check reusable resources.** with **Retry**, or no
+status once ready.
+
+Reuse inspection uses the read-only
+`POST /clusters/{cluster_id}/inspect-lens-namespace` endpoint: it trims the
+namespaces, defaults an empty Gateway namespace to Lens, and caches by cluster +
+Lens + Gateway key.
+When a namespace exists, proven defaults are applied -- Gateway-scoped defaults
+in `gatewayOnly` mode, and only namespace facts for an opted-out pair -- while
+preserving explicit operator choices. In Basic the merge keeps: monitoring
+namespace, Grafana namespace and monitoring mode when edited or the monitoring
+scope is overridden; accelerator selection when overridden, touched, or sourced
+from user/resume; HF Secret reuse when overridden or a token was entered;
+storage reuse when overridden, touched or edited. Unknown keys pass through,
+and `gatewayAuthzHost` always accepts the inspection value, including an
+explicit empty value that clears a cluster default. Reuse-applied values do not
+mark monitoring/Grafana namespaces edited and record accelerator source
+`reuse`; the explicit resume path marks them edited and records source
+`resume`. If neither namespace exists and a prior inspection had proved reuse,
+reuse state is reset; otherwise the inspection is recorded without applied
+fields so operator inputs remain. A failed inspection clears the inspection and
+applied fields. Applied values satisfy the remaining substeps and appear as
+compact summaries with **Change** for HF Secret, Accelerator and Storage, plus
+a monitoring summary when monitoring was reused.
+
+Namespace edits invalidate reuse locally rather than reconciling field by
+field. Editing the Lens namespace on an existing draft with reuse applied
+resets reuse-derived fields, restores the default accelerator selection,
+clears applied markers and scopes, and clears the stored inspection. Editing
+the Gateway namespace clears only the pair inspection key and Gateway-scoped
+fields, keeping Lens-scoped fields and summaries; the new pair is inspected by
+the existing-draft effect when ready. Monitoring/Grafana edits only set edited
+flags, so they neither trigger re-inspection nor allow a later inspection to
+overwrite them. Reuse-banner opt-out keeps inspection facts (namespaces stay
+`existing`), clears adopted contents, persists the opt-out by cluster and
+namespace pair, and saves the cleared plan; **Use reuse again** clears the
+opt-out, re-inspects, and saves restored fields.
+
+In Basic, **Next** uses the full advance check including loaded hardware
+profiles and requires the HF token, marking the field attempted and focusing it
+when missing. With an existing draft it persists Basic settings (name, empty
+description, auto proxy; hidden Custom fields are not synced), refreshes or
+reuses the inspection, persists any entered token as the saved draft token,
+saves the plan with the settings' `ifMatch`, and advances to Review; without a
+draft it uses the auto-create path and advances on success. Plan saves build
+from wizard state and send the current plan hash unless an explicit `ifMatch`
+is given; in Basic the response does not reclassify monitoring/Grafana
+namespaces as edited, and a failed save keeps the wizard on its step. Resume
+loads the saved draft and plan, applies fields through the explicit resume
+path, resolves the Lens namespace, restores proxy settings and the saved
+draft-token flag, and selects mode and step. A saved Basic plan opens Review
+only when storage, accelerator, HF token source, Lens namespace, Gateway and
+monitoring are complete enough -- a plan creating its own HF token Secret
+qualifies when the draft has a saved token -- otherwise it opens Basic; a
+finished cluster opens Execute. Resume also performs one best-effort backfill
+when a plan exists, storage is still unconfigured and a Lens namespace is
+known, applying missing storage or HF Secret reuse fields without replacing
+saved fields; it never reconciles other stale scopes. **Close** keeps the draft
+for resume, **Discard** deletes an unfinished draft through the existing
+discard path, and `pagehide` cleanup removes only an early draft with no plan
+hash and no administrator handoff.
+
+Non-goals for this flow: no backend behavior or endpoint change; no plan write
+queue, 409 retry queue or plan-conflict UI; no asynchronous Close lifecycle; no
+auto-save on every keystroke; no request sequencing, cancellation or plan
+fingerprint guard in the Basic reuse effects; no model-server reuse; no
+automatic re-inspection on monitoring/Grafana edits.
+
+---
+
 
 
 <!-- /design-part: wizard -->
@@ -1540,8 +1658,11 @@ Lens-created. Deletion deletes a namespace only when the stored proof is
 (cluster-wide/namespace-stable installs plus `exporter:*`); per-cluster monitors,
 Gateway manifests/authz, IPP, storage, Secrets, cache Jobs and similar stay out.
 
-The wizard runs inspection after Basic Info. Later reused steps become compact
-**Reused from <namespace>** cards with a **Clear reuse defaults** action; Stack
+The wizard runs inspection after Basic Info in Custom, and automatically inside
+Basic as soon as substeps 1-2 are ready (see
+[Creation modes: Basic (express) and Custom](#creation-modes-basic-express-and-custom)). Later reused
+steps become compact **Reused from <namespace>** cards with a **Clear reuse
+defaults** action; Stack
 rows read **Reused (verified by administrator on …)** or **Reused (earlier admin
 handoff on …)**. A reuse summary or notice state describes the reuse decision
 that produced the fields currently on screen, so Lens-scoped and Gateway-scoped

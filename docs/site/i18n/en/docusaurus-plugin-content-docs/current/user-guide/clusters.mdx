@@ -93,7 +93,7 @@ prefix. Once the cluster is finalized, its execution has started, or its
 operation ledger is non-empty, the Lens namespace is immutable: `PATCH /clusters/{id}` and
 saving a plan return `409 lens_namespace_immutable`, and the API reports
 `lensNamespaceImmutable`. The Gateway namespace becomes immutable at the same
-point; changing it then returns `409 gateway_namespace_immutable`. In the wizard, the Lens namespace field in General Settings
+point; changing it then returns `409 gateway_namespace_immutable`. In the wizard, the Lens namespace field in **General Settings** (**Custom**) or the **Namespaces** substep (**Basic**)
 is disabled with an explanation once immutable; later steps show the namespace
 read-only, except the HF token step, which shows an existing external Secret's
 explicit namespace.
@@ -252,8 +252,44 @@ Cluster-scoped reads are optional. When denied, Lens falls back to: Prometheus-s
 
 ### Configure the plan
 
-The 8-step Create Cluster wizard saves a provisioning plan without installing
-anything on the target cluster. **Review** splits into two tabs: **Plan** shows
+The Create Cluster wizard offers two modes. When you start a new cluster without
+a resumable draft, choose **Basic** (the condensed one-screen setup) or **Custom**;
+a resumable draft skips the choice and restores its saved mode. Both modes end
+with the shared **Review** and **Execute** steps, and you can switch between
+**Basic** and **Custom** while the cluster is a draft (**Switch to Custom** /
+**Switch to Basic**); the wizard keeps draft settings where possible and lists
+the steps that will expand or reset.
+
+- **Basic** condenses configuration into one **Basic setup** screen with six
+  substeps: **1 Cluster** (cluster name and kubeconfig upload), **2 Namespaces**
+  (required Lens namespace; optional Gateway, Monitoring, and Grafana namespaces
+  under the collapsible **Configure additional namespaces** section, each
+  following the Lens namespace when left empty), **3 Hugging Face token**,
+  **4 Accelerator** (profile-driven **Accelerator** and **Device plugin**
+  selectors), **5 Model server** (vLLM only), and **6 Model storage** (hostPath
+  or NFS plus capacity; an empty capacity defaults to `1Ti`; an existing
+  reusable volume appears as a summary with **Change**). Basic hides the
+  General Settings **Proxy** and **Advanced** tabs, the detailed Gateway
+  settings (ext_authz and Lens address), Kubespray bootstrap, the separate
+  llm-d stack and observability configuration, and the separate Model Cache
+  step; it uses defaults for them (for example the Istio gateway, managed
+  monitoring, the hardware profile runtime image, and the default pre-pull
+  policy) or reuses existing resources.
+- **Custom** keeps the step-by-step wizard: **General Settings**,
+  **Onboard cluster**, **Gateway**, **Accelerator**, **llm-d stack**,
+  **Model Storage**, **Review**, and **Execute**.
+
+In **Basic** mode, reuse inspection runs automatically once substeps 1 and 2
+have valid values (after about 500 ms of inactivity): the wizard creates the
+draft and checks the Lens and Gateway namespaces for reusable resources without
+waiting for **Next**. Reusable items such as an existing HF Secret, accelerator,
+or storage appear as read-only reuse summaries with **Change**, and the reuse
+banner names the namespaces reused from and offers **Clear reuse defaults**;
+changing the Lens or Gateway namespace runs the check again.
+
+In **Custom** mode, the 8-step Create Cluster wizard saves a provisioning plan
+without installing anything on the target cluster; **Basic** saves the same plan
+from the one-screen form. **Review** splits into two tabs: **Plan** shows
 the saved plan preview (including the Monitoring summary and the **Namespaces**
 row, which lists the effective Lens, Gateway, Prometheus, and Grafana namespaces,
 with Grafana sharing the Prometheus namespace unless configured separately, and
@@ -263,8 +299,8 @@ on the cluster with a **Re-detect** button that refreshes the report — the tab
 carries a warning marker when a listed component blocks execution. Neither tab
 runs a permission check.
 
-In **General Settings**, the **General** tab sets the cluster name, Lens namespace, and
-optional description; the **Proxy** tab chooses auto-detect (Lens backend proxy
+In **Custom** mode, **General Settings** sets the cluster name, Lens namespace, and
+optional description on the **General** tab; the **Proxy** tab chooses auto-detect (Lens backend proxy
 environment variables) or a custom `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`
 for this cluster; the **Advanced** tab sets the **Node inotify limit**
 (`fs.inotify.max_user_instances`), a cluster-wide setting applied to every node.
@@ -399,7 +435,7 @@ exist in both Lens-owned namespaces, detection fails closed as **unhealthy**
 naming both namespaces; remove the duplicate before upgrading. Fresh installs
 still target the plan Lens namespace.
 
-The **llm-d stack** step has three substeps: **1 Select model server**, **2 Confirm llm-d stack**, and **3 Configure observability**. **Select model server** shows **vLLM**, **vLLM-omni**, and **SGLang** as logo tiles; only **vLLM** is supported for cluster installation today, so vLLM-omni and SGLang are disabled and greyed out (hover them to see **Not supported yet**), and the plan always installs vLLM.
+In **Custom** mode, the **llm-d stack** step has three substeps: **1 Select model server**, **2 Confirm llm-d stack**, and **3 Configure observability**. **Select model server** shows **vLLM**, **vLLM-omni**, and **SGLang** as logo tiles; only **vLLM** is supported for cluster installation today, so vLLM-omni and SGLang are disabled and greyed out (hover them to see **Not supported yet**), and the plan always installs vLLM.
 
 In **2 Confirm llm-d stack**, the **Model server images (hardware profile defaults)** group shows the cluster's **vLLM runtime image** once: the hardware profile default for the selected accelerator (one line per distinct default when several accelerators with different defaults are selected), or the custom image after you click **Edit**. Click **Edit** next to the vLLM runtime image to set a custom OCI container image reference (requiring a `:tag` or `@sha256:` digest), or **Reset to default** to clear it; when empty, the default comes from the selected hardware profile (`runtime_image`). Image pre-pull (both direct admin execution and Orchestration administrator scripts) and model deployments use this cluster image, with per-deployment explicit overrides taking highest precedence, followed by the cluster `vllmImage`, and then the hardware profile default.
 
@@ -474,7 +510,7 @@ In **3 Configure observability**, **Monitoring** is mandatory:
   that never block or show **Reused**; a component Lens cannot inspect is
   detected again by the administrator script.
 
-The **Model Storage** step has three substeps: **1 Configure storage**, **2 Configure HF token**, and **3 Pre-download a model (optional)**. **Configure storage** sets the volume that becomes the cluster's Model Cache storage. **Configure HF token** sets the HF_TOKEN Secret required for downloading models. **Pre-download a model (optional)** starts a Model Cache download into that storage during Execute when enabled, or keeps the storage empty.
+In **Custom** mode, the **Model Storage** step has three substeps: **1 Configure storage**, **2 Configure HF token**, and **3 Pre-download a model (optional)**. **Configure storage** sets the volume that becomes the cluster's Model Cache storage. **Configure HF token** sets the HF_TOKEN Secret required for downloading models. **Pre-download a model (optional)** starts a Model Cache download into that storage during Execute when enabled, or keeps the storage empty. In **Basic** mode, **6 Model storage** configures the same volume as a hostPath/NFS field pair with capacity (empty defaults to `1Ti`), or shows a reusable storage summary with **Change**.
 
 Choose **Preflight** to open the **Execute** step and evaluate the plan against edit kubeconfig, splitting it into:
 
@@ -708,6 +744,9 @@ replacement is a separate cluster-settings action for credential rotation. It
 does not rerun the permission check or change the provisioning plan.
 
 ## Bootstrap a new cluster via Kubespray
+
+Kubespray bootstrap is available only in **Custom** mode; **Basic** does not show
+it. Start the wizard, choose **Custom**, and then:
 
 1. Open **Clusters → Add** and enter the **Lens cluster name** and **Lens namespace** on **General Settings**. **Description** is optional.
 2. On **Onboard cluster**, keep **Kubernetes** selected and choose **Bootstrap a new cluster via Kubespray**.

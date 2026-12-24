@@ -38,10 +38,10 @@ standalone `llmd` CLI, follow [Installation](/installation).
 
 ## 2. Add a cluster and deploy a model
 
-1. In **Clusters**, click **Add** and upload the cluster's kubeconfig.
+1. In **Clusters**, click **Add** and choose **Basic**. On the single **Basic setup** screen, upload the kubeconfig, enter the Lens namespace (Gateway, Monitoring, and Grafana namespaces are optional), enter the Hugging Face token, choose the accelerator and device plugin, keep **vLLM**, and configure **Model storage** (hostPath or NFS; empty capacity defaults to `1Ti`).
    - **Non-admin onboarding:** A namespace-scoped `edit` kubeconfig works too — during **Preflight**, Lens splits out any cluster-scoped prerequisites into an orchestration administrator handoff script. Have an admin run it, click **Re-check**, and then click **Execute**.
-   - **Custom cluster vLLM image:** In **2 Confirm llm-d stack** of the **llm-d stack** wizard step, you can optionally override the **vLLM image** with a custom OCI image reference (otherwise the hardware profile default is used). See [Clusters](/user-guide/clusters).
-2. Complete the proxy, gateway, accelerator, software, and model-cache steps, then follow **Review → Preflight → Execute → Complete → Done**.
+   - **Custom cluster vLLM image:** In **Custom** mode, open the **llm-d stack** step and **2 Confirm llm-d stack** to override the **vLLM image** with a custom OCI image reference (otherwise the hardware profile default is used), or change it later with **Edit cluster**. See [Clusters](/user-guide/clusters).
+2. Follow **Review → Preflight → Execute → Complete → Done**. If you switch to **Custom**, configure the equivalent settings in its **General Settings**, **Gateway**, **Accelerator**, **llm-d stack**, and **Model Storage** steps.
 3. In **Model Cache**, download the model into a cache volume and wait for it to be ready.
 4. In **Model Catalog**, select your target **Cluster** and **Model cache** in the controls panel below the page header, then choose a built-in model (or click **Add custom model** to register your own catalog entry). Select **Manual → Configure deployment** to deploy with an llm-d Guide (or use **Agentic** planning to generate a workload-guided recommendation).
 5. Choose **optimized-baseline**, check the suggested resources, then click **Generate YAML → Confirm & generate → Next**.
