@@ -335,15 +335,6 @@ function resolveModalityTypes(explicit, metadataTypes, taskTypes) {
     return [];
 }
 
-function resolveNumber(...values) {
-    for (const value of values) {
-        if (value === null || value === undefined || value === '') continue;
-        const number = Number(value);
-        if (Number.isFinite(number)) return number;
-    }
-    return null;
-}
-
 function resolvePositiveNumber(...values) {
     for (const value of values) {
         if (value === null || value === undefined || value === '') continue;
@@ -378,7 +369,7 @@ export function catalogModel(entry) {
     const inputTypesExplicit = Array.isArray(entry.inputTypes) ? [...entry.inputTypes] : null;
     const outputTypesExplicit = Array.isArray(entry.outputTypes) ? [...entry.outputTypes] : null;
     const precision = normalizePrecision(entry.dtype || details.dtype || '');
-    const parametersB = resolveNumber(entry.parametersB, details.parametersB);
+    const parametersB = resolvePositiveNumber(entry.parametersB, details.parametersB);
     const maxOutputTokens = resolvePositiveNumber(entry.maxOutputTokens, details.maxOutputTokens);
     return {
         ...entry,

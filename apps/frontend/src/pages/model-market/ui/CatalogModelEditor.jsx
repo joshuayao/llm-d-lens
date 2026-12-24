@@ -133,7 +133,7 @@ export default function CatalogModelEditor({ model, canDelete, onClose, onSaved 
                     })}
                     <div className="grid gap-4 sm:grid-cols-2">
                         <label className="text-xs font-medium text-theme-text">Maximum output tokens<Input className="mt-1.5" type="number" min={1} max={1048576} step={1} value={values.maxOutputTokens} placeholder="Not listed" onChange={event => setValues(current => ({ ...current, maxOutputTokens: event.target.value }))} /></label>
-                        <label className="text-xs font-medium text-theme-text">Parameters (B)<Input className="mt-1.5" type="number" min={0.001} step="any" value={values.parametersB} placeholder="Not listed" onChange={event => setValues(current => ({ ...current, parametersB: event.target.value }))} /></label>
+                        <label className="text-xs font-medium text-theme-text">Parameters (B)<Input className="mt-1.5" type="number" min={0.001} max={100000} step="any" value={values.parametersB} placeholder="Not listed" onChange={event => setValues(current => ({ ...current, parametersB: event.target.value }))} /></label>
                     </div>
                 </section>
                 <section className="space-y-4 border-t border-theme-border pt-5">

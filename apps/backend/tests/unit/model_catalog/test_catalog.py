@@ -96,6 +96,7 @@ def test_legacy_payload_without_capabilities_uses_none():
         {"contextLength": 4096, "maxOutputTokens": 8192},
         {"parametersB": 0},
         {"parametersB": -1},
+        {"parametersB": 100001},
         {"maxOutputTokens": 0},
     ],
 )

@@ -55,7 +55,10 @@ row as the **Built-in** or **Custom** tag at the bottom-right; the status labels
 `Not in model cache`. Cards whose model is not usable stay on the page and cannot open
 the setup form. If a periodic cache status refresh fails after an earlier successful load,
 cards keep their last known status, ordering and availability gating while the page shows
-an error; an initial load failure shows `Model cache unavailable`.
+an error; an initial load failure shows `Model cache unavailable`. When no cluster or no
+ready model-cache storage is selected, all cards show `Model cache unavailable` and are
+disabled; while clusters or storage volumes are loading, cards show
+`Checking model cache…` and are disabled.
 
 When a model cache storage is selected and its entries have loaded, models that are
 ready in that cache are listed first in the card grid; **Sort** still applies within
@@ -85,8 +88,8 @@ afterwards. **Download** opens the
 with the card's model repository and revision plus the selected cluster and storage;
 confirm **Start download** there. It also works when no cluster or storage is selected
 yet: choose them in the dialog. When no cluster or ready model-cache storage is selected,
-cards remain enabled for the setup form; **Generate plan** still requires the model to be
-ready in the selected model cache. Returning to **Model Catalog** from **Model Cache**
+cards are disabled and cannot open the setup form; **Download** remains available.
+**Generate plan** still requires the model to be ready in the selected model cache. Returning to **Model Catalog** from **Model Cache**
 keeps the chosen cluster and storage and refreshes cache status.
 
 ## Manage custom models
@@ -106,7 +109,7 @@ the selection. **Copy & customize** prefills these fields from the built-in mode
 resolved values. Custom entries keep the values you save as explicit edits instead of
 inheriting built-in metadata, even when the repository matches a built-in model.
 **Maximum output tokens** cannot exceed **Maximum context (tokens)**; **Parameters (B)**
-must be greater than `0`.
+must be greater than `0` and at most `100000`.
 
 Every new plan saves the model entry version and resolved parameters. Concurrent
 catalog edits require reloading and reviewing the defaults before creating a plan.

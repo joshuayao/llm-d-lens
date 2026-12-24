@@ -348,13 +348,15 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
     const [cluster, setCluster] = useState(''), [clusters, setClusters] = useState([]);
     const [loadingClusters, setLoadingClusters] = useState(true);
     const [storage, setStorage] = useState(''), [volumes, setVolumes] = useState([]);
+    // Cluster whose model-cache volume request has settled (success, empty, or failure).
     const [volumesCluster, setVolumesCluster] = useState(''), [loadingStorage, setLoadingStorage] = useState(false);
     const [entriesState, setEntriesState] = useState({ target: '', status: 'idle', entries: [] });
     const [loadErrors, setLoadErrors] = useState({});
     const [formError, setFormError] = useState('');
     const clearLoadError = useCallback(source => setLoadErrors(current => (current[source] ? { ...current, [source]: '' } : current)), []);
     const recordLoadError = useCallback((source, message) => setLoadErrors(current => ({ ...current, [source]: message })), []);
-    const loadError = ['clusters', 'overview', 'volumes', 'entries'].map(key => loadErrors[key]).filter(Boolean).join('; ');
+    const volumesError = cluster && volumesCluster === cluster ? loadErrors.volumes : '';
+    const loadError = [loadErrors.clusters, loadErrors.overview, volumesError, loadErrors.entries].filter(Boolean).join('; ');
     const [draft, setDraft] = useState(null);
     const [objective, setObjective] = useState('balanced');
     const [placement, setPlacement] = useState('prefer-same-node'), [placementNode, setPlacementNode] = useState('');
@@ -419,10 +421,13 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
     usePolling(loadClusters, { enabled: isActive });
     useEffect(() => {
         setHardware(null); setVolumes([]); setStorage(''); setPlacementNode(''); setVolumesCluster('');
-    }, [cluster]);
+        clearLoadError('volumes');
+    }, [cluster, clearLoadError]);
     useEffect(() => {
-        if (!cluster || !isActive) return undefined;
+        if (!isActive) { setVolumesCluster(''); return undefined; }
+        if (!cluster) return undefined;
         let active = true;
+        clearLoadError('volumes');
         setLoadingStorage(true);
         requestJson(`/api/cluster/overview?clusterId=${encodeURIComponent(cluster)}`)
             .then(overview => {
@@ -439,12 +444,16 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
             setStorage(current => resolveModelCacheVolume(items, current));
         }).catch(failure => {
             if (!active) return;
-            setVolumes([]); setVolumesCluster(''); setStorage('');
+            setVolumes([]); setVolumesCluster(cluster); setStorage('');
             recordLoadError('volumes', failure.message);
         }).finally(() => { if (active) setLoadingStorage(false); });
         return () => { active = false; };
     }, [cluster, isActive, clearLoadError, recordLoadError]);
     const cacheTarget = cluster && storage && volumesCluster === cluster ? `${cluster}\u0000${storage}` : '';
+    const cacheTargetLoading = !cacheTarget && (
+        loadingClusters
+        || (Boolean(cluster) && !volumesError && (loadingStorage || volumesCluster !== cluster))
+    );
     const fetchCacheEntries = useCallback(async () => {
         if (!cacheTarget) return;
         const request = ++cacheRequest.current;
@@ -478,7 +487,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
         return () => { cacheRequest.current += 1; };
     }, [isActive, cacheTarget, fetchCacheEntries, clearLoadError]);
     usePolling(fetchCacheEntries, { enabled: isActive && Boolean(cacheTarget), intervalMs: 10000 });
-    const selectedCardState = selected ? modelCacheCardState({ cacheTarget, entriesState, model: selected }) : null;
+    const selectedCardState = selected ? modelCacheCardState({ cacheTarget, entriesState, model: selected, targetLoading: cacheTargetLoading }) : null;
     const cacheReady = selectedCardState?.status === 'ready';
     const checkingCache = selectedCardState?.status === 'checking';
     const choose = model => {
@@ -571,7 +580,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
     const { options: publisherOptions } = publisherFacets(catalog.models, { search, task, sort, ...filters }, publisher);
     const taskValues = [...new Set(catalog.models.map(model => model.modelType).filter(Boolean))].sort((a, b) => taskLabel(a).localeCompare(taskLabel(b)));
     const filteredModels = filterCatalogModels(catalog.models, { search, publisher, task, sort, ...filters });
-    const cardStates = new Map(filteredModels.map(model => [model.id, modelCacheCardState({ cacheTarget, entriesState, model })]));
+    const cardStates = new Map(filteredModels.map(model => [model.id, modelCacheCardState({ cacheTarget, entriesState, model, targetLoading: cacheTargetLoading })]));
     const models = orderCachedFirst(filteredModels, model => cardStates.get(model.id)?.status === 'ready');
     const totalModels = catalog.models.length;
     const hasAnyFilter = Boolean(search.trim() || publisher || task || activeAdvancedCount);
@@ -615,8 +624,8 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
         <FormError message={catalog.error} />
         <FormError message={loadError} />
         {editingModel !== undefined && <CatalogModelEditor model={editingModel} canDelete={can('model-catalog:entry:delete')} onClose={() => setEditingModel(undefined)} onSaved={() => { setEditingModel(undefined); catalog.reload(); }} />}
-        <div className="flex flex-nowrap items-center gap-2">
-            <div className="flex min-w-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <div className="w-72 min-w-0 shrink">
                     <Input className="h-9 min-w-0 py-0 font-sans text-sm font-normal" type="search" icon={Search} aria-label="Search models" value={search} onChange={event => setSearch(event.target.value)} placeholder="search" />
                 </div>
@@ -649,7 +658,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
             }
             return <ModelCard key={model.id} model={model} onSelect={choose} onEdit={canEdit ? () => setEditingModel(model) : undefined}
                 action={action}
-                cacheStatus={cardState.status === 'unchecked' ? undefined : cardState.status}
+                cacheStatus={cardState.status}
                 cacheDisabled={cardState.disabled} cacheLabel={cardState.label} />;
         })}{!models.length && <EmptyState className="col-span-full" icon={<Search size={22} aria-hidden="true" />} title="No matching models" message="Try changing the search, publisher, task, or filters." />}</section>
         {filtersOpen && <Modal isOpen={filtersOpen} onClose={() => setFiltersOpen(false)} title="All filters" variant="drawer" size="md"
@@ -697,10 +706,11 @@ export default function ModelMarketPage({ onNavigate, isActive = true, initialCl
             <Panel id="deployment-target" padding="none" tone="soft">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-theme-border px-5 py-4">
                     <div className="flex min-w-0 items-center gap-3"><span className="deployment-mode-icon"><Box size={20} /></span><div className="min-w-0"><p className="text-xs font-semibold uppercase tracking-wider text-theme-muted">{[selected.family, selected.dtype, selected.weightGiB && `${selected.weightGiB} GiB`].filter(Boolean).join(' · ')}</p><h2 className="truncate text-xl font-semibold tracking-tight">{selected.name}</h2></div></div>
-                    <span role="status">{!cluster ? null : loadingStorage || (checkingCache && !cacheReady) ? <Badge tone="info" size="md"><Spinner size="sm" />Checking model cache</Badge>
+                    <span role="status">{loadingStorage || checkingCache ? <Badge tone="info" size="md"><Spinner size="sm" />Checking model cache</Badge>
                         : cacheReady ? <Badge tone="success" size="md"><CheckCircle2 size={13} />Model cache ready</Badge>
                         : selectedCardState?.status === 'unavailable' ? <Badge tone="warning" size="md">Model cache unavailable</Badge>
-                        : <Badge tone="warning" size="md">Model cache not ready</Badge>}</span>
+                        : cluster ? <Badge tone="warning" size="md">Model cache not ready</Badge>
+                        : null}</span>
                 </div>
                 <div className="grid gap-4 p-5 sm:grid-cols-2 xl:grid-cols-4">
                     <SetupField icon={<Server size={13} aria-hidden="true" />} label="Cluster"><PickerSelect aria-label="Cluster" value={cluster} onChange={setCluster} placeholder={clusters.length ? 'Select cluster' : 'No cluster connected'} options={clusters.map(item => ({ value: item.id, label: item.name, detail: item.ready ? undefined : 'Not ready', disabled: !item.ready }))} /></SetupField>

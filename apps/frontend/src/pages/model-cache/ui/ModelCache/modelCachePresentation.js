@@ -167,8 +167,12 @@ export function modelCacheAvailability(entries, model) {
 
 // Card-level state for a Model Market model's model cache badge/action. Both
 // `ready` and `stale` snapshots compute availability from retained entries.
-export function modelCacheCardState({ cacheTarget, entriesState, model }) {
-    if (!cacheTarget) return { status: 'unchecked', label: '', disabled: false };
+export function modelCacheCardState({ cacheTarget, entriesState, model, targetLoading = false }) {
+    if (!cacheTarget) {
+        return targetLoading
+            ? { status: 'checking', label: 'Checking model cache…', disabled: true }
+            : { status: 'unavailable', label: 'Model cache unavailable', disabled: true };
+    }
     if (
         !entriesState
         || entriesState.target !== cacheTarget

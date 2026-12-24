@@ -31,7 +31,7 @@ import ManualDeploymentWorkspace from '../../deployment/ui/ManualDeploymentWorks
 import { DeploymentRequirementsForm } from '../../deployment/ui/DeploymentRequirementsForm.jsx';
 import { DeploymentPlanReview } from '../../deployment/ui/DeploymentPlanReview.jsx';
 import ModelMarketPage, { AllFiltersPanel, ModelCard, PublisherFilter } from './ModelMarketPage.jsx';
-import { editorPayload, editorValues } from './CatalogModelEditor.jsx';
+import CatalogModelEditor, { editorPayload, editorValues } from './CatalogModelEditor.jsx';
 import { ModelPickerContent } from '../../model-cache/ui/ModelCache/ModelMarketPickerModal.jsx';
 import { ModelCachePage } from '../../model-cache/ui/ModelCache/ModelCachePage.jsx';
 import {
@@ -320,11 +320,12 @@ test('model cache availability prioritizes ready entries and reports pending syn
     assert.deepEqual(modelCacheAvailability([other], model), { status: 'missing', label: 'Not in model cache' });
 });
 
-test('model cache card state distinguishes unchecked, checking, unavailable and disabled states', () => {
+test('model cache card state distinguishes checking, unavailable and disabled states', () => {
     const model = { repository: 'Qwen/Qwen3-0.6B', revision: 'main' };
     const target = 'cluster-a\u0000vol-a';
     const readyEntry = { status: 'ready', source: { kind: 'huggingface', huggingface: { repoId: 'Qwen/Qwen3-0.6B', revision: 'main' } } };
-    assert.deepEqual(modelCacheCardState({ cacheTarget: '', entriesState: { target: '', status: 'idle', entries: [] }, model }), { status: 'unchecked', label: '', disabled: false });
+    assert.deepEqual(modelCacheCardState({ cacheTarget: '', entriesState: { target: '', status: 'idle', entries: [] }, model }), { status: 'unavailable', label: 'Model cache unavailable', disabled: true });
+    assert.deepEqual(modelCacheCardState({ cacheTarget: '', entriesState: { target: '', status: 'idle', entries: [] }, model, targetLoading: true }), { status: 'checking', label: 'Checking model cache…', disabled: true });
     assert.deepEqual(modelCacheCardState({ cacheTarget: target, entriesState: { target: 'other', status: 'ready', entries: [readyEntry] }, model }), { status: 'checking', label: 'Checking model cache…', disabled: true });
     assert.deepEqual(modelCacheCardState({ cacheTarget: target, entriesState: { target, status: 'loading', entries: [] }, model }), { status: 'checking', label: 'Checking model cache…', disabled: true });
     assert.deepEqual(modelCacheCardState({ cacheTarget: target, entriesState: { target, status: 'error', entries: [] }, model }), { status: 'unavailable', label: 'Model cache unavailable', disabled: true });
@@ -359,14 +360,13 @@ test('model cache status tones and action kinds follow the shared mapping', () =
         deleting: 'neutral',
         missing: 'neutral',
         checking: 'neutral',
-        unchecked: 'neutral',
     };
     for (const [status, tone] of Object.entries(tones)) assert.equal(modelCacheStatusTone(status), tone, status);
     assert.equal(modelCacheStatusTone('unknown'), 'neutral');
 
     assert.equal(modelCacheActionKind('syncPending'), 'sync');
     for (const status of ['checking', 'ready', 'downloading']) assert.equal(modelCacheActionKind(status), null, status);
-    for (const status of ['missing', 'failed', 'deleting', 'unavailable', 'unchecked']) {
+    for (const status of ['missing', 'failed', 'deleting', 'unavailable']) {
         assert.equal(modelCacheActionKind(status), 'download', status);
     }
     assert.equal(modelCacheActionKind(undefined), 'download');
@@ -556,12 +556,13 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     for (const modelType of taskTypes) {
         assert.ok(catalog.includes(`value="${modelType}">${taskLabel(modelType)}</option>`), modelType);
     }
-    const toolbarStart = catalog.indexOf('class="flex flex-nowrap items-center gap-2"');
+    const toolbarStart = catalog.indexOf('class="flex flex-wrap items-center gap-2"');
     const toolbarEnd = catalog.indexOf('<section', toolbarStart);
     const toolbar = toolbarStart >= 0 && toolbarEnd > toolbarStart ? catalog.slice(toolbarStart, toolbarEnd) : '';
     assert.notEqual(toolbar, '');
-    assert.ok(toolbar.includes('flex flex-nowrap items-center gap-2'));
-    assert.ok(toolbar.includes('flex min-w-0 items-center gap-2'));
+    assert.ok(toolbar.includes('flex flex-wrap items-center gap-2'));
+    assert.ok(toolbar.includes('flex min-w-0 flex-wrap items-center gap-2'));
+    assert.doesNotMatch(toolbar, /flex-nowrap/);
     assert.doesNotMatch(toolbar, /flex min-w-0 flex-1 items-center gap-2/);
     assert.ok(toolbar.includes('ml-auto flex shrink-0 items-center gap-2 whitespace-nowrap'));
     assert.ok(toolbar.includes('class="w-72 min-w-0 shrink"'));
@@ -570,7 +571,7 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.doesNotMatch(toolbar, /class="min-w-0 flex-1"/);
     assert.doesNotMatch(toolbar, /class="relative min-w-0 flex-1"/);
     assert.doesNotMatch(toolbar, /\bw-52\b|\bw-64\b|\bflex-1\b/);
-    const leftFilterGroupStart = toolbar.indexOf('class="flex min-w-0 items-center gap-2"');
+    const leftFilterGroupStart = toolbar.indexOf('class="flex min-w-0 flex-wrap items-center gap-2"');
     const countGroupStart = toolbar.indexOf('class="ml-auto flex shrink-0 items-center gap-2 whitespace-nowrap"');
     assert.ok(leftFilterGroupStart >= 0);
     assert.ok(countGroupStart > leftFilterGroupStart);
@@ -587,7 +588,7 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.doesNotMatch(pageHeader, /model-market-cluster-label|model-market-storage-label|>Add custom model<|model-market/);
     const controlsStart = catalog.indexOf('class="flex w-full min-w-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-theme-border bg-theme-card px-3 py-2"');
     assert.ok(controlsStart > headerEnd, 'Expected the full-width controls panel below the page header');
-    const controlsPanel = catalog.slice(controlsStart, catalog.indexOf('<div class="flex min-w-0 items-center gap-2"', controlsStart));
+    const controlsPanel = catalog.slice(controlsStart, catalog.indexOf('<div class="flex min-w-0 flex-wrap items-center gap-2"', controlsStart));
     assert.notEqual(controlsPanel, '');
     const clusterGroupIndex = controlsPanel.indexOf('role="group" aria-labelledby="model-market-cluster-label"');
     const storageGroupIndex = controlsPanel.indexOf('role="group" aria-labelledby="model-market-storage-label"');
@@ -612,7 +613,11 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.match(catalog, /aria-label="Cluster"/);
     assert.match(catalog, /<span id="model-market-storage-label"[^>]*>Model cache<\/span>/);
     assert.doesNotMatch(catalog, /aria-label="Deployment name"/);
-    assert.match(catalog, /aria-label="Download /);
+    assert.match(catalog, /Checking model cache…/);
+    assert.match(catalog, /aria-disabled="true"/);
+    assert.match(catalog, /title="Checking model cache…"/);
+    assert.doesNotMatch(catalog, /aria-label="Download /);
+    assert.doesNotMatch(catalog, /Model cache unavailable/);
     assert.doesNotMatch(catalog, /Choose a model to deploy\./);
     const gridStart = catalog.indexOf('<section class="grid gap-4');
     const gridEnd = catalog.indexOf('</section>', gridStart);
@@ -696,20 +701,41 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.match(renderPage(false), /Your role cannot create deployments/);
 });
 
-test('catalog download actions require both model-cache create and read permissions', t => {
-    const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
-    Object.defineProperty(globalThis, 'sessionStorage', {
-        configurable: true,
-        value: { getItem: () => null, setItem() {}, removeItem() {} },
+test('catalog download actions require both model-cache create and read permissions', async (t) => {
+    const clusters = [{ id: 'cluster-a', name: 'Cluster A', ready: true }];
+    let permissions = new Set(['model-cache:entry:create', 'model-cache:entry:read', 'model-catalog:entry:create']);
+    const handler = modelMarketFetchHandler({ clusters, volumes: [] });
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage();
+        await flush(8);
+        const assertUnavailableCard = () => {
+            const card = modelMarketCardButton(doc, MODELS[0]);
+            assert.ok(card);
+            assert.equal(card.getAttribute('aria-disabled'), 'true');
+            assert.equal(card.getAttribute('title'), 'Model cache unavailable');
+            assert.match(card.textContent, /Model cache unavailable/);
+        };
+        assertUnavailableCard();
+        assert.ok(modelMarketDownloadButton(doc, MODELS[0]));
+        const allPermissions = ['model-cache:entry:create', 'model-cache:entry:read', 'model-catalog:entry:create'];
+        for (const missing of ['model-cache:entry:create', 'model-cache:entry:read']) {
+            permissions = new Set(allPermissions.filter(permission => permission !== missing));
+            await renderPage();
+            assertUnavailableCard();
+            assert.equal(modelMarketDownloadButton(doc, MODELS[0]), null, `without ${missing}`);
+        }
+        permissions = new Set(['model-catalog:entry:create']);
+        await renderPage();
+        assertUnavailableCard();
+        assert.equal(modelMarketDownloadButton(doc, MODELS[0]), null);
+        assert.deepEqual(modelMarketActionButtons(doc), []);
+    }, {
+        auth: {
+            can: permission => (permission.startsWith('model-catalog:')
+                ? permissions.has('model-catalog:entry:create')
+                : permissions.has(permission)),
+        },
     });
-    t.after(() => { if (original) Object.defineProperty(globalThis, 'sessionStorage', original); else delete globalThis.sessionStorage; });
-    const render = can => renderToStaticMarkup(createElement(AuthContext.Provider, { value: { can } }, createElement(ModelMarketPage, { onNavigate() {} })));
-    const allowed = render(permission => permission === 'model-cache:entry:create' || permission === 'model-cache:entry:read' || permission.startsWith('model-catalog:'));
-    assert.match(allowed, /aria-label="Download /);
-    assert.match(allowed, /role="group" aria-labelledby="model-market-storage-label"/);
-    assert.doesNotMatch(render(permission => permission === 'model-cache:entry:create'), /aria-label="Download /);
-    assert.doesNotMatch(render(permission => permission === 'model-cache:entry:read'), /aria-label="Download /);
-    assert.doesNotMatch(render(() => false), /aria-label="Download /);
 });
 
 test('controls panel renders without Add custom model when the create permission is missing', t => {
@@ -805,6 +831,7 @@ test('catalog combines task, facet, publisher and search filters with stable sor
     assert.deepEqual(names({ precision: '' }), allNames);
     const lastParameterIndex = PARAMETER_BUCKETS.length - 1;
     assert.deepEqual(names({ parameters: [0, lastParameterIndex] }), ['Audio', 'Embedder', 'New 8B', 'Old 8B', 'Other', 'Ranker', 'Undated', 'Vision']);
+    assert.deepEqual(names({ parameters: [0, 0] }), ['Audio', 'Embedder', 'Ranker', 'Undated']);
     assert.deepEqual(names({ parameters: [0, 1] }), ['Audio', 'Embedder', 'New 8B', 'Ranker', 'Undated']);
     assert.deepEqual(names({ parameters: [1, 2] }), ['New 8B', 'Old 8B']);
     assert.deepEqual(names({ parameters: [2, 2] }), ['Old 8B']);
@@ -982,7 +1009,7 @@ test('catalog formatting helpers follow the pinned display contract', () => {
     for (const [value, expected] of tokenCases) assert.equal(formatTokenCount(value), expected, `token count ${value}`);
     const parameterCases = [
         [0.2, '0.2B'], [0.3, '0.3B'], [0.6, '0.6B'], [0.35, '0.35B'],
-        [6, '6B'], [70, '70B'], [120, '120B'], [1000, '1T'], [null, 'Not listed'],
+        [6, '6B'], [70, '70B'], [120, '120B'], [1000, '1T'], [0, 'Not listed'], [-1, 'Not listed'], [null, 'Not listed'],
     ];
     for (const [value, expected] of parameterCases) assert.equal(formatParameterCount(value), expected, `parameter count ${value}`);
     assert.equal(normalizePrecision('INT4'), 'INT4');
@@ -1073,6 +1100,21 @@ test('catalog models derive modalities, precision and metadata fallbacks', () =>
     assert.equal(clearedCustom.outputTypesExplicit, null);
     const explicitOutput = catalogModel({ repository: 'acme/explicit-output', modelType: 'text-generation', contextLength: 4096, maxOutputTokens: 512 });
     assert.equal(explicitOutput.maxOutputTokens, 512);
+    for (const value of [0, -1, '0', '-1']) {
+        const nonPositive = catalogModel({ repository: 'acme/nonpositive', modelType: 'text-generation', parametersB: value, maxOutputTokens: value });
+        assert.equal(nonPositive.parametersB, null, `parametersB ${value}`);
+        assert.equal(nonPositive.maxOutputTokens, null, `maxOutputTokens ${value}`);
+    }
+    const zeroParameters = catalogModel({ repository: 'acme/zero-parameters', modelType: 'text-generation', parametersB: 0 });
+    const negativeParameters = catalogModel({ repository: 'acme/negative-parameters', modelType: 'text-generation', parametersB: -1 });
+    const positiveSubBillion = catalogModel({ repository: 'acme/positive-sub-billion', modelType: 'text-generation', parametersB: 0.5 });
+    assert.equal(zeroParameters.parametersB, null);
+    assert.equal(negativeParameters.parametersB, null);
+    assert.equal(positiveSubBillion.parametersB, 0.5);
+    assert.deepEqual(
+        filterCatalogModels([zeroParameters, negativeParameters, positiveSubBillion], { parameters: [0, 0], sort: 'name' }).map(model => model.repository),
+        ['acme/positive-sub-billion'],
+    );
     const noContext = catalogModel({ repository: 'acme/no-context', modelType: 'text-generation' });
     assert.equal(noContext.maxOutputTokens, null);
     const generativeOutputs = new Set(['text', 'image', 'audio', 'video']);
@@ -1378,6 +1420,22 @@ test('model editor initializes and serializes capability fields', () => {
     assert.equal(empty.modelType, 'text-generation');
     assert.equal(empty.dtype, 'BF16');
     assert.deepEqual(empty.servingDefaults, {});
+});
+
+test('model editor bounds token and parameter inputs', async (t) => {
+    const handler = modelMarketFetchHandler();
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage({ model: null, onClose() {}, onSaved() {} });
+        await flush(2);
+        const inputs = findModelMarketElements(doc.body, (element) => element.tagName === 'INPUT');
+        const inputForLabel = label => inputs.find(input => input.parentNode?.textContent.includes(label)) || null;
+        const outputInput = inputForLabel('Maximum output tokens');
+        assert.ok(outputInput, 'Expected the maximum output tokens input');
+        assert.equal(String(modelMarketReactProps(outputInput).max ?? outputInput.getAttribute('max')), '1048576');
+        const parametersInput = inputForLabel('Parameters (B)');
+        assert.ok(parametersInput, 'Expected the parameters input');
+        assert.equal(String(modelMarketReactProps(parametersInput).max ?? parametersInput.getAttribute('max')), '100000');
+    }, { component: CatalogModelEditor });
 });
 
 function createModelMarketTestDom() {
@@ -2001,21 +2059,27 @@ test('entry request failures mark every card unavailable instead of missing', as
     });
 });
 
-test('cluster discovery failures leave cards enabled and unchecked', async (t) => {
+test('cluster discovery failures mark cards unavailable and disabled while keeping download available', async (t) => {
     const entriesUrls = [];
+    const navigations = [];
     const handler = modelMarketFetchHandler({ clusterFailure: true, onEntries: url => entriesUrls.push(url) });
     await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
-        await renderPage();
+        await renderPage({ onNavigate: (page, params) => navigations.push([page, params]) });
         await flush(8);
         assert.match(doc.body.textContent, /Cluster discovery failed/);
         assert.match(doc.body.textContent, /No cluster connected/);
         assert.deepEqual(entriesUrls, []);
         const cardButton = modelMarketCardButton(doc, MODELS[0]);
         assert.ok(cardButton);
-        assert.equal(cardButton.getAttribute('aria-disabled'), null);
+        assert.equal(cardButton.getAttribute('aria-disabled'), 'true');
+        assert.equal(cardButton.getAttribute('title'), 'Model cache unavailable');
+        assert.match(cardButton.textContent, /Model cache unavailable/);
         assert.doesNotMatch(cardButton.textContent, /Checking model cache…|Not in model cache|In model cache/);
-        assert.match(doc.body.textContent, /No cluster connected/);
+        assert.ok(modelMarketDownloadButton(doc, MODELS[0]));
         assert.ok(modelMarketCardButton(doc, MODELS[1]));
+        await act(async () => { modelMarketReactProps(cardButton).onClick?.({ preventDefault() {}, stopPropagation() {} }); });
+        assert.deepEqual(navigations, []);
+        assert.equal(findModelMarketElements(doc.body, (element) => element.tagName === 'FORM').length, 0);
     });
 });
 
@@ -2050,6 +2114,11 @@ test('catalog download keeps the main revision default and empty storage when no
         await renderPage({ onNavigate: (page, params) => navigations.push([page, params]) });
         await flush(8);
         assert.match(doc.body.textContent, /No ready model-cache storage/);
+        const card = modelMarketCardButton(doc, { name: 'Fixture Model' });
+        assert.ok(card);
+        assert.equal(card.getAttribute('aria-disabled'), 'true');
+        assert.equal(card.getAttribute('title'), 'Model cache unavailable');
+        assert.match(card.textContent, /Model cache unavailable/);
         const download = modelMarketDownloadButton(doc, { name: 'Fixture Model' });
         assert.ok(download);
         await act(async () => { modelMarketReactProps(download).onClick?.({}); });
@@ -2210,13 +2279,340 @@ test('entries error banner clears when changing to a cluster with no ready model
         await selectModelMarketCluster(doc, 'Cluster B');
         await flush(8);
         assert.doesNotMatch(doc.body.textContent, /Model cache entries unavailable/);
-        assert.doesNotMatch(doc.body.textContent, /Model cache unavailable/);
         assert.match(doc.body.textContent, /No ready model-cache storage/);
         assert.equal(entriesRequests, 1);
         const cardButton = modelMarketCardButton(doc, MODELS[0]);
         assert.ok(cardButton);
-        assert.equal(cardButton.getAttribute('aria-disabled'), null);
+        assert.match(cardButton.textContent, /Model cache unavailable/);
+        assert.equal(cardButton.getAttribute('aria-disabled'), 'true');
+        assert.equal(cardButton.getAttribute('title'), 'Model cache unavailable');
         assert.doesNotMatch(cardButton.textContent, /Checking model cache…|Not in model cache|In model cache/);
+    });
+});
+
+test('model cache cards wait for cluster discovery and storage volumes before resolving', async (t) => {
+    const clusters = [{ id: 'cluster-a', name: 'Cluster A', ready: true }];
+    const volumes = [{ id: 'vol-a', name: 'Cache One', status: 'ready', kind: 'local-disk' }];
+    const entriesUrls = [];
+    const base = modelMarketFetchHandler({
+        clusters,
+        volumes,
+        entries: () => ({ items: [readyCatalogEntry(MODELS[0])] }),
+        onEntries: url => entriesUrls.push(url),
+    });
+    let resolveClusters;
+    let resolveVolumes;
+    const handler = async (url, options = {}) => {
+        const target = String(url);
+        if (target === '/api/cluster/clusters') {
+            return new Promise((resolve) => { resolveClusters = () => resolve(Response.json({ items: clusters })); });
+        }
+        if (target.startsWith('/api/v1/storage/volumes')) {
+            return new Promise((resolve) => { resolveVolumes = () => resolve(Response.json({ items: volumes })); });
+        }
+        return base(url, options);
+    };
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage();
+        await flush(4);
+        assert.equal(typeof resolveClusters, 'function');
+        assert.equal(typeof resolveVolumes, 'undefined');
+        let card = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(card);
+        assert.match(card.textContent, /Checking model cache…/);
+        assert.equal(card.getAttribute('aria-disabled'), 'true');
+        assert.equal(card.getAttribute('title'), 'Checking model cache…');
+        assert.equal(modelMarketDownloadButton(doc, MODELS[0]), null);
+        assert.doesNotMatch(doc.body.textContent, /Model cache unavailable/);
+        assert.deepEqual(entriesUrls, []);
+
+        await act(async () => { resolveClusters(); });
+        await flush(6);
+        assert.equal(typeof resolveVolumes, 'function');
+        assert.deepEqual(entriesUrls, []);
+        const clusterGroup = findModelMarketElements(doc.body, (element) => element.getAttribute('role') === 'group' && element.getAttribute('aria-labelledby') === 'model-market-cluster-label')[0];
+        assert.ok(clusterGroup, 'Expected the catalog cluster group');
+        const clusterTrigger = findModelMarketElements(clusterGroup, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.ok(clusterTrigger, 'Expected the catalog cluster trigger');
+        assert.match(clusterTrigger.textContent, /Cluster A/);
+        card = modelMarketCardButton(doc, MODELS[0]);
+        assert.match(card.textContent, /Checking model cache…/);
+        assert.equal(card.getAttribute('aria-disabled'), 'true');
+        assert.equal(modelMarketDownloadButton(doc, MODELS[0]), null);
+        assert.doesNotMatch(doc.body.textContent, /Model cache unavailable/);
+
+        await act(async () => { resolveVolumes(); });
+        await flush(8);
+        assert.deepEqual(entriesUrls, ['/api/v1/model-cache/entries?cluster_id=cluster-a&storage_volume_id=vol-a']);
+        card = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(card);
+        assert.match(card.textContent, /In model cache/);
+        assert.equal(card.getAttribute('aria-disabled'), null);
+        assert.equal(modelMarketDownloadButton(doc, MODELS[0]), null);
+        assert.doesNotMatch(doc.body.textContent, /Checking model cache…|Model cache unavailable/);
+    });
+});
+
+test('catalog blocks card selection when no cluster is ready and hints the download action', async (t) => {
+    const clusters = [{ id: 'cluster-a', name: 'Cluster A', ready: false }];
+    const navigations = [];
+    const handler = modelMarketFetchHandler({ clusters });
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage({ onNavigate: (page, params) => navigations.push([page, params]) });
+        await flush(8);
+        assert.match(doc.body.textContent, /Select cluster/);
+        assert.doesNotMatch(doc.body.textContent, /No cluster connected/);
+        const card = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(card);
+        assert.equal(card.getAttribute('aria-disabled'), 'true');
+        assert.equal(card.getAttribute('title'), 'Model cache unavailable');
+        assert.match(card.textContent, /Model cache unavailable/);
+        assert.doesNotMatch(doc.body.textContent, /Checking model cache…|Not in model cache|In model cache/);
+        const initialDownload = modelMarketDownloadButton(doc, MODELS[0]);
+        assert.ok(initialDownload);
+        assert.doesNotMatch(initialDownload.getAttribute('class') || '', /\bmodel-card-action-hint\b/);
+        await act(async () => { modelMarketReactProps(card).onClick?.({ preventDefault() {}, stopPropagation() {} }); });
+        assert.deepEqual(navigations, []);
+        assert.equal(findModelMarketElements(doc.body, (element) => element.tagName === 'FORM').length, 0);
+        assert.doesNotMatch(doc.body.textContent, /Create deployment/);
+        const hinted = modelMarketDownloadButton(doc, MODELS[0]);
+        assert.ok(hinted);
+        assert.notEqual(hinted, initialDownload);
+        assert.match(hinted.getAttribute('class') || '', /\bmodel-card-action-hint\b/);
+        await act(async () => { modelMarketReactProps(hinted).onClick?.({}); });
+        assert.deepEqual(navigations, [[
+            'model-cache',
+            { downloadModel: { clusterId: '', repoId: MODELS[0].repository, revision: MODELS[0].revision || 'main', storageVolumeId: '' } },
+        ]]);
+    });
+});
+
+test('catalog blocks card selection when no ready storage volume exists and hints the download action', async (t) => {
+    const clusters = [{ id: 'cluster-a', name: 'Cluster A', ready: true }];
+    const navigations = [];
+    const handler = modelMarketFetchHandler({ clusters, volumes: [] });
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage({ onNavigate: (page, params) => navigations.push([page, params]) });
+        await flush(8);
+        assert.match(doc.body.textContent, /No ready model-cache storage/);
+        const card = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(card);
+        assert.equal(card.getAttribute('aria-disabled'), 'true');
+        assert.equal(card.getAttribute('title'), 'Model cache unavailable');
+        assert.match(card.textContent, /Model cache unavailable/);
+        assert.doesNotMatch(doc.body.textContent, /Checking model cache…|Not in model cache|In model cache/);
+        const initialDownload = modelMarketDownloadButton(doc, MODELS[0]);
+        assert.ok(initialDownload);
+        assert.doesNotMatch(initialDownload.getAttribute('class') || '', /\bmodel-card-action-hint\b/);
+        await act(async () => { modelMarketReactProps(card).onClick?.({ preventDefault() {}, stopPropagation() {} }); });
+        assert.deepEqual(navigations, []);
+        assert.equal(findModelMarketElements(doc.body, (element) => element.tagName === 'FORM').length, 0);
+        assert.doesNotMatch(doc.body.textContent, /Create deployment/);
+        const hinted = modelMarketDownloadButton(doc, MODELS[0]);
+        assert.ok(hinted);
+        assert.notEqual(hinted, initialDownload);
+        assert.match(hinted.getAttribute('class') || '', /\bmodel-card-action-hint\b/);
+        await act(async () => { modelMarketReactProps(hinted).onClick?.({}); });
+        assert.deepEqual(navigations, [[
+            'model-cache',
+            { downloadModel: { clusterId: 'cluster-a', repoId: MODELS[0].repository, revision: MODELS[0].revision || 'main', storageVolumeId: '' } },
+        ]]);
+    });
+});
+
+test('storage volume failures mark cards unavailable without requesting entries', async (t) => {
+    const clusters = [{ id: 'cluster-a', name: 'Cluster A', ready: true }];
+    const entriesUrls = [];
+    const navigations = [];
+    const base = modelMarketFetchHandler({ clusters, onEntries: url => entriesUrls.push(url) });
+    const handler = async (url, options = {}) => {
+        if (String(url).startsWith('/api/v1/storage/volumes')) {
+            return Response.json({ detail: 'Storage volumes unavailable' }, { status: 503 });
+        }
+        return base(url, options);
+    };
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage({ onNavigate: (page, params) => navigations.push([page, params]) });
+        await flush(8);
+        assert.match(doc.body.textContent, /Storage volumes unavailable/);
+        assert.match(doc.body.textContent, /No ready model-cache storage/);
+        assert.deepEqual(entriesUrls, []);
+        const card = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(card);
+        assert.equal(card.getAttribute('aria-disabled'), 'true');
+        assert.equal(card.getAttribute('title'), 'Model cache unavailable');
+        assert.match(card.textContent, /Model cache unavailable/);
+        assert.doesNotMatch(doc.body.textContent, /Checking model cache…/);
+        const download = modelMarketDownloadButton(doc, MODELS[0]);
+        assert.ok(download);
+        await act(async () => { modelMarketReactProps(download).onClick?.({}); });
+        assert.deepEqual(navigations, [[
+            'model-cache',
+            { downloadModel: { clusterId: 'cluster-a', repoId: MODELS[0].repository, revision: MODELS[0].revision || 'main', storageVolumeId: '' } },
+        ]]);
+    });
+});
+
+test('switching clusters after a volume failure shows checking instead of the previous error', async (t) => {
+    const clusters = [
+        { id: 'cluster-a', name: 'Cluster A', ready: true },
+        { id: 'cluster-b', name: 'Cluster B', ready: true },
+    ];
+    const volumesB = [{ id: 'vol-b', name: 'Cache B', status: 'ready', kind: 'local-disk' }];
+    const entriesUrls = [];
+    const base = modelMarketFetchHandler({ clusters, entries: () => ({ items: [] }), onEntries: url => entriesUrls.push(url) });
+    let resolveBVolumes;
+    let bSnapshot = null;
+    const handler = async (url, options = {}) => {
+        const target = String(url);
+        if (target.startsWith('/api/v1/storage/volumes')) {
+            if (target.includes('cluster_id=cluster-a')) {
+                return Response.json({ detail: 'Storage volumes unavailable' }, { status: 503 });
+            }
+            if (target.includes('cluster_id=cluster-b')) {
+                const documentRef = globalThis.document;
+                const card = modelMarketCardButton(documentRef, MODELS[0]);
+                bSnapshot = {
+                    text: card?.textContent || '',
+                    title: card?.getAttribute('title') ?? null,
+                    ariaDisabled: card?.getAttribute('aria-disabled') ?? null,
+                    bodyText: documentRef.body.textContent,
+                };
+                return new Promise((resolve) => { resolveBVolumes = () => resolve(Response.json({ items: volumesB })); });
+            }
+        }
+        return base(url, options);
+    };
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage();
+        await flush(8);
+        assert.match(doc.body.textContent, /Storage volumes unavailable/);
+        await selectModelMarketCluster(doc, 'Cluster B');
+        await flush(2);
+        assert.ok(bSnapshot, 'Expected the cluster B volume request snapshot');
+        assert.match(bSnapshot.text, /Checking model cache…/);
+        assert.equal(bSnapshot.title, 'Checking model cache…');
+        assert.equal(bSnapshot.ariaDisabled, 'true');
+        assert.doesNotMatch(bSnapshot.text, /Model cache unavailable/);
+        assert.doesNotMatch(bSnapshot.bodyText, /Storage volumes unavailable/);
+        assert.equal(typeof resolveBVolumes, 'function');
+        await act(async () => { resolveBVolumes(); });
+        await flush(8);
+        const card = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(card);
+        assert.match(card.textContent, /Not in model cache/);
+        assert.equal(card.getAttribute('title'), 'Not in model cache');
+        assert.doesNotMatch(doc.body.textContent, /Storage volumes unavailable|Checking model cache…/);
+        assert.deepEqual(entriesUrls, ['/api/v1/model-cache/entries?cluster_id=cluster-b&storage_volume_id=vol-b']);
+    });
+});
+
+test('reactivating after a volume failure shows checking without the stale error before settling', async (t) => {
+    const clusters = [{ id: 'cluster-a', name: 'Cluster A', ready: true }];
+    const volumeRequests = [];
+    const base = modelMarketFetchHandler({ clusters });
+    let resolveSecondVolumes;
+    let reactivationSnapshot = null;
+    const handler = async (url, options = {}) => {
+        const target = String(url);
+        if (target.startsWith('/api/v1/storage/volumes')) {
+            volumeRequests.push(target);
+            if (volumeRequests.length === 1) {
+                return Response.json({ detail: 'Storage volumes unavailable' }, { status: 503 });
+            }
+            if (volumeRequests.length === 2) {
+                const documentRef = globalThis.document;
+                const card = modelMarketCardButton(documentRef, MODELS[0]);
+                reactivationSnapshot = {
+                    text: card?.textContent || '',
+                    title: card?.getAttribute('title') ?? null,
+                    ariaDisabled: card?.getAttribute('aria-disabled') ?? null,
+                    bodyText: documentRef.body.textContent,
+                };
+                return new Promise((resolve) => { resolveSecondVolumes = () => resolve(Response.json({ items: [] })); });
+            }
+        }
+        return base(url, options);
+    };
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage({ isActive: true });
+        await flush(8);
+        assert.equal(volumeRequests.length, 1);
+        assert.match(doc.body.textContent, /Storage volumes unavailable/);
+        assert.equal(modelMarketCardButton(doc, MODELS[0]).getAttribute('title'), 'Model cache unavailable');
+        await renderPage({ isActive: false });
+        await flush(3);
+        assert.doesNotMatch(doc.body.textContent, /Storage volumes unavailable/);
+        await renderPage({ isActive: true });
+        await flush(2);
+        assert.equal(volumeRequests.length, 2);
+        assert.ok(reactivationSnapshot, 'Expected the reactivation volume request snapshot');
+        assert.match(reactivationSnapshot.text, /Checking model cache…/);
+        assert.equal(reactivationSnapshot.title, 'Checking model cache…');
+        assert.equal(reactivationSnapshot.ariaDisabled, 'true');
+        assert.doesNotMatch(reactivationSnapshot.text, /Model cache unavailable/);
+        assert.doesNotMatch(reactivationSnapshot.bodyText, /Storage volumes unavailable/);
+        assert.equal(typeof resolveSecondVolumes, 'function');
+        await act(async () => { resolveSecondVolumes(); });
+        await flush(8);
+        const card = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(card);
+        assert.match(card.textContent, /Model cache unavailable/);
+        assert.equal(card.getAttribute('title'), 'Model cache unavailable');
+        assert.equal(card.getAttribute('aria-disabled'), 'true');
+        assert.doesNotMatch(doc.body.textContent, /Storage volumes unavailable|Checking model cache…/);
+        assert.equal(volumeRequests.length, 2);
+    });
+});
+
+test('setup keeps the selected model and disables planning when its model cache target disappears', async (t) => {
+    const clusters = [
+        { id: 'cluster-a', name: 'Cluster A', ready: true },
+        { id: 'cluster-b', name: 'Cluster B', ready: true },
+    ];
+    const volumes = [{ id: 'vol-a', name: 'Cache One', status: 'ready', kind: 'local-disk' }];
+    const base = modelMarketFetchHandler({ clusters, volumes, entries: () => ({ items: [readyCatalogEntry(MODELS[0])] }) });
+    const handler = async (url, options = {}) => {
+        const target = String(url);
+        if (target.startsWith('/api/v1/storage/volumes')) {
+            return Response.json({ items: target.includes('cluster_id=cluster-b') ? [] : volumes });
+        }
+        return base(url, options);
+    };
+    await withModelMarketDom(t, handler, async ({ doc, flush, renderPage }) => {
+        await renderPage();
+        await flush(8);
+        const card = modelMarketCardButton(doc, MODELS[0]);
+        assert.ok(card);
+        assert.match(card.textContent, /In model cache/);
+        await act(async () => { modelMarketReactProps(card).onClick?.({ preventDefault() {}, stopPropagation() {} }); });
+        await flush(4);
+        const form = findModelMarketElements(doc.body, (element) => element.tagName === 'FORM')[0];
+        assert.ok(form, 'Expected the deployment setup form');
+        assert.match(form.textContent, /Model cache ready/);
+        const submit = findModelMarketElements(form, (element) => element.tagName === 'BUTTON' && element.getAttribute('type') === 'submit')[0];
+        assert.ok(submit);
+        assert.equal(Boolean(modelMarketReactProps(submit).disabled), false);
+        const clusterTrigger = findModelMarketElements(form, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.ok(clusterTrigger, 'Expected the setup cluster picker');
+        assert.match(clusterTrigger.textContent, /Cluster A/);
+        await act(async () => { modelMarketReactProps(clusterTrigger).onClick?.({}); });
+        const openForm = findModelMarketElements(doc.body, (element) => element.tagName === 'FORM')[0];
+        const clusterB = findModelMarketElements(openForm, (element) => element.tagName === 'BUTTON' && element !== clusterTrigger && element.textContent.includes('Cluster B'))[0];
+        assert.ok(clusterB, 'Expected the Cluster B option');
+        await act(async () => { modelMarketReactProps(clusterB).onClick?.({}); });
+        await flush(8);
+        const keptForm = findModelMarketElements(doc.body, (element) => element.tagName === 'FORM')[0];
+        assert.ok(keptForm, 'Expected the setup form to remain open');
+        assert.match(keptForm.textContent, /Model cache unavailable/);
+        assert.doesNotMatch(keptForm.textContent, /Model cache ready|Checking model cache/);
+        assert.match(keptForm.textContent, /Prepare model cache/);
+        assert.ok(keptForm.textContent.includes(`Download ${MODELS[0].repository} into this model cache before building a plan.`));
+        const keptSubmit = findModelMarketElements(keptForm, (element) => element.tagName === 'BUTTON' && element.getAttribute('type') === 'submit')[0];
+        assert.ok(keptSubmit);
+        assert.equal(Boolean(modelMarketReactProps(keptSubmit).disabled), true);
+        const setupClusterTrigger = findModelMarketElements(keptForm, (element) => element.tagName === 'BUTTON' && element.getAttribute('aria-label') === 'Cluster')[0];
+        assert.match(setupClusterTrigger.textContent, /Cluster B/);
     });
 });
 

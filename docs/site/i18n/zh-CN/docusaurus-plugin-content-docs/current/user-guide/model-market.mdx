@@ -11,7 +11,7 @@ description: 通过统一规划流程创建部署，并在审批前审阅配置�
 
 **Cluster** 和 **Model cache** 选择器位于页面标题行下方的全宽控件面板中。这些选择器的可访问名称分别为 **Cluster** 和 **Model cache**。面板左侧是 **Cluster** 和 **Model cache**，每个标签显示在其控件左侧；右侧是 **Add custom model**，按钮高度与 **Model cache** 选择器一致。用户没有创建目录条目的权限时，**Add custom model** 会被隐藏，面板仍占满全宽。从 Clusters 页点击 **Deploy a model** 进入时会预选该集群，并将其保留在入口 URL 中；如果该集群已不存在或未就绪，Model Catalog 会回退到第一个就绪集群。否则默认选中第一个就绪集群和第一个就绪的模型缓存存储。没有可选项时保持为空。更改 **Cluster** 会重新加载存储列表，并选中其中第一个就绪的存储。
 
-同时选中集群和就绪的模型缓存存储后，页面会对照该存储中的缓存条目检查每个模型卡片。模型在缓存中已就绪且已同步的卡片可点击：选择后会打开创建部署设置表单，并预选该集群和模型缓存；点击 **Generate plan** 会将它们带入方案。每张卡片会在左下角显示模型缓存状态标签，与右下角的 **Built-in** 或 **Custom** 标签位于同一行；标签值为：`Checking model cache…`、`In model cache`、`Needs sync to new nodes`、`Downloading…`、`Download failed`、`Removing from model cache`、`Model cache unavailable` 或 `Not in model cache`。模型不可用的卡片仍留在页面上，但不能打开设置表单。缓存状态在成功加载后的定时刷新失败时，卡片继续显示上次已知的状态，并保持相应排序和可用性限制，同时页面显示错误；首次加载失败则显示 `Model cache unavailable`。
+同时选中集群和就绪的模型缓存存储后，页面会对照该存储中的缓存条目检查每个模型卡片。模型在缓存中已就绪且已同步的卡片可点击：选择后会打开创建部署设置表单，并预选该集群和模型缓存；点击 **Generate plan** 会将它们带入方案。每张卡片会在左下角显示模型缓存状态标签，与右下角的 **Built-in** 或 **Custom** 标签位于同一行；标签值为：`Checking model cache…`、`In model cache`、`Needs sync to new nodes`、`Downloading…`、`Download failed`、`Removing from model cache`、`Model cache unavailable` 或 `Not in model cache`。模型不可用的卡片仍留在页面上，但不能打开设置表单。缓存状态在成功加载后的定时刷新失败时，卡片继续显示上次已知的状态，并保持相应排序和可用性限制，同时页面显示错误；首次加载失败则显示 `Model cache unavailable`。未选择集群或没有就绪的模型缓存存储时，所有卡片显示 `Model cache unavailable` 且不可用；集群或存储卷加载期间，卡片显示 `Checking model cache…` 且不可用。
 
 选中模型缓存存储并加载其条目后，在该缓存中已就绪的模型会排在卡片网格前面；**Sort** 仍在已缓存和其余模型组内生效。未选择缓存或缓存条目不可用时，顺序保持不变。
 
@@ -21,7 +21,7 @@ description: 通过统一规划流程创建部署，并在审批前审阅配置�
 - `Needs sync to new nodes` 卡片会在同一操作位置显示 **Sync** 图标按钮（可访问名称为 `Sync <模型名称>`）。该操作需要模型缓存条目的同步和读取权限。点击后会打开 [Model Cache](/user-guide/model-cache) 页面，显示对应的已缓存模型，并启动与该条目按钮相同的 **Sync new nodes** 操作；错误会显示在该页面，返回 **Model Catalog** 时会刷新缓存状态。
 - 模型已在缓存中、正在检查缓存或正在下载的卡片不显示上述任一操作。
 
-点击被缓存状态阻止的卡片会让当前显示的 **Download** 或 **Sync** 按钮闪烁三次作为提示（启用减少动态效果时显示短暂的静态高亮），随后恢复。点击 **Download** 会打开 [Model Cache](/user-guide/model-cache) 页面及其预填的 **Download a model** 对话框，带入卡片的模型仓库和版本以及当前选中的集群和存储；请在对话框中确认 **Start download**。尚未选择集群或存储时也可使用：在对话框中选择即可。未选择集群或没有就绪的模型缓存存储时，卡片仍可点击进入设置表单；**Generate plan** 仍要求模型在所选模型缓存中就绪。从 **Model Cache** 返回 **Model Catalog** 时会保留已选集群和存储，并刷新缓存状态。
+点击被缓存状态阻止的卡片会让当前显示的 **Download** 或 **Sync** 按钮闪烁三次作为提示（启用减少动态效果时显示短暂的静态高亮），随后恢复。点击 **Download** 会打开 [Model Cache](/user-guide/model-cache) 页面及其预填的 **Download a model** 对话框，带入卡片的模型仓库和版本以及当前选中的集群和存储；请在对话框中确认 **Start download**。尚未选择集群或存储时也可使用：在对话框中选择即可。未选择集群或没有就绪的模型缓存存储时，卡片不可用，不能打开设置表单；**Download** 仍然可用。**Generate plan** 仍要求模型在所选模型缓存中就绪。从 **Model Cache** 返回 **Model Catalog** 时会保留已选集群和存储，并刷新缓存状态。
 
 ## 管理自定义模型
 
@@ -34,7 +34,7 @@ description: 通过统一规划流程创建部署，并在审批前审阅配置�
 **Maximum output tokens** 和 **Parameters (B)**。模态组留空时按模型类型推导；**Reset to model type**
 清除已选内容。**Copy & customize** 会用内置模型的解析值预填这些字段。自定义条目会保留你保存的显式值，
 即使仓库与内置模型匹配，也不会继承内置元数据。**Maximum output tokens** 不能超过
-**Maximum context (tokens)**；**Parameters (B)** 必须大于 `0`。
+**Maximum context (tokens)**；**Parameters (B)** 必须大于 `0` 且不超过 `100000`。
 
 每个新方案保存模型条目版本和最终参数。多人同时编辑目录时，需要重新加载并核对默认值再生成方案。
 后续修改目录不会影响已有方案或部署。
